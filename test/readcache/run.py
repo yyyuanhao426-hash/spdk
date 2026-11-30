@@ -35,6 +35,37 @@ def target_checks():
             env=dict(os.environ, READ_CACHE_MIB=mib, READ_CACHE_MAX_IO_KIB=size,
                      READ_CACHE_POPULATE_ON_WRITE=warm, READ_CACHE_ENABLED='1', NULL_BDEV_MODE=null))
         assert (result.returncode == 0) == ok, (mib, size, warm, null, result.stderr)
+    for size, policy, pct, ok in [
+        ('0', 'lru', '50', True), ('1024', 'slru', '30', True),
+        ('65536', 'slru', '100', True), ('4', 'slru', '0', True),
+        ('65537', 'lru', '50', False), ('1', 'LRU', '50', False),
+        ('1', 'bogus', '50', False), ('1', 'lru', '101', False),
+        ('1', 'lru', '01', False), ('01', 'lru', '50', False),
+    ]:
+        script = setup + validate + '\nvalidate_readcache_config\n'
+        result = subprocess.run(['bash', '-eu', '-c', script], text=True, capture_output=True,
+            env=dict(os.environ, READ_CACHE_MIB='512', READ_CACHE_MAX_IO_KIB=size,
+                     READ_CACHE_POPULATE_ON_WRITE='0', READ_CACHE_ENABLED='1',
+                     READ_CACHE_POLICY=policy, READ_CACHE_PROTECTED_PCT=pct,
+                     NULL_BDEV_MODE='0'))
+        assert (result.returncode == 0) == ok, (size, policy, pct, result.stderr)
+    for size, policy, pct, extra in [
+        ('256', 'lru', '50', '--max-io-bytes 262144'),
+        ('0', 'lru', '50', ''),
+        ('1024', 'slru', '30', '--max-io-bytes 1048576 --eviction-policy slru --protected-pct 30'),
+    ]:
+        script = setup + namespace + '\nrun_rpc() { printf "%s\\n" "$*"; };\n'
+        script += 'add_nof_namespace "$BASE" 1\n'
+        result = subprocess.run(['bash', '-eu', '-c', script], text=True, capture_output=True,
+            check=True, env=dict(os.environ, READ_CACHE_MIB='512', READ_CACHE_MAX_IO_KIB=size,
+                                READ_CACHE_POPULATE_ON_WRITE='0', READ_CACHE_ENABLED='1',
+                                READ_CACHE_POLICY=policy, READ_CACHE_PROTECTED_PCT=pct,
+                                NQN='test-nqn', BASE='URMA_RAID0'))
+        expected = 'bdev_readcache_create URMA_RAID0 NoFReadCache1 536870912'
+        if extra:
+            expected += ' ' + extra
+        assert result.stdout.splitlines() == [expected,
+            'nvmf_subsystem_add_ns test-nqn NoFReadCache1 -n 1'], result.stdout
     for mib, warm in [('0', '0'), ('512', '0'), ('512', '1')]:
         for enabled in ('0', '1'):
             for base in ('Nvme0n1', 'URMA_RAID0'):
@@ -132,6 +163,18 @@ def main():
         cwd=ROOT, text=True, capture_output=True, check=True)
     assert '"write_ack_policy": "volatile_early_ack_wait_read"' in result.stdout
     assert '"dirty_capacity_bytes": 67108864' in result.stdout
+    result = subprocess.run(['python3', str(ROOT / 'scripts/rpc.py'), '--dry-run',
+        'bdev_readcache_create', 'URMA_RAID0', 'Cache1', '536870912',
+        '--eviction-policy', 'slru', '--protected-pct', '30'],
+        cwd=ROOT, text=True, capture_output=True, check=True)
+    assert '"eviction_policy": "slru"' in result.stdout
+    assert '"protected_pct": 30' in result.stdout and '"max_io_bytes": 0' in result.stdout
+    result = subprocess.run(['python3', str(ROOT / 'scripts/rpc.py'), '--dry-run',
+        'bdev_readcache_set_options', 'Cache1', '--eviction-policy', 'lru',
+        '--capacity-bytes', '268435456', '--clear', '--reset-stats'],
+        cwd=ROOT, text=True, capture_output=True, check=True)
+    assert '"eviction_policy": "lru"' in result.stdout
+    assert '"capacity_bytes": 268435456' in result.stdout
     print('PASS production module/RPC syntax, takeover syntax and CLI request serialization', flush=True)
 
 

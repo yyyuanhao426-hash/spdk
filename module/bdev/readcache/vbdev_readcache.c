@@ -417,6 +417,13 @@ readcache_submit_base(struct spdk_bdev_io *bio)
 		opts.metadata = bio->u.bdev.md_buf;
 		opts.accel_sequence = bio->u.bdev.accel_sequence;
 		opts.dif_check_flags_exclude_mask = ~bio->u.bdev.dif_check_flags;
+	}
+	if (bio->type == SPDK_BDEV_IO_TYPE_WRITE) {
+		/* Only WRITE bdev_ios carry valid CDW12/CDW13 in this fork.  READ
+		 * bdev_ios inherit recycled mempool contents (typically the previous
+		 * WRITE's CDW12, whose low 16 bits are NLB).  Never forward that
+		 * stale value: spdk_bdev_readv_blocks_ext inspects CDW12 PRACT and
+		 * would otherwise reject a plain read. */
 		opts.nvme_cdw12 = bio->u.bdev.nvme_cdw12;
 		opts.nvme_cdw13 = bio->u.bdev.nvme_cdw13;
 	}
@@ -487,8 +494,20 @@ readcache_read_ready(struct spdk_io_channel *channel, struct spdk_bdev_io *bio, 
 		spdk_bdev_io_complete(bio, SPDK_BDEV_IO_STATUS_FAILED);
 		return;
 	}
-	if (!readcache_host_buffers(bio) || bio->u.bdev.nvme_cdw12.raw != 0 ||
-	    bio->u.bdev.nvme_cdw13.raw != 0) {
+	/* CDW12/CDW13 are NOT valid on READ bdev_ios in this fork: the bdev layer
+	 * only consumes them from spdk_bdev_readv_blocks_ext's opts for DIF PRACT
+	 * and never stores them on the bdev_io (bdev_readv_blocks_with_md fills
+	 * them only for WRITE).  The fields are recycled mempool contents, usually
+	 * the previous WRITE's CDW12, whose low 16 bits are the zero-based NLB.
+	 * NVMf passes the full command word, so a raw != 0 test bypassed nearly
+	 * every real multi-block read; a high-bits-only test was still reading
+	 * stale memory.  Admission is therefore decided by fields the bdev layer
+	 * really sets for reads.  Non-host buffers, metadata/DIF and accel
+	 * sequences are excluded by readcache_host_buffers(), and bdevs with
+	 * inline metadata are rejected at create time.  A cached read is coherent
+	 * because every mutating command invalidates overlapping entries before
+	 * it reaches the backend. */
+	if (!readcache_host_buffers(bio)) {
 		readcache_record_external_bypass(dev->cache, readcache_length(bio));
 		readcache_submit_base(bio);
 		return;
@@ -698,6 +717,9 @@ readcache_write_config(struct spdk_bdev *bdev, struct spdk_json_write_ctx *w)
 	spdk_json_write_named_uint64(w, "max_io_bytes", s.max_io_bytes);
 	spdk_json_write_named_bool(w, "populate_on_write", atomic_load(&dev->populate_on_write));
 	spdk_json_write_named_bool(w, "enabled", s.enabled);
+	spdk_json_write_named_string(w, "eviction_policy", s.policy == READCACHE_POLICY_SLRU ?
+				    "slru" : "lru");
+	spdk_json_write_named_uint64(w, "protected_pct", s.protected_pct);
 	if (dev->writeback) {
 		struct writeback_stats wb;
 
@@ -723,6 +745,9 @@ readcache_dump_info(void *ctx, struct spdk_json_write_ctx *w)
 	spdk_json_write_named_uint64(w, "allocated_bytes", s.allocated_bytes);
 	spdk_json_write_named_bool(w, "populate_on_write", atomic_load(&dev->populate_on_write));
 	spdk_json_write_named_bool(w, "enabled", s.enabled);
+	spdk_json_write_named_string(w, "eviction_policy", s.policy == READCACHE_POLICY_SLRU ?
+				    "slru" : "lru");
+	spdk_json_write_named_uint64(w, "protected_pct", s.protected_pct);
 	spdk_json_write_object_end(w);
 	return 0;
 }
@@ -786,11 +811,10 @@ bdev_readcache_create_ext(const char *base_name, const char *name, uint64_t capa
 		return -ENOMEM;
 	}
 	dev->bdev.name = strdup(name);
-	dev->cache = readcache_create(capacity, max_io);
 	if (writeback) {
 		dev->writeback = writeback_create(writeback);
 	}
-	if (dev->bdev.name == NULL || dev->cache == NULL || (writeback && !dev->writeback)) {
+	if (dev->bdev.name == NULL || (writeback && !dev->writeback)) {
 		rc = -EINVAL;
 		goto free_dev;
 	}
@@ -799,12 +823,35 @@ bdev_readcache_create_ext(const char *base_name, const char *name, uint64_t capa
 		goto free_dev;
 	}
 	dev->base = spdk_bdev_desc_get_bdev(dev->desc);
+	/* max_io == 0 means "follow the base device".  In the rank/recall
+	 * deployment one 8 MiB GET reaches the target as ~8 strip-sized READ
+	 * children (1 MiB with the current 1 MiB RAID strip / iobuf slot), so the
+	 * old 256 KiB default bypassed every one of them.  Derive a ceiling that
+	 * covers the split boundary and an unsplit object; this is only an upper
+	 * bound on a cached request, never a change to I/O splitting. */
+	if (max_io == 0) {
+		uint64_t boundary = (uint64_t)dev->base->optimal_io_boundary *
+				    dev->base->blocklen;
+		uint64_t floor = 8 * 1024 * 1024;
+
+		max_io = boundary > floor ? boundary : floor;
+		if (max_io > 64 * 1024 * 1024) {
+			max_io = 64 * 1024 * 1024;
+		}
+		max_io = max_io / dev->base->blocklen * dev->base->blocklen;
+	}
 	/* No metadata, zoned semantics, or raw device commands in this first host
 	 * buffer implementation. Never silently weaken a base device's contract. */
 	if (dev->base->md_len != 0 || dev->base->zoned || dev->base->blocklen == 0 ||
-	    max_io < dev->base->blocklen || max_io % dev->base->blocklen != 0 ||
+	    max_io == 0 || max_io < dev->base->blocklen ||
+	    max_io % dev->base->blocklen != 0 ||
 	    dev->base->blockcnt > UINT64_MAX / dev->base->blocklen) {
 		rc = -ENOTSUP;
+		goto close_dev;
+	}
+	dev->cache = readcache_create(capacity, max_io);
+	if (dev->cache == NULL) {
+		rc = -EINVAL;
 		goto close_dev;
 	}
 	if (writeback && (dev->base->required_alignment > 20 ||

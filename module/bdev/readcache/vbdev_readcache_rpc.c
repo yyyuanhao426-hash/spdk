@@ -5,6 +5,21 @@
 #include "spdk/util.h"
 #include "vbdev_readcache.h"
 
+/* NULL means the default LRU policy. */
+static int
+parse_policy(const char *name, enum readcache_policy *out)
+{
+	if (name == NULL || strcmp(name, "lru") == 0) {
+		*out = READCACHE_POLICY_LRU;
+		return 0;
+	}
+	if (strcmp(name, "slru") == 0) {
+		*out = READCACHE_POLICY_SLRU;
+		return 0;
+	}
+	return -1;
+}
+
 struct rpc_readcache_create {
 	char *base_bdev_name;
 	char *name;
@@ -13,6 +28,8 @@ struct rpc_readcache_create {
 	bool populate_on_write;
 	bool enabled;
 	char *write_ack_policy;
+	char *eviction_policy;
+	uint64_t protected_pct;
 	struct writeback_options writeback;
 };
 
@@ -22,6 +39,7 @@ static const struct spdk_json_object_decoder create_decoders[] = {
 	{"name", offsetof(struct rpc_readcache_create, name), spdk_json_decode_string},
 	{"capacity_bytes", offsetof(struct rpc_readcache_create, capacity_bytes),
 	 spdk_json_decode_uint64},
+	/* 0 = derive from the base bdev's split boundary (see bdev_readcache_create_ext). */
 	{"max_io_bytes", offsetof(struct rpc_readcache_create, max_io_bytes),
 	 spdk_json_decode_uint64, true},
 	{"populate_on_write", offsetof(struct rpc_readcache_create, populate_on_write),
@@ -29,6 +47,10 @@ static const struct spdk_json_object_decoder create_decoders[] = {
 	{"enabled", offsetof(struct rpc_readcache_create, enabled), spdk_json_decode_bool, true},
 	{"write_ack_policy", offsetof(struct rpc_readcache_create, write_ack_policy),
 	 spdk_json_decode_string, true},
+	{"eviction_policy", offsetof(struct rpc_readcache_create, eviction_policy),
+	 spdk_json_decode_string, true},
+	{"protected_pct", offsetof(struct rpc_readcache_create, protected_pct),
+	 spdk_json_decode_uint64, true},
 	{"dirty_capacity_bytes", offsetof(struct rpc_readcache_create, writeback.capacity_bytes),
 	 spdk_json_decode_uint64, true},
 	{"max_pending_writes", offsetof(struct rpc_readcache_create, writeback.max_pending_writes),
@@ -41,10 +63,12 @@ static void
 rpc_readcache_create(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
 {
 	struct rpc_readcache_create req = {
-		.max_io_bytes = 256 * 1024, .enabled = true,
+		.max_io_bytes = 0, .enabled = true, .protected_pct = 50,
 		.writeback = {.max_pending_writes = 1024, .max_dirty_age_us = 1000000},
 	};
 	struct spdk_json_write_ctx *w;
+	struct readcache_options options;
+	enum readcache_policy policy;
 	bool early;
 	int rc;
 
@@ -56,9 +80,10 @@ rpc_readcache_create(struct spdk_jsonrpc_request *request, const struct spdk_jso
 	early = req.write_ack_policy &&
 		strcmp(req.write_ack_policy, "volatile_early_ack_wait_read") == 0;
 	if ((req.write_ack_policy && !early && strcmp(req.write_ack_policy, "backend_complete")) ||
-	    (early && !req.writeback.capacity_bytes) || (!early && req.writeback.capacity_bytes)) {
+	    (early && !req.writeback.capacity_bytes) || (!early && req.writeback.capacity_bytes) ||
+	    parse_policy(req.eviction_policy, &policy) || req.protected_pct > 100) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
-					 "Invalid write policy or dirty budget");
+					 "Invalid write policy, eviction policy or protected percentage");
 		goto out;
 	}
 	rc = bdev_readcache_create_ext(req.base_bdev_name, req.name, req.capacity_bytes,
@@ -68,10 +93,21 @@ rpc_readcache_create(struct spdk_jsonrpc_request *request, const struct spdk_jso
 		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
 		goto out;
 	}
-	if (!req.enabled) {
-		const struct readcache_options options = {.has_enabled = true, .enabled = false};
-
-		bdev_readcache_set_options(req.name, &options);
+	/* Create-time policy/enabled are applied through the same validated,
+	 * all-or-nothing options path used online.  Values are pre-validated
+	 * above, so this cannot fail on a freshly created cache. */
+	options = (struct readcache_options){
+		.has_enabled = true,
+		.enabled = req.enabled,
+		.has_policy = true,
+		.policy = policy,
+		.has_protected_pct = true,
+		.protected_pct = (unsigned int)req.protected_pct,
+	};
+	rc = bdev_readcache_set_options(req.name, &options);
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+		goto out;
 	}
 	w = spdk_jsonrpc_begin_result(request);
 	spdk_json_write_string(w, req.name);
@@ -80,6 +116,7 @@ out:
 	free(req.base_bdev_name);
 	free(req.name);
 	free(req.write_ack_policy);
+	free(req.eviction_policy);
 }
 SPDK_RPC_REGISTER("bdev_readcache_create", rpc_readcache_create, SPDK_RPC_RUNTIME)
 
@@ -124,6 +161,7 @@ rpc_readcache_get_stats(struct spdk_jsonrpc_request *request, const struct spdk_
 	struct rpc_readcache_name req = {};
 	struct readcache_stats s;
 	struct spdk_json_write_ctx *w;
+	unsigned int i;
 	int rc;
 
 	if (spdk_json_decode_object(params, name_decoders, SPDK_COUNTOF(name_decoders), &req)) {
@@ -176,9 +214,27 @@ rpc_readcache_get_stats(struct spdk_jsonrpc_request *request, const struct spdk_
 	WRITE_STAT(generation);
 	WRITE_STAT(stats_epoch);
 	WRITE_STAT(io_errors);
+	WRITE_STAT(promotions);
+	WRITE_STAT(demotions);
+	WRITE_STAT(max_waiters);
+	WRITE_STAT(inflight_bytes);
+	WRITE_STAT(protected_bytes);
+	WRITE_STAT(protected_entries);
+	WRITE_STAT(probation_entries);
 #undef WRITE_STAT
 	spdk_json_write_named_bool(w, "enabled", s.enabled);
 	spdk_json_write_named_bool(w, "populate_on_write", s.populate_on_write);
+	spdk_json_write_named_string(w, "eviction_policy", s.policy == READCACHE_POLICY_SLRU ?
+				    "slru" : "lru");
+	spdk_json_write_named_uint64(w, "protected_pct", s.protected_pct);
+	/* read_size_hist[i] counts requests of length <= 4 KiB << i; the last
+	 * bucket is everything larger.  Use it to size max_io_bytes from a real
+	 * run instead of guessing the deployed strip / slot / MDTS. */
+	spdk_json_write_named_array_begin(w, "read_size_hist");
+	for (i = 0; i < READCACHE_SIZE_HIST_BUCKETS; i++) {
+		spdk_json_write_uint64(w, s.size_hist[i]);
+	}
+	spdk_json_write_array_end(w);
 	spdk_json_write_named_string(w, "write_ack_policy", s.writeback.capacity_bytes ?
 				    "volatile_early_ack_wait_read" : "backend_complete");
 	spdk_json_write_named_string(w, "read_commit_level", "backend_complete");
@@ -249,7 +305,8 @@ decode_optional_uint64(const struct spdk_json_val *val, void *out)
 struct rpc_readcache_options {
 	char *name;
 	struct optional_bool enabled, populate_on_write;
-	struct optional_uint64 capacity;
+	struct optional_uint64 capacity, protected_pct;
+	char *eviction_policy;
 	bool clear, reset_stats;
 };
 
@@ -260,6 +317,10 @@ static const struct spdk_json_object_decoder option_decoders[] = {
 	 decode_optional_bool, true},
 	{"capacity_bytes", offsetof(struct rpc_readcache_options, capacity), decode_optional_uint64,
 	 true},
+	{"eviction_policy", offsetof(struct rpc_readcache_options, eviction_policy),
+	 spdk_json_decode_string, true},
+	{"protected_pct", offsetof(struct rpc_readcache_options, protected_pct),
+	 decode_optional_uint64, true},
 	{"clear", offsetof(struct rpc_readcache_options, clear), spdk_json_decode_bool, true},
 	{"reset_stats", offsetof(struct rpc_readcache_options, reset_stats), spdk_json_decode_bool,
 	 true},
@@ -269,12 +330,21 @@ static void
 rpc_readcache_set_options(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
 {
 	struct rpc_readcache_options req = {};
+	enum readcache_policy policy;
 	int rc;
 
 	if (spdk_json_decode_object(params, option_decoders, SPDK_COUNTOF(option_decoders), &req)) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
 						 "Invalid parameters");
-	} else {
+		goto out;
+	}
+	if (parse_policy(req.eviction_policy, &policy) ||
+	    (req.protected_pct.present && req.protected_pct.value > 100)) {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+						 "Invalid eviction policy or protected percentage");
+		goto out;
+	}
+	{
 		const struct readcache_options options = {
 			.has_enabled = req.enabled.present,
 			.enabled = req.enabled.value,
@@ -282,6 +352,10 @@ rpc_readcache_set_options(struct spdk_jsonrpc_request *request, const struct spd
 			.capacity_bytes = req.capacity.value,
 			.has_populate_on_write = req.populate_on_write.present,
 			.populate_on_write = req.populate_on_write.value,
+			.has_policy = req.eviction_policy != NULL,
+			.policy = policy,
+			.has_protected_pct = req.protected_pct.present,
+			.protected_pct = (unsigned int)req.protected_pct.value,
 			.clear = req.clear,
 			.reset_stats = req.reset_stats,
 		};
@@ -293,6 +367,8 @@ rpc_readcache_set_options(struct spdk_jsonrpc_request *request, const struct spd
 			spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
 		}
 	}
+out:
 	free(req.name);
+	free(req.eviction_policy);
 }
 SPDK_RPC_REGISTER("bdev_readcache_set_options", rpc_readcache_set_options, SPDK_RPC_RUNTIME)

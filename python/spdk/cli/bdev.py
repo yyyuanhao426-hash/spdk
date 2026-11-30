@@ -19,17 +19,24 @@ def add_parser(subparsers):
             capacity_bytes=args.capacity_bytes, max_io_bytes=args.max_io_bytes,
             populate_on_write=args.populate_on_write, enabled=not args.disabled,
             write_ack_policy=args.write_ack_policy, dirty_capacity_bytes=args.dirty_capacity_bytes,
-            max_pending_writes=args.max_pending_writes, max_dirty_age_us=args.max_dirty_age_us))
+            max_pending_writes=args.max_pending_writes, max_dirty_age_us=args.max_dirty_age_us,
+            eviction_policy=args.eviction_policy, protected_pct=args.protected_pct))
 
     p = subparsers.add_parser('bdev_readcache_create', help='Create a bounded host read cache bdev')
     p.add_argument('base_bdev_name')
     p.add_argument('name')
     p.add_argument('capacity_bytes', type=int, help='Total cache allocation budget in bytes')
-    p.add_argument('--max-io-bytes', type=int, default=256 * 1024,
-                   help='Requests larger than this bypass the cache')
+    p.add_argument('--max-io-bytes', type=int, default=0,
+                   help='Requests larger than this bypass the cache; 0 derives it from the '
+                        'base bdev split boundary (recommended)')
     p.add_argument('--populate-on-write', action='store_true',
                    help='Populate cache only after a successful, non-conflicting backend write')
     p.add_argument('--disabled', action='store_true', help='Create wrapper in bypass mode')
+    p.add_argument('--eviction-policy', choices=['lru', 'slru'], default=None,
+                   help='lru (default) or segmented LRU; slru protects ranges seen twice '
+                        'from one-hit-wonder pollution')
+    p.add_argument('--protected-pct', type=int, default=None,
+                   help='SLRU protected segment as a percentage of capacity (0..100, default 50)')
     p.add_argument('--write-ack-policy', choices=['backend_complete', 'volatile_early_ack_wait_read'],
                    default='backend_complete', help='Immutable for the lifetime of this bdev')
     p.add_argument('--dirty-capacity-bytes', type=int, default=0,
@@ -57,6 +64,7 @@ def add_parser(subparsers):
         print_json(args.client.bdev_readcache_set_options(
             name=args.name, enabled=args.enabled, capacity_bytes=args.capacity_bytes,
             populate_on_write=args.populate_on_write,
+            eviction_policy=args.eviction_policy, protected_pct=args.protected_pct,
             clear=args.clear, reset_stats=args.reset_stats))
 
     p = subparsers.add_parser('bdev_readcache_set_options', help='Configure a read cache online')
@@ -64,6 +72,10 @@ def add_parser(subparsers):
     p.add_argument('--enabled', action=argparse.BooleanOptionalAction, default=None)
     p.add_argument('--capacity-bytes', type=int)
     p.add_argument('--populate-on-write', action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument('--eviction-policy', choices=['lru', 'slru'], default=None,
+                   help='Switch eviction policy online for an A/B run')
+    p.add_argument('--protected-pct', type=int, default=None,
+                   help='SLRU protected segment percentage (0..100)')
     p.add_argument('--clear', action='store_true')
     p.add_argument('--reset-stats', action='store_true')
     p.set_defaults(func=bdev_readcache_set_options)

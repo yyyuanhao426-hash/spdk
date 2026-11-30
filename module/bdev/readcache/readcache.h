@@ -37,6 +37,22 @@ enum readcache_result {
 	READCACHE_WAIT,
 };
 
+/* LRU is the baseline policy. SLRU (segmented LRU) puts new entries on a
+ * probation list and promotes an entry to the protected list only after a
+ * second lookup.  In a one-write/ten-read fan-out the duplicated ranges are
+ * promoted immediately, while one-hit-wonder traffic (single-reader recall,
+ * probes, scans) stays evictable first.  Eviction always drains probation
+ * before protected.  Both policies are online-switchable for A/B runs. */
+enum readcache_policy {
+	READCACHE_POLICY_LRU = 0,
+	READCACHE_POLICY_SLRU = 1,
+};
+
+/* Request lengths <= (4 KiB << i) land in bucket i; the last bucket is the
+ * overflow.  Lets an operator choose max_io_bytes and capacity from one run
+ * instead of guessing the deployed strip / iobuf / NVMe split. */
+#define READCACHE_SIZE_HIST_BUCKETS 16
+
 struct readcache_stats {
 	struct writeback_stats writeback;
 	uint64_t read_requests, hits, miss_leaders, coalesced, bypasses;
@@ -49,6 +65,11 @@ struct readcache_stats {
 	uint64_t pinned_bytes, pinned_entries, loading_entries, ready_entries;
 	uint64_t generation, stats_epoch;
 	uint64_t io_errors;
+	/* SLRU / inflight observability. */
+	uint64_t promotions, demotions, max_waiters, inflight_bytes;
+	uint64_t protected_bytes, protected_entries, probation_entries;
+	uint64_t size_hist[READCACHE_SIZE_HIST_BUCKETS];
+	uint8_t policy, protected_pct;
 	bool enabled;
 	bool populate_on_write;
 };
@@ -58,12 +79,18 @@ struct readcache_options {
 	bool has_capacity;
 	uint64_t capacity_bytes;
 	bool has_populate_on_write, populate_on_write;
+	bool has_policy;
+	enum readcache_policy policy;
+	bool has_protected_pct;
+	unsigned int protected_pct;
 	bool clear, reset_stats;
 };
 
 /* Capacity includes allocated entry metadata and retained data, including
  * invalidated entries still pinned by readers. The fixed index is also charged.
- * Allocation failure degrades to bypass; it never fails the storage request. */
+ * Allocation failure degrades to bypass; it never fails the storage request.
+ * max_io_bytes == 0 is rejected here; the bdev adapter resolves it from the
+ * base device's split boundary before calling. */
 struct readcache *readcache_create(uint64_t capacity_bytes, uint64_t max_io_bytes);
 int readcache_destroy(struct readcache *cache);
 enum readcache_result readcache_acquire(struct readcache *cache, uint64_t offset, uint64_t length,

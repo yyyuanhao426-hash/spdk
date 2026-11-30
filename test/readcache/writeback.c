@@ -236,7 +236,7 @@ barriers_and_bypasses(void)
 		}
 		r = request(dev, channels[1], SPDK_BDEV_IO_TYPE_READ, 0, 0);
 		if (mode == 1) {
-			r->u.bdev.nvme_cdw12.raw = 1;
+			r->u.bdev.md_buf = (void *)1; /* non-host/metadata buffer bypass */
 		} else if (mode == 2) {
 			r->u.bdev.memory_domain = (void *)1;
 		} else if (mode == 3) {

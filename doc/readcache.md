@@ -15,17 +15,32 @@ After creating a base bdev, before exporting it as an NVMe-oF namespace:
 
 ```bash
 scripts/rpc.py -s /var/tmp/spdk.sock bdev_readcache_create \
-  URMA_RAID0 NoFReadCache1 536870912 --max-io-bytes 262144
+  URMA_RAID0 NoFReadCache1 536870912
 scripts/rpc.py -s /var/tmp/spdk.sock nvmf_subsystem_add_ns \
   nqn.2026-01.io.spdk:urma-gpu-test NoFReadCache1 -n 1
 scripts/rpc.py -s /var/tmp/spdk.sock bdev_readcache_get_stats NoFReadCache1
 ```
 
-This allocates entries lazily within a 512 MiB budget. Requests larger than
-256 KiB bypass the cache; match `max_io_bytes` to observed NVMe requests, not the
-full Mooncake object size. A ready or loading entry may also satisfy a fully contained subrange. The module does not stitch several entries into one hit or expand a backend read.
+This allocates entries lazily within a 512 MiB budget. `max_io_bytes` defaults to
+**auto**: the wrapper derives the ceiling from the base bdev's
+`optimal_io_boundary` (RAID strip) with an 8 MiB floor, so an unsplit object or
+a strip-sized child is cacheable without a hand-matched env var. In the current
+rank/recall deployment an 8 MiB GET arrives as ~8 strip-sized 1 MiB READ
+children; the old 256 KiB default bypassed every one of them. Set
+`--max-io-bytes` explicitly only for a controlled comparison. A ready or
+loading entry may also satisfy a fully contained subrange. The module does not
+stitch several entries into one hit or expand a backend read.
 Add `--populate-on-write` only when measuring write-warmed caching separately.
 This option alone does not enable early write acknowledgement.
+
+Real NVMf READ commands carry NLB in CDW12 bits 15:0, and this fork does not
+store CDW12/CDW13 on READ `bdev_io` objects at all (they are recycled mempool
+contents). The wrapper therefore decides cache admission from the fields the
+bdev layer really sets for reads: non-host memory domains, accel sequences and
+metadata buffers bypass, while ordinary host-buffer reads are cacheable. It
+never forwards the stale CDW12/CDW13 to the base device. Cached data stays
+coherent because every mutating command invalidates overlapping entries before
+it reaches the backend.
 
 The base bdev is claimed exclusively. Create the wrapper before exporting the
 namespace; do not retain a separately writable export of the underlying device.
@@ -40,9 +55,11 @@ The existing `target_nvme_takeover.sh` honors:
 | Variable | Default | Meaning |
 |---|---:|---|
 | `NOF_READ_CACHE_MIB` | `0` | Off; positive value is one target's cache budget in MiB |
-| `NOF_READ_CACHE_MAX_IO_KIB` | `256` | Maximum cacheable request size in KiB |
+| `NOF_READ_CACHE_MAX_IO_KIB` | `0` | `0` derives the request ceiling from the base bdev split boundary; `4..65536` sets it in KiB |
 | `NOF_READ_CACHE_ENABLED` | `1` | `0` creates an explicitly bypassed wrapper when MIB is positive |
 | `NOF_READ_CACHE_POPULATE_ON_WRITE` | `0` | `1`: warm after successful, non-conflicting backend WRITE |
+| `NOF_READ_CACHE_POLICY` | `lru` | `slru` enables segmented LRU (see below) |
+| `NOF_READ_CACHE_PROTECTED_PCT` | `50` | SLRU protected segment as a percentage of capacity (0..100) |
 
 Use these as additional environment variables with your existing, reviewed
 takeover invocation. The script wraps the base as `NoFReadCache1` and exports the
@@ -67,6 +84,11 @@ memory and need additional hugepage headroom.
   or a full pinned budget. Bypass is a normal backend request, not an I/O failure.
 - `read_fills`, `write_fills`, `fill_errors`, `invalidations`, `evictions` expose
   admission and invalidation behavior.
+- `promotions`, `demotions`, `max_waiters`, `inflight_bytes`, `protected_bytes`,
+  `protected_entries`, `probation_entries`, `read_size_hist` expose the SLRU
+  split, in-flight merge depth and observed request-size distribution.
+- `eviction_policy`, `protected_pct` report the active policy; they are
+  preserved across `reset_stats`.
 - `allocated_bytes` includes the fixed cache/index, entries and retained data,
   including invalidated entries pinned by readers. `peak_bytes` is the high-water mark since the last stats reset and may exceed the current capacity after a successful shrink. Live `allocated_bytes` stays within `capacity_bytes`. These are requested live allocation sizes, not total process
   RSS: libc allocator metadata, fragmentation and retained arenas are additional.
@@ -90,6 +112,66 @@ thread. In-flight teardown relies on SPDK channel/I/O draining; a simulated
 framework regression is included, but real transport disconnect testing remains
 part of deployment validation.
 
+## Eviction policy for one write / ten reads
+
+`--eviction-policy` (also `bdev_readcache_set_options`) selects `lru` (default)
+or `slru`; both are online-switchable, so the same run can be A/B compared
+without recreating the bdev. SLRU is segmented LRU: new entries enter a
+probation list, and an entry is promoted to the protected list only after a
+second lookup. Eviction drains probation first, so one-hit-wonder traffic
+(single-reader recall, probe reads, scan/pressure traffic) cannot evict a
+range that a fan-out is about to read again. `protected_pct` (0..100, default
+50) caps the protected segment; overflow demotes the oldest reclaimable
+protected entry. Pinned and loading entries are never demoted or evicted.
+
+For the rank workload a duplicated range is looked up ~10 times within a few
+milliseconds, so it is promoted immediately; a range read once never is. Note
+that on a *pure* rank target almost all traffic is fan-out, so LRU and SLRU
+will be close: the dominant levers are `max_io_bytes`, `populate_on_write` and
+capacity covering the fan-out window. SLRU matters mainly when rank shares a
+target with single-reader traffic or under cluster pressure. `promotions`,
+`demotions`, `protected_bytes`, `protected_entries` and `probation_entries`
+expose the split.
+
+## In-flight reads and parallel fills
+
+Every cold miss installs a `loading` entry pinned by its leader. Later reads of
+a fully contained range attach to that entry's waiter list instead of issuing
+another backend read; each waiter completes on its own SPDK thread poller. A
+failed fill wakes all waiters with failure and unpublishes the entry. This is
+the "one client reads the SSD, the others wait and then read the cache" mode.
+
+Ranges that differ do **not** share a loading entry: each becomes its own
+leader and its own backend read. In the v4 rank scenario one 8 MiB GET is split
+into ~8 ascending 1 MiB READ children that are all in flight on a qpair, and
+ten readers produce ~80 reads of those same eight ranges. The cache therefore
+creates eight distinct loading entries concurrently (eight parallel SSD reads,
+not one), with the other readers coalescing onto each one; the next cold GET
+hits the ready entries. This is the "no-wait, alternating" mode, and it needs
+no extra scheduler: the loading-entry table already is the in-flight state
+table. `loading_entries`, `inflight_bytes`, `max_waiters`, `coalesced` and
+`miss_leaders` show how much was merged.
+
+## Choosing the cache size
+
+`capacity_bytes` is adjustable online (`bdev_readcache_set_options
+--capacity-bytes ...`); shrinking below pinned allocations returns `EBUSY` with
+the old value preserved. In the deployed workflow the size is set per run from
+the Services WebUI: `NOF_READ_CACHE_MIB` is a `service.json` variable of the
+rank and recall services, so change it on the service's variable form (or pass
+a task override) before starting rank+recall, then run the mp-yh client. One
+run per size (e.g. 0 / 64 / 128 / 256 / 512 / 1024 MiB) gives the size/hit
+curve; no standalone sweep script is needed. Keep QPS, object size, strip,
+disk count and policy fixed across runs, and do not mix batches across a
+restart, clear or stats reset.
+
+`read_size_hist[i]` counts reads of length <= 4 KiB << i (last bucket is the
+overflow), which confirms the real NVMe request sizes before trusting a
+hit-rate curve. `accounted_read_avoidance = (hit_bytes + coalesced_bytes) /
+read_bytes` and `physical_read_ratio = (miss_bytes + bypass_bytes) /
+read_bytes` are the cache-level measures; always compare them against the base
+NVMe/RAID iostat, because a wrapper's read I/O count includes hits.
+
 ## Online control and measurement
 
 ```bash
@@ -97,6 +179,7 @@ scripts/rpc.py bdev_readcache_set_options NoFReadCache1 --no-enabled --clear
 scripts/rpc.py bdev_readcache_set_options NoFReadCache1 --enabled --clear --reset-stats
 scripts/rpc.py bdev_readcache_set_options NoFReadCache1 --populate-on-write
 scripts/rpc.py bdev_readcache_set_options NoFReadCache1 --capacity-bytes 268435456
+scripts/rpc.py bdev_readcache_set_options NoFReadCache1 --eviction-policy slru --protected-pct 50
 ```
 
 All options in one request are validated before applying changes. Shrinking below
@@ -141,7 +224,6 @@ request, iobuf, CID or qpair. After backend success the payload warms CLEAN cach
 
 ```bash
 scripts/rpc.py bdev_readcache_create URMA_RAID0 NoFReadCache1 536870912 \
-  --max-io-bytes 262144 \
   --write-ack-policy volatile_early_ack_wait_read \
   --dirty-capacity-bytes 67108864 --max-pending-writes 1024 \
   --max-dirty-age-us 1000000
@@ -151,7 +233,6 @@ These are starting budgets, not measured recommendations. For takeover, pass:
 
 ```bash
 NOF_READ_CACHE_MIB=512
-NOF_READ_CACHE_MAX_IO_KIB=256
 NOF_WRITE_ACK_POLICY=volatile_early_ack_wait_read
 NOF_DIRTY_MIB=64
 NOF_MAX_PENDING_WRITES=1024

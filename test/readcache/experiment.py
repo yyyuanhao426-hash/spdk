@@ -44,3 +44,4 @@ assert not checker.check(before, bad)['valid']
 assert not checker.check({}, {})['valid']
 print('PASS W2 snapshot accounting: drain, failures, pending bytes, dirty limits, identity, '
       'restart, policy/config changes and no-activity rejection')
+

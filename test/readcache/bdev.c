@@ -13,6 +13,7 @@ static bool fail_get_buf;
 static bool fail_dma;
 static uint64_t test_now_us = 1;
 static unsigned int dma_live, channel_holds;
+static uint32_t last_read_cdw12 = UINT32_MAX, last_read_cdw13 = UINT32_MAX;
 static struct spdk_io_channel *held_channels[128];
 static struct spdk_bdev_io_wait_entry *queued;
 
@@ -422,6 +423,10 @@ spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *d, struct spdk_io_channel *ch,
 			   void *arg, struct spdk_bdev_ext_io_opts *opts)
 {
 	assert(cnt == 1);
+	if (opts) {
+		last_read_cdw12 = opts->nvme_cdw12.raw;
+		last_read_cdw13 = opts->nvme_cdw13.raw;
+	}
 	return backend(ch, offset, length, iov, SPDK_BDEV_IO_TYPE_READ, cb, arg);
 }
 
@@ -794,16 +799,53 @@ main(void)
 	bio[0] = request(&dev, channels[0], SPDK_BDEV_IO_TYPE_READ, 4, 0);
 	submit(bio[0]);
 	check_done(bio[0], 0, false);
+	/* A non-host buffer is a genuine cache bypass.  CDW12/CDW13 are NOT:
+	 * NVMf puts NLB in CDW12 bits 15:0 and this fork does not populate
+	 * those fields on READ bdev_ios at all. */
 	bio[0] = request(&dev, channels[0], SPDK_BDEV_IO_TYPE_READ, 4, 0);
-	bio[0]->u.bdev.nvme_cdw12.raw = 1;
+	bio[0]->u.bdev.memory_domain = (void *)1;
 	submit(bio[0]);
 	assert(pending_count == 1);
 	finish(0, true);
 	check_done(bio[0], 0x11, true);
 	readcache_get_stats(dev.cache, &s);
 	assert(s.bypass_external == 1 && s.io_errors == 4);
-	puts("PASS request buffer failure and special-flag bypass: errors and all read bytes are "
-	     "accounted");
+	puts("PASS request buffer failure and non-host-buffer bypass: errors and all read bytes "
+	     "are accounted");
+
+	/* Regression: a real NVMf multi-block READ carries NLB in CDW12's low
+	 * 16 bits, and recycled bdev_io objects can carry arbitrary stale
+	 * CDW12/CDW13.  Neither may bypass the cache nor be forwarded to the
+	 * base device.  With 8 MiB GETs split into ~8 one-MiB children, this
+	 * was the difference between a working cache and bypass_external on
+	 * essentially every read. */
+	{
+		struct readcache_stats before;
+		unsigned int before_completed = completed;
+
+		readcache_get_stats(dev.cache, &before);
+		bio[0] = request(&dev, channels[0], SPDK_BDEV_IO_TYPE_READ, 5, 0);
+		bio[0]->u.bdev.nvme_cdw12.raw = 0x3f; /* NLB = 64 blocks */
+		bio[0]->u.bdev.nvme_cdw13.raw = 0x12;
+		bio[1] = request(&dev, channels[1], SPDK_BDEV_IO_TYPE_READ, 5, 0);
+		bio[1]->u.bdev.nvme_cdw12.raw = 0x3f;
+		last_read_cdw12 = last_read_cdw13 = UINT32_MAX;
+		submit(bio[0]);
+		submit(bio[1]);
+		assert(pending_count == 1 && completed == before_completed);
+		assert(last_read_cdw12 == 0 && last_read_cdw13 == 0);
+		finish(0, true);
+		current_channel = (uintptr_t)channels[1];
+		readcache_poll(spdk_io_channel_get_ctx(channels[1]));
+		check_done(bio[0], 0x11, true);
+		check_done(bio[1], 0x11, true);
+		readcache_get_stats(dev.cache, &s);
+		assert(s.bypass_external == before.bypass_external &&
+		       s.bypasses == before.bypasses &&
+		       s.coalesced == before.coalesced + 1 && s.max_waiters >= 1);
+		puts("PASS real NVMf read: NLB/stale CDW12 neither bypasses nor reaches the "
+		     "backend; duplicate readers coalesce");
+	}
 	for (i = 0; i < 10; i++) {
 		ch = spdk_io_channel_get_ctx(channels[i]);
 		assert(TAILQ_EMPTY(&ch->pending));

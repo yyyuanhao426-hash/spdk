@@ -67,8 +67,10 @@
 #   NOF_TARGET_NULL_BDEV_NAME 在 Null 模式下指定 bdev 名称
 #   NOF_TARGET_HUGE_DIR 指定 pagesize=2M 的 hugetlbfs 挂载（默认 /dev/hugepages）
 #   NOF_READ_CACHE_MIB=0 关闭；>0 为单 namespace 的普通内存缓存预算（MiB）
-#   NOF_READ_CACHE_MAX_IO_KIB=256 超过此大小的请求直通，不改变原有 I/O 拆分
+#   NOF_READ_CACHE_MAX_IO_KIB=0 自动按底层 bdev 的拆分边界推导；>0 为请求上限（KiB）
 #   NOF_READ_CACHE_POPULATE_ON_WRITE=0；1 在 SSD 写成功后预热（非 write-back）
+#   NOF_READ_CACHE_POLICY=lru；slru 为 1 写 10 读场景的可选分段 LRU
+#   NOF_READ_CACHE_PROTECTED_PCT=50；slru 保护段占缓存容量的百分比（0..100）
 #   NOF_WRITE_ACK_POLICY=backend_complete；可选 volatile_early_ack_wait_read（易失实验）
 #   NOF_DIRTY_MIB=0 独立 DMA/元数据预算；提前确认必须显式设置并增加大页额度
 #   NOF_MAX_PENDING_WRITES=1024；NOF_MAX_DIRTY_AGE_US=1000000
@@ -117,9 +119,11 @@ HUGE_DIR="${NOF_TARGET_HUGE_DIR:-/dev/hugepages}"
 HUGEPAGES_MODE="${NOF_HUGEPAGES_MODE:-allocate}"
 SKIP_VFIO_RESTORE="${NOF_SKIP_VFIO_RESTORE:-0}"
 READ_CACHE_MIB="${NOF_READ_CACHE_MIB:-0}"
-READ_CACHE_MAX_IO_KIB="${NOF_READ_CACHE_MAX_IO_KIB:-256}"
+READ_CACHE_MAX_IO_KIB="${NOF_READ_CACHE_MAX_IO_KIB:-0}"
 READ_CACHE_POPULATE_ON_WRITE="${NOF_READ_CACHE_POPULATE_ON_WRITE:-0}"
 READ_CACHE_ENABLED="${NOF_READ_CACHE_ENABLED:-1}"
+READ_CACHE_POLICY="${NOF_READ_CACHE_POLICY:-lru}"
+READ_CACHE_PROTECTED_PCT="${NOF_READ_CACHE_PROTECTED_PCT:-50}"
 WRITE_ACK_POLICY="${NOF_WRITE_ACK_POLICY:-backend_complete}"
 DIRTY_MIB="${NOF_DIRTY_MIB:-0}"
 MAX_PENDING_WRITES="${NOF_MAX_PENDING_WRITES:-1024}"
@@ -214,11 +218,20 @@ validate_readcache_config() {
     DIRTY_MIB="${DIRTY_MIB:-0}"
     MAX_PENDING_WRITES="${MAX_PENDING_WRITES:-1024}"
     MAX_DIRTY_AGE_US="${MAX_DIRTY_AGE_US:-1000000}"
+    READ_CACHE_POLICY="${READ_CACHE_POLICY:-lru}"
+    READ_CACHE_PROTECTED_PCT="${READ_CACHE_PROTECTED_PCT:-50}"
     [[ "$READ_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,6})$ ]] &&
         (( READ_CACHE_MIB <= 1048576 )) || abort "NOF_READ_CACHE_MIB 必须为 0..1048576"
-    [[ "$READ_CACHE_MAX_IO_KIB" =~ ^[1-9][0-9]{0,4}$ ]] &&
-        (( READ_CACHE_MAX_IO_KIB >= 4 && READ_CACHE_MAX_IO_KIB <= 65536 )) ||
-        abort "NOF_READ_CACHE_MAX_IO_KIB 必须为 4..65536"
+    [[ "$READ_CACHE_MAX_IO_KIB" =~ ^(0|[1-9][0-9]{0,4})$ ]] &&
+        (( READ_CACHE_MAX_IO_KIB == 0 || (READ_CACHE_MAX_IO_KIB >= 4 && READ_CACHE_MAX_IO_KIB <= 65536) )) ||
+        abort "NOF_READ_CACHE_MAX_IO_KIB 必须为 0（自动）或 4..65536"
+    case "$READ_CACHE_POLICY" in
+        lru|slru) ;;
+        *) abort "NOF_READ_CACHE_POLICY 只能为 lru 或 slru" ;;
+    esac
+    [[ "$READ_CACHE_PROTECTED_PCT" =~ ^(0|[1-9][0-9]{0,2})$ ]] &&
+        (( READ_CACHE_PROTECTED_PCT <= 100 )) ||
+        abort "NOF_READ_CACHE_PROTECTED_PCT 必须为 0..100"
     case "$READ_CACHE_POPULATE_ON_WRITE" in
         0|1) ;;
         *) abort "NOF_READ_CACHE_POPULATE_ON_WRITE 必须为 0 或 1" ;;
@@ -772,13 +785,24 @@ add_nof_namespace() {
     local cache_args=()
     if (( READ_CACHE_MIB > 0 )); then
         export_bdev="NoFReadCache${nsid}"
-        cache_args=("$base_bdev" "$export_bdev" "$((READ_CACHE_MIB * 1048576))"
-            --max-io-bytes "$((READ_CACHE_MAX_IO_KIB * 1024))")
+        cache_args=("$base_bdev" "$export_bdev" "$((READ_CACHE_MIB * 1048576))")
+        # 0 让 wrapper 按底层 RAID strip / optimal_io_boundary 自动推导；显式值仅用于
+        # 对照实验。v4 的 8 MiB GET 会拆成 ~8 条 1 MiB READ，旧的 256 KiB 默认值会
+        # 让每一条都直通，缓存完全不生效。
+        if (( READ_CACHE_MAX_IO_KIB > 0 )); then
+            cache_args+=(--max-io-bytes "$((READ_CACHE_MAX_IO_KIB * 1024))")
+        fi
         if [[ "$READ_CACHE_POPULATE_ON_WRITE" == 1 ]]; then
             cache_args+=(--populate-on-write)
         fi
         if [[ "$READ_CACHE_ENABLED" == 0 ]]; then
             cache_args+=(--disabled)
+        fi
+        if [[ "${READ_CACHE_POLICY:-lru}" != lru ]]; then
+            cache_args+=(--eviction-policy "$READ_CACHE_POLICY")
+        fi
+        if [[ "${READ_CACHE_PROTECTED_PCT:-50}" != 50 ]]; then
+            cache_args+=(--protected-pct "$READ_CACHE_PROTECTED_PCT")
         fi
         if [[ "${WRITE_ACK_POLICY:-backend_complete}" == volatile_early_ack_wait_read ]]; then
             cache_args+=(--write-ack-policy "$WRITE_ACK_POLICY"

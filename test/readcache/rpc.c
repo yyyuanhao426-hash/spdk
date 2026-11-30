@@ -135,6 +135,23 @@ main(void)
 	assert(strstr(result.output, "\"capacity_bytes\":65536"));
 	assert(strstr(result.output, "\"stats_epoch\":2"));
 	assert(strstr(result.output, "\"bypass_external\":0"));
+	assert(strstr(result.output, "\"read_size_hist\":["));
+	assert(strstr(result.output, "\"eviction_policy\":\"lru\""));
+	assert(strstr(result.output, "\"promotions\":0"));
+	/* Policy and protected percentage are online-switchable and atomic. */
+	result = invoke("bdev_readcache_set_options",
+			"{\"name\":\"cache\",\"eviction_policy\":\"slru\",\"protected_pct\":30}");
+	assert(!result.error && !strcmp(result.output, "true"));
+	assert(bdev_readcache_get_stats("cache", &stats) == 0 &&
+	       stats.policy == READCACHE_POLICY_SLRU && stats.protected_pct == 30);
+	result = invoke("bdev_readcache_get_stats", "{\"name\":\"cache\"}");
+	assert(strstr(result.output, "\"eviction_policy\":\"slru\""));
+	assert(strstr(result.output, "\"protected_pct\":30"));
+	result = invoke("bdev_readcache_set_options", "{\"name\":\"cache\",\"eviction_policy\":\"bogus\"}");
+	assert(result.error == SPDK_JSONRPC_ERROR_INVALID_PARAMS);
+	result = invoke("bdev_readcache_set_options", "{\"name\":\"cache\",\"protected_pct\":101}");
+	assert(result.error == SPDK_JSONRPC_ERROR_INVALID_PARAMS);
+	assert(bdev_readcache_get_stats("cache", &stats) == 0 && stats.protected_pct == 30);
 	result = invoke("bdev_readcache_set_options",
 			"{\"name\":\"cache\",\"capacity_bytes\":1,\"enabled\":false}");
 	assert(result.error == -EINVAL);
@@ -151,6 +168,39 @@ main(void)
 	result = invoke("bdev_readcache_get_stats", "{\"name\":\"cache\"}");
 	assert(result.error == -ENODEV);
 	assert(!opens && !claims && !io_devices && !framework_registered);
+	/* Create-time policy plus max_io_bytes=0: the bdev adapter derives the
+	 * request ceiling from the base device instead of the old 256 KiB. */
+	result = invoke("bdev_readcache_create",
+			"{\"base_bdev_name\":\"base\",\"name\":\"auto\",\"capacity_bytes\":131072,"
+			"\"max_io_bytes\":0,\"eviction_policy\":\"slru\",\"protected_pct\":25}");
+	assert(!result.error && !strcmp(result.output, "\"auto\""));
+	assert(bdev_readcache_get_stats("auto", &stats) == 0 &&
+	       stats.max_io_bytes == 8 * 1024 * 1024 &&
+	       stats.policy == READCACHE_POLICY_SLRU && stats.protected_pct == 25);
+	{
+		struct spdk_json_write_ctx *w;
+		struct spdk_jsonrpc_request saved = {};
+
+		w = spdk_json_write_begin(output, &saved, 0);
+		spdk_json_write_object_begin(w);
+		readcache_write_config(framework_registered, w);
+		spdk_json_write_object_end(w);
+		assert(!spdk_json_write_end(w));
+		assert(strstr(saved.output, "\"eviction_policy\":\"slru\""));
+		assert(strstr(saved.output, "\"protected_pct\":25"));
+	}
+	result = invoke("bdev_readcache_create",
+			"{\"base_bdev_name\":\"base\",\"name\":\"bad\",\"capacity_bytes\":131072,"
+			"\"eviction_policy\":\"bogus\"}");
+	assert(result.error == SPDK_JSONRPC_ERROR_INVALID_PARAMS);
+	assert(bdev_readcache_get_stats("bad", &stats) == -ENODEV);
+	result = invoke("bdev_readcache_create",
+			"{\"base_bdev_name\":\"base\",\"name\":\"bad\",\"capacity_bytes\":131072,"
+			"\"protected_pct\":101}");
+	assert(result.error == SPDK_JSONRPC_ERROR_INVALID_PARAMS);
+	assert(bdev_readcache_get_stats("bad", &stats) == -ENODEV);
+	result = invoke("bdev_readcache_delete", "{\"name\":\"auto\"}");
+	assert(!result.error && !strcmp(result.output, "true"));
 	result = invoke("bdev_readcache_create",
 			"{\"base_bdev_name\":\"base\",\"name\":\"wb\",\"capacity_bytes\":131072,"
 			"\"write_ack_policy\":\"volatile_early_ack_wait_read\"}");

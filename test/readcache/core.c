@@ -377,6 +377,113 @@ subrange_and_control(void)
 	     "fencing and counter reset");
 }
 
+static void
+fanout_fill(struct readcache *c, uint64_t offset)
+{
+	struct readcache_token t[10];
+	int i;
+
+	assert(readcache_acquire(c, offset, BLOCK, &t[0]) == READCACHE_MISS);
+	for (i = 1; i < 10; i++) {
+		assert(readcache_acquire(c, offset, BLOCK, &t[i]) == READCACHE_WAIT);
+	}
+	fill(c, &t[0], 0x77);
+	for (i = 0; i < 10; i++) {
+		check(&t[i], 0x77);
+		readcache_release(c, &t[i]);
+	}
+}
+
+static void
+scan_one(struct readcache *c, uint64_t offset)
+{
+	struct readcache_token t;
+
+	if (readcache_acquire(c, offset, BLOCK, &t) == READCACHE_MISS) {
+		fill(c, &t, 0x55);
+	}
+	assert(readcache_token_ready(&t));
+	readcache_release(c, &t);
+}
+
+/* One write / ten reads: the duplicated range must survive a burst of
+ * one-hit-wonder reads (single-reader recall, probes, pressure scans).
+ * Plain LRU evicts it; segmented LRU protects it after the second lookup. */
+static void
+policy_and_observability(void)
+{
+	struct readcache *c;
+	struct readcache_stats s;
+	struct readcache_options options = {};
+	struct readcache_token t, leader, waiter;
+	unsigned int i;
+
+	c = readcache_create(CAPACITY, BLOCK);
+	assert(c);
+	fanout_fill(c, 0);
+	for (i = 1; i < 40; i++) {
+		scan_one(c, (uint64_t)i * BLOCK);
+	}
+	assert(readcache_acquire(c, 0, BLOCK, &t) == READCACHE_MISS);
+	readcache_fill(c, &t, NULL, 0, false);
+	readcache_release(c, &t);
+	assert(readcache_destroy(c) == 0);
+
+	c = readcache_create(CAPACITY, BLOCK);
+	assert(c);
+	options = (struct readcache_options){.has_policy = true, .policy = READCACHE_POLICY_SLRU};
+	assert(readcache_configure(c, &options) == 0);
+	options = (struct readcache_options){.has_policy = true, .policy = 99,
+					      .has_protected_pct = true, .protected_pct = 101};
+	assert(readcache_configure(c, &options) == -EINVAL);
+	options = (struct readcache_options){.has_protected_pct = true, .protected_pct = 101,
+					      .has_capacity = true, .capacity_bytes = 16384};
+	assert(readcache_configure(c, &options) == -EINVAL);
+	readcache_get_stats(c, &s);
+	assert(s.policy == READCACHE_POLICY_SLRU && s.protected_pct == 50 &&
+	       s.capacity_bytes == CAPACITY);
+	fanout_fill(c, 0);
+	for (i = 1; i < 40; i++) {
+		scan_one(c, (uint64_t)i * BLOCK);
+	}
+	readcache_get_stats(c, &s);
+	assert(s.promotions >= 1 && s.protected_entries == 1 && s.probation_entries > 0);
+	assert(s.max_waiters == 9 && s.size_hist[0] >= 40);
+	assert(readcache_acquire(c, 0, BLOCK, &t) == READCACHE_HIT);
+	check(&t, 0x77);
+	readcache_release(c, &t);
+	/* Inflight gauges are visible while a leader is loading. */
+	assert(readcache_acquire(c, 100 * BLOCK, BLOCK, &leader) == READCACHE_MISS);
+	assert(readcache_acquire(c, 100 * BLOCK, BLOCK, &waiter) == READCACHE_WAIT);
+	readcache_get_stats(c, &s);
+	assert(s.loading_entries == 1 && s.inflight_bytes > BLOCK);
+	fill(c, &leader, 0x88);
+	check(&waiter, 0x88);
+	readcache_release(c, &leader);
+	readcache_release(c, &waiter);
+	/* Policy/pct/config survive a stats reset; switching back to LRU
+	 * collapses the segments and restores a single-list eviction order. */
+	options = (struct readcache_options){.reset_stats = true};
+	assert(readcache_configure(c, &options) == 0);
+	readcache_get_stats(c, &s);
+	assert(s.stats_epoch == 2 && s.read_requests == 0 && s.promotions == 0);
+	assert(s.policy == READCACHE_POLICY_SLRU && s.protected_pct == 50 &&
+	       s.capacity_bytes == CAPACITY);
+	options = (struct readcache_options){.has_policy = true, .policy = READCACHE_POLICY_LRU};
+	assert(readcache_configure(c, &options) == 0);
+	readcache_get_stats(c, &s);
+	assert(s.policy == READCACHE_POLICY_LRU && s.protected_entries == 0 &&
+	       s.protected_bytes == 0);
+	options = (struct readcache_options){.has_protected_pct = true, .protected_pct = 0,
+					      .has_policy = true, .policy = READCACHE_POLICY_SLRU};
+	assert(readcache_configure(c, &options) == 0);
+	readcache_get_stats(c, &s);
+	assert(s.protected_pct == 0 && s.protected_bytes == 0);
+	assert(readcache_destroy(c) == 0);
+	puts("PASS SLRU protects 1-write/10-read fan-out from one-hit-wonder scans, online "
+	     "policy switching, size histogram, inflight gauges and atomic option validation");
+}
+
 int
 main(void)
 {
@@ -388,5 +495,6 @@ main(void)
 	concurrency();
 	random_overwrites();
 	allocation_failure_and_isolation();
+	policy_and_observability();
 	return 0;
 }

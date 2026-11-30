@@ -8,11 +8,17 @@
 #include <string.h>
 
 #define READCACHE_BUCKETS 1024
+/* A lookup count of two is enough to tell a fan-out range from a one-hit
+ * wonder: the miss leader is not a lookup, and coalesced followers and hits
+ * are.  Single-reader traffic never reaches the threshold. */
+#define READCACHE_PROMOTE_HITS 2
 
 struct readcache_entry {
 	uint64_t offset, length;
 	unsigned int refs;
-	bool indexed, loading;
+	unsigned int hits;
+	unsigned int waiter_count;
+	bool indexed, loading, in_protected;
 	void *data;
 	struct readcache_entry *hash_next;
 	struct readcache_token *waiters;
@@ -20,14 +26,52 @@ struct readcache_entry {
 	TAILQ_ENTRY(readcache_entry) all;
 };
 
+/* Named head type so the two segment lists share one pointer type. */
+TAILQ_HEAD(readcache_entry_list, readcache_entry);
+
 struct readcache {
 	pthread_mutex_t lock;
 	struct readcache_entry *buckets[READCACHE_BUCKETS];
-	TAILQ_HEAD(, readcache_entry) lru;
-	TAILQ_HEAD(, readcache_entry) all;
+	/* Eviction order: probation first, protected only when probation has no
+	 * reclaimable entry.  With the LRU policy every entry stays on
+	 * probation, so the two lists behave exactly like the original single
+	 * LRU and all existing A/B baselines remain comparable. */
+	struct readcache_entry_list probation;
+	struct readcache_entry_list protected;
+	struct readcache_entry_list all;
 	TAILQ_HEAD(, readcache_mutation) mutations;
 	struct readcache_stats stats;
+	enum readcache_policy policy;
+	unsigned int protected_pct;
+	uint64_t protected_limit;
+	uint64_t protected_bytes;
 };
+
+static uint64_t
+charge(struct readcache_entry *e)
+{
+	return sizeof(*e) + e->length;
+}
+
+/* Integer-only percentage; capacity is a byte budget, rounding is harmless. */
+static uint64_t
+protected_limit(uint64_t capacity_bytes, unsigned int pct)
+{
+	return capacity_bytes / 100 * pct;
+}
+
+static unsigned int
+size_hist_bucket(uint64_t length)
+{
+	unsigned int i;
+
+	for (i = 0; i < READCACHE_SIZE_HIST_BUCKETS - 1; i++) {
+		if (length <= (UINT64_C(4096) << i)) {
+			return i;
+		}
+	}
+	return READCACHE_SIZE_HIST_BUCKETS - 1;
+}
 
 static bool
 overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
@@ -58,8 +102,8 @@ mutating(struct readcache *c, uint64_t offset, uint64_t length)
 static void
 free_entry(struct readcache *c, struct readcache_entry *e)
 {
-	assert(!e->indexed && !e->refs && !e->waiters);
-	c->stats.allocated_bytes -= sizeof(*e) + e->length;
+	assert(!e->indexed && !e->refs && !e->waiters && !e->in_protected);
+	c->stats.allocated_bytes -= charge(e);
 	c->stats.entries--;
 	TAILQ_REMOVE(&c->all, e, all);
 	free(e->data);
@@ -80,31 +124,104 @@ unindex(struct readcache *c, struct readcache_entry *e)
 		p = &(*p)->hash_next;
 	}
 	*p = e->hash_next;
-	TAILQ_REMOVE(&c->lru, e, lru);
+	TAILQ_REMOVE(e->in_protected ? &c->protected : &c->probation, e, lru);
+	if (e->in_protected) {
+		assert(c->protected_bytes >= charge(e));
+		c->protected_bytes -= charge(e);
+		e->in_protected = false;
+	}
 	e->indexed = false;
 	if (e->refs == 0) {
 		free_entry(c, e);
 	}
 }
 
+/* Move the oldest reclaimable protected entry back to probation.  Pinned or
+ * loading entries cannot be demoted; the caller tolerates a temporarily over
+ * budget protected segment rather than evicting a live fan-out. */
+static bool
+demote_one(struct readcache *c)
+{
+	struct readcache_entry *e;
+
+	TAILQ_FOREACH (e, &c->protected, lru) {
+		if (e->refs == 0) {
+			break;
+		}
+	}
+	if (e == NULL) {
+		return false;
+	}
+	TAILQ_REMOVE(&c->protected, e, lru);
+	TAILQ_INSERT_TAIL(&c->probation, e, lru);
+	e->in_protected = false;
+	assert(c->protected_bytes >= charge(e));
+	c->protected_bytes -= charge(e);
+	c->stats.demotions++;
+	return true;
+}
+
+static void
+trim_protected(struct readcache *c)
+{
+	while (c->protected_bytes > c->protected_limit && demote_one(c)) {
+	}
+}
+
+static void
+touch(struct readcache *c, struct readcache_entry *e)
+{
+	if (c->policy == READCACHE_POLICY_SLRU && !e->in_protected &&
+	    e->hits >= READCACHE_PROMOTE_HITS) {
+		TAILQ_REMOVE(&c->probation, e, lru);
+		TAILQ_INSERT_TAIL(&c->protected, e, lru);
+		e->in_protected = true;
+		c->protected_bytes += charge(e);
+		c->stats.promotions++;
+		trim_protected(c);
+		return;
+	}
+	if (e->in_protected) {
+		TAILQ_REMOVE(&c->protected, e, lru);
+		TAILQ_INSERT_TAIL(&c->protected, e, lru);
+	} else {
+		TAILQ_REMOVE(&c->probation, e, lru);
+		TAILQ_INSERT_TAIL(&c->probation, e, lru);
+	}
+}
+
+static struct readcache_entry *
+evict_victim(struct readcache *c)
+{
+	struct readcache_entry *e;
+
+	TAILQ_FOREACH (e, &c->probation, lru) {
+		if (e->refs == 0) {
+			return e;
+		}
+	}
+	TAILQ_FOREACH (e, &c->protected, lru) {
+		if (e->refs == 0) {
+			return e;
+		}
+	}
+	return NULL;
+}
+
 static struct readcache_entry *
 allocate_entry(struct readcache *c, uint64_t offset, uint64_t length, bool *allocation_failed)
 {
 	struct readcache_entry *e, *victim;
-	uint64_t charge = sizeof(*e) + length;
+	uint64_t need = sizeof(*e) + length;
 	unsigned int b;
 
 	*allocation_failed = false;
 
-	if (charge > c->stats.capacity_bytes - sizeof(*c)) {
+	if (need > c->stats.capacity_bytes - sizeof(*c)) {
 		return NULL;
 	}
-	while (charge > c->stats.capacity_bytes - c->stats.allocated_bytes) {
-		TAILQ_FOREACH (victim, &c->lru, lru) {
-			if (victim->refs == 0) {
-				break;
-			}
-		}
+	while (need > c->stats.capacity_bytes - c->stats.allocated_bytes) {
+		victim = evict_victim(c);
 		if (victim == NULL) {
 			return NULL;
 		}
@@ -126,12 +243,15 @@ allocate_entry(struct readcache *c, uint64_t offset, uint64_t length, bool *allo
 	e->length = length;
 	e->loading = true;
 	e->indexed = true;
+	e->in_protected = false;
+	e->hits = 0;
+	e->waiter_count = 0;
 	b = bucket(c, offset);
 	e->hash_next = c->buckets[b];
 	c->buckets[b] = e;
-	TAILQ_INSERT_TAIL(&c->lru, e, lru);
+	TAILQ_INSERT_TAIL(&c->probation, e, lru);
 	TAILQ_INSERT_TAIL(&c->all, e, all);
-	c->stats.allocated_bytes += charge;
+	c->stats.allocated_bytes += charge(e);
 	if (c->stats.allocated_bytes > c->stats.peak_bytes) {
 		c->stats.peak_bytes = c->stats.allocated_bytes;
 	}
@@ -156,15 +276,19 @@ readcache_create(uint64_t capacity_bytes, uint64_t max_io_bytes)
 		free(c);
 		return NULL;
 	}
-	TAILQ_INIT(&c->lru);
+	TAILQ_INIT(&c->probation);
+	TAILQ_INIT(&c->protected);
 	TAILQ_INIT(&c->all);
 	TAILQ_INIT(&c->mutations);
+	c->policy = READCACHE_POLICY_LRU;
+	c->protected_pct = 50;
 	c->stats.capacity_bytes = capacity_bytes;
 	c->stats.enabled = true;
 	c->stats.generation = 1;
 	c->stats.stats_epoch = 1;
 	c->stats.max_io_bytes = max_io_bytes;
 	c->stats.allocated_bytes = c->stats.peak_bytes = sizeof(*c);
+	c->protected_limit = protected_limit(capacity_bytes, c->protected_pct);
 	return c;
 }
 
@@ -178,25 +302,16 @@ readcache_destroy(struct readcache *c)
 		pthread_mutex_unlock(&c->lock);
 		return -EBUSY;
 	}
-	TAILQ_FOREACH (e, &c->lru, lru) {
+	/* Iterate all entries, not just an LRU list: invalidated entries pinned
+	 * by readers are still live and must keep the cache alive. */
+	TAILQ_FOREACH (e, &c->all, all) {
 		if (e->refs != 0) {
 			pthread_mutex_unlock(&c->lock);
 			return -EBUSY;
 		}
 	}
-	/* Unindexed but pinned entries are not on the LRU. */
-	if (c->stats.entries != 0) {
-		uint64_t indexed = 0;
-
-		TAILQ_FOREACH (e, &c->lru, lru) {
-			indexed++;
-		}
-		if (indexed != c->stats.entries) {
-			pthread_mutex_unlock(&c->lock);
-			return -EBUSY;
-		}
-	}
-	while ((e = TAILQ_FIRST(&c->lru)) != NULL) {
+	while ((e = TAILQ_FIRST(&c->all)) != NULL) {
+		assert(e->indexed);
 		unindex(c, e);
 	}
 	pthread_mutex_unlock(&c->lock);
@@ -222,6 +337,7 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 	pthread_mutex_lock(&c->lock);
 	c->stats.read_requests++;
 	c->stats.read_bytes += length;
+	c->stats.size_hist[size_hist_bucket(length)]++;
 	if (length == 0 || length - 1 > UINT64_MAX - offset) {
 		c->stats.bypass_invalid++;
 		goto bypass;
@@ -246,13 +362,17 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 			if (e->offset <= offset && offset - e->offset <= e->length &&
 			    length <= e->length - (offset - e->offset)) {
 				e->refs++;
+				e->hits++;
 				t->entry = e;
 				t->data_offset = offset - e->offset;
-				TAILQ_REMOVE(&c->lru, e, lru);
-				TAILQ_INSERT_TAIL(&c->lru, e, lru);
+				touch(c, e);
 				if (e->loading) {
 					t->next = e->waiters;
 					e->waiters = t;
+					e->waiter_count++;
+					if (e->waiter_count > c->stats.max_waiters) {
+						c->stats.max_waiters = e->waiter_count;
+					}
 					c->stats.coalesced++;
 					c->stats.coalesced_bytes += length;
 					result = READCACHE_WAIT;
@@ -343,6 +463,7 @@ readcache_fill(struct readcache *c, struct readcache_token *leader, const struct
 	pthread_mutex_lock(&c->lock);
 	assert(e->loading);
 	e->loading = false;
+	e->waiter_count = 0;
 	if (success) {
 		c->stats.read_fills++;
 	} else {
@@ -468,13 +589,23 @@ readcache_get_stats(struct readcache *c, struct readcache_stats *stats)
 
 	pthread_mutex_lock(&c->lock);
 	*stats = c->stats;
+	stats->policy = (uint8_t)c->policy;
+	stats->protected_pct = (uint8_t)c->protected_pct;
+	stats->protected_bytes = c->protected_bytes;
 	TAILQ_FOREACH (e, &c->all, all) {
 		if (e->refs != 0) {
-			stats->pinned_bytes += sizeof(*e) + e->length;
+			stats->pinned_bytes += charge(e);
 			stats->pinned_entries++;
 		}
-		stats->loading_entries += e->loading;
+		if (e->loading) {
+			stats->loading_entries++;
+			stats->inflight_bytes += charge(e);
+		}
 		stats->ready_entries += e->indexed && !e->loading;
+		if (e->indexed) {
+			stats->protected_entries += e->in_protected;
+			stats->probation_entries += !e->in_protected;
+		}
 	}
 	pthread_mutex_unlock(&c->lock);
 }
@@ -486,6 +617,14 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 	uint64_t evictable = 0;
 
 	pthread_mutex_lock(&c->lock);
+	/* Validate everything before mutating state: a mixed request must be
+	 * all-or-nothing, including the new policy fields. */
+	if ((options->has_policy && options->policy != READCACHE_POLICY_LRU &&
+	     options->policy != READCACHE_POLICY_SLRU) ||
+	    (options->has_protected_pct && options->protected_pct > 100)) {
+		pthread_mutex_unlock(&c->lock);
+		return -EINVAL;
+	}
 	if (options->has_capacity) {
 		if (options->capacity_bytes < sizeof(*c) + sizeof(*e) + 1) {
 			pthread_mutex_unlock(&c->lock);
@@ -493,7 +632,7 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 		}
 		TAILQ_FOREACH (e, &c->all, all) {
 			if (e->refs == 0) {
-				evictable += sizeof(*e) + e->length;
+				evictable += charge(e);
 			}
 		}
 		if (c->stats.allocated_bytes - evictable > options->capacity_bytes) {
@@ -512,16 +651,33 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 	}
 	if (options->has_capacity) {
 		while (c->stats.allocated_bytes > options->capacity_bytes) {
-			TAILQ_FOREACH (e, &c->lru, lru) {
-				if (e->refs == 0) {
-					break;
-				}
-			}
+			e = evict_victim(c);
 			assert(e != NULL);
 			c->stats.evictions++;
 			unindex(c, e);
 		}
 		c->stats.capacity_bytes = options->capacity_bytes;
+	}
+	if (options->has_policy) {
+		if (options->policy == READCACHE_POLICY_LRU) {
+			/* Collapse the two segments into one LRU, newest last. */
+			while ((e = TAILQ_FIRST(&c->protected)) != NULL) {
+				TAILQ_REMOVE(&c->protected, e, lru);
+				TAILQ_INSERT_TAIL(&c->probation, e, lru);
+				e->in_protected = false;
+			}
+			c->protected_bytes = 0;
+		}
+		c->policy = options->policy;
+	}
+	if (options->has_protected_pct) {
+		c->protected_pct = options->protected_pct;
+	}
+	if (options->has_capacity || options->has_policy || options->has_protected_pct) {
+		c->protected_limit = protected_limit(c->stats.capacity_bytes, c->protected_pct);
+		if (c->policy == READCACHE_POLICY_SLRU) {
+			trim_protected(c);
+		}
 	}
 	if (options->reset_stats) {
 		struct readcache_stats old = c->stats;
@@ -546,6 +702,7 @@ readcache_record_external_bypass(struct readcache *c, uint64_t length)
 	pthread_mutex_lock(&c->lock);
 	c->stats.read_requests++;
 	c->stats.read_bytes += length;
+	c->stats.size_hist[size_hist_bucket(length)]++;
 	c->stats.bypasses++;
 	c->stats.bypass_bytes += length;
 	c->stats.bypass_external++;
