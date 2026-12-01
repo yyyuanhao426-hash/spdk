@@ -130,11 +130,15 @@ def main():
     if args.thread_sanitize:
         flags += ['-fsanitize=thread', '-fno-omit-frame-pointer', '-no-pie']
     with tempfile.TemporaryDirectory(prefix='spdk-readcache-test-') as tmp:
+        pool = str(Path(tmp) / 'pool')
+        subprocess.run(flags + [str(ROOT / 'test/readcache/pool.c'), '-Wl,--gc-sections',
+                                '-o', pool], check=True)
+        subprocess.run([pool], check=True)
         for name in ('core', 'bdev', 'rpc', 'writeback', 'profile'):
             binary = str(Path(tmp) / name)
             subprocess.run(flags + (['-Wno-pointer-sign'] if name == 'rpc' else []) + [str(ROOT / 'module/bdev/readcache/readcache.c'),
                 str(ROOT / 'module/bdev/readcache/writeback.c'),
-                str(ROOT / f'test/readcache/{name}.c'),
+                str(ROOT / f'test/readcache/{name}.c'), str(ROOT / 'test/readcache/lease_mock.c'),
                 *([str(p) for p in sorted((ROOT / 'lib/json').glob('*.c'))] if name == 'rpc' else []),
                 '-Wl,--gc-sections',
                 *(['-Wl,--wrap=malloc'] if name == 'core' else []),

@@ -445,6 +445,18 @@ nvmf_bdev_zcopy_enabled(struct spdk_bdev *bdev)
 	return spdk_bdev_io_type_supported(bdev, SPDK_BDEV_IO_TYPE_ZCOPY);
 }
 
+static void
+nvmf_bdev_set_iobuf_exchange(struct spdk_nvmf_request *req, struct spdk_bdev *bdev,
+			     uint64_t length, struct spdk_bdev_ext_io_opts *opts)
+{
+	if (req->iobuf_exchange && req->qpair->transport->ops->type == SPDK_NVME_TRANSPORT_URMA &&
+	    length == req->length && !req->memory_domain &&
+	    !req->accel_sequence && !spdk_bdev_get_md_size(bdev)) {
+		opts->size = sizeof(*opts);
+		opts->iobuf_exchange = req->iobuf_exchange;
+	}
+}
+
 int
 nvmf_bdev_ctrlr_read_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
 			 struct spdk_io_channel *ch, struct spdk_nvmf_request *req)
@@ -490,6 +502,7 @@ nvmf_bdev_ctrlr_read_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
 	if (nvmf_bdev_p99_trace_enabled(req)) {
 		req->p99_read_submit_tick = spdk_get_ticks();
 	}
+	nvmf_bdev_set_iobuf_exchange(req, bdev, num_blocks * block_size, &opts);
 	rc = spdk_bdev_readv_blocks_ext(desc, ch, req->iov, req->iovcnt, start_lba, num_blocks,
 					nvmf_bdev_ctrlr_complete_cmd, req, &opts);
 	if (nvmf_bdev_p99_trace_enabled(req)) {
@@ -546,6 +559,7 @@ nvmf_bdev_ctrlr_write_cmd(struct spdk_bdev *bdev, struct spdk_bdev_desc *desc,
 
 	assert(!spdk_nvmf_request_using_zcopy(req));
 
+	nvmf_bdev_set_iobuf_exchange(req, bdev, num_blocks * block_size, &opts);
 	rc = spdk_bdev_writev_blocks_ext(desc, ch, req->iov, req->iovcnt, start_lba, num_blocks,
 					 nvmf_bdev_ctrlr_complete_cmd, req, &opts);
 	if (spdk_unlikely(rc)) {

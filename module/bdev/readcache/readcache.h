@@ -8,6 +8,7 @@
 #include <sys/uio.h>
 #include <sys/queue.h>
 #include "writeback.h"
+#include "spdk_internal/iobuf_lease.h"
 
 struct readcache;
 struct readcache_entry;
@@ -19,7 +20,7 @@ struct readcache_token {
 	struct readcache_token *next;
 	uint64_t data_offset, length;
 	atomic_bool ready;
-	bool success;
+	bool success, shared;
 };
 
 /* Owner-thread sampled profiling. Channels register embedded storage; RPC reads
@@ -105,6 +106,7 @@ struct readcache_stats {
 	uint64_t pinned_bytes, pinned_entries, loading_entries, ready_entries;
 	uint64_t generation, stats_epoch;
 	uint64_t io_errors;
+	uint64_t direct_fills, direct_hits, direct_warms;
 	/* SLRU / inflight observability. */
 	uint64_t promotions, demotions, max_waiters, inflight_bytes;
 	uint64_t protected_bytes, protected_entries, probation_entries;
@@ -150,5 +152,16 @@ void readcache_get_stats(struct readcache *cache, struct readcache_stats *stats)
 int readcache_configure(struct readcache *cache, const struct readcache_options *options);
 void readcache_record_external_bypass(struct readcache *cache, uint64_t length);
 void readcache_record_io_error(struct readcache *cache);
+
+void readcache_reap_dma(struct readcache *cache);
+struct spdk_iobuf_lease *readcache_dirty_slot(struct readcache *cache, uint64_t length, void *hint);
+enum readcache_result readcache_acquire_iobuf(struct readcache *c, uint64_t offset,
+		uint64_t length, struct readcache_token *t, struct spdk_iobuf_exchange *exchange);
+bool readcache_share(struct readcache_token *t, struct spdk_iobuf_exchange *exchange);
+void readcache_fill_iobuf(struct readcache *c, struct readcache_token *leader,
+		const struct iovec *iov, int iovcnt, bool success, struct spdk_iobuf_exchange *exchange);
+void readcache_end_mutation_iobuf(struct readcache *c, struct readcache_mutation *mutation,
+		const struct iovec *iov, int iovcnt, bool warm, struct spdk_iobuf_exchange *exchange,
+		struct spdk_iobuf_lease *committed);
 
 #endif

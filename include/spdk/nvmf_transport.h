@@ -125,8 +125,9 @@ struct spdk_nvmf_request {
 	uint64_t			p99_read_wait_ticks;
 	uint32_t			p99_read_enomem_count;
 	uint32_t			p99_trace_enabled;
+	struct spdk_iobuf_exchange *iobuf_exchange;
 };
-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_request) == 808, "Incorrect size");
+SPDK_STATIC_ASSERT(sizeof(struct spdk_nvmf_request) == 816, "Incorrect size");
 
 enum spdk_nvmf_qpair_state {
 	SPDK_NVMF_QPAIR_UNINITIALIZED = 0,

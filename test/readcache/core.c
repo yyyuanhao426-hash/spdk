@@ -484,9 +484,38 @@ policy_and_observability(void)
 	     "policy switching, size histogram, inflight gauges and atomic option validation");
 }
 
+static void
+direct_write_subrange(void)
+{
+	struct readcache *c = readcache_create(CAPACITY, BLOCK);
+	struct readcache_mutation m;
+	struct readcache_token t;
+	struct spdk_iobuf_exchange write = {}, read = {};
+	struct iovec iov = {.iov_base = malloc(BLOCK), .iov_len = BLOCK};
+	const size_t offset = 512;
+
+	assert(iov.iov_base && c);
+	memset(iov.iov_base, 0x35, BLOCK);
+	write.original = iov;
+	readcache_begin_mutation(c, 0, BLOCK, &m);
+	readcache_end_mutation_iobuf(c, &m, &iov, 1, true, &write, NULL);
+	assert(write.replacement && write.lease->data == iov.iov_base);
+	assert(readcache_acquire(c, offset, BLOCK - offset, &t) == READCACHE_HIT);
+	assert(readcache_share(&t, &read));
+	assert(read.dma_source == (char *)iov.iov_base + offset);
+	readcache_release(c, &t);
+	spdk_iobuf_exchange_finish(&write, &iov);
+	free(iov.iov_base);
+	assert(readcache_destroy(c) == 0);
+	assert(*(char *)read.dma_source == 0x35);
+	spdk_iobuf_exchange_finish(&read, NULL);
+	puts("PASS backend-complete write and subrange DMA survive namespace destruction");
+}
+
 int
 main(void)
 {
+	direct_write_subrange();
 	subrange_and_control();
 	fanout();
 	overwrite();

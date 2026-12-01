@@ -3,6 +3,7 @@
  *   All rights reserved.
  */
 
+#include "spdk_internal/iobuf_lease.h"
 #include "spdk/env.h"
 #include "spdk/util.h"
 #include "spdk/likely.h"
@@ -56,6 +57,7 @@ struct iobuf_module {
 };
 
 struct iobuf_node {
+	uint64_t leased[2];
 	struct spdk_ring		*small_pool;
 	struct spdk_ring		*large_pool;
 	void				*small_pool_base;
@@ -87,6 +89,82 @@ static struct iobuf g_iobuf = {
 		.large_bufsize = IOBUF_DEFAULT_LARGE_BUFSIZE,
 	},
 };
+
+uint64_t
+spdk_iobuf_lease_capacity(uint64_t len)
+{
+	if (len && len <= g_iobuf.opts.small_bufsize) {
+		return g_iobuf.opts.small_bufsize;
+	}
+	if (!len || len > g_iobuf.opts.large_bufsize) {
+		return 0;
+	}
+	return g_iobuf.opts.large_bufsize;
+}
+
+struct spdk_iobuf_lease *
+spdk_iobuf_lease_get(uint64_t len, void *same_node_as)
+{
+	uint64_t capacity = spdk_iobuf_lease_capacity(len);
+	bool large = len > g_iobuf.opts.small_bufsize;
+	int32_t id = 0;
+	struct iobuf_node *node;
+	struct spdk_ring *ring;
+	struct spdk_iobuf_lease *lease;
+	uint64_t limit = (large ? g_iobuf.opts.large_pool_count : g_iobuf.opts.small_pool_count) / 4;
+
+	if (!g_iobuf_is_initialized || !capacity) {
+		errno = EINVAL;
+		return NULL;
+	}
+	if (g_iobuf.opts.enable_numa) {
+		id = same_node_as ? spdk_mem_get_numa_id(same_node_as, NULL) : spdk_env_get_first_numa_id();
+	}
+	if (id < 0 || id >= SPDK_CONFIG_MAX_NUMA_NODES) {
+		errno = EINVAL;
+		return NULL;
+	}
+	node = &g_iobuf.node[id];
+	ring = large ? node->large_pool : node->small_pool;
+	/* All namespaces share this quota. Leave ring headroom as well as
+	 * limiting retained slots, even when per-thread caches hold buffers. */
+	if (!ring || spdk_ring_count(ring) <= limit / 2) {
+		errno = EAGAIN;
+		return NULL;
+	}
+	if (__atomic_add_fetch(&node->leased[large], 1, __ATOMIC_RELAXED) > limit) {
+		errno = EAGAIN;
+		__atomic_fetch_sub(&node->leased[large], 1, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	lease = malloc(sizeof(*lease));
+	if (!lease || !spdk_ring_dequeue(ring, &lease->data, 1)) {
+		errno = lease ? EAGAIN : ENOMEM;
+		free(lease);
+		__atomic_fetch_sub(&node->leased[large], 1, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	lease->refs = 1;
+	lease->node = id;
+	lease->capacity = capacity;
+	return lease;
+}
+
+void
+spdk_iobuf_lease_put(struct spdk_iobuf_lease *lease)
+{
+	if (lease && __atomic_sub_fetch(&lease->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+		struct iobuf_node *node = &g_iobuf.node[lease->node];
+		bool large = lease->capacity != g_iobuf.opts.small_bufsize;
+		size_t n = spdk_ring_enqueue(large ? node->large_pool : node->small_pool,
+					     &lease->data, 1, NULL);
+
+		assert(n == 1);
+		(void)n;
+		__atomic_fetch_sub(&node->leased[large], 1, __ATOMIC_RELAXED);
+		free(lease);
+	}
+}
 
 struct iobuf_get_stats_ctx {
 	struct spdk_iobuf_module_stats	*modules;

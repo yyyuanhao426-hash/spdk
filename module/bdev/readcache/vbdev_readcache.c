@@ -53,6 +53,7 @@ struct readcache_background {
 	struct readcache_mutation mutation;
 	struct spdk_bdev_io_wait_entry wait;
 	struct iovec iov;
+	struct spdk_iobuf_lease *lease;
 	bool submitted, mutating;
 	TAILQ_ENTRY(readcache_background) link;
 };
@@ -127,6 +128,20 @@ readcache_host_buffers(struct spdk_bdev_io *bio)
 	       bio->u.bdev.md_buf == NULL;
 }
 
+static struct spdk_iobuf_exchange *
+readcache_exchange(struct spdk_bdev_io *bio)
+{
+	struct spdk_iobuf_exchange *x = bio->iobuf_exchange;
+	struct iovec *iov = bio->u.bdev.iovs;
+
+	if (!x || x->lease || bio->u.bdev.iovcnt != 1 || !readcache_host_buffers(bio) ||
+	    iov->iov_base != x->original.iov_base || iov->iov_len != x->original.iov_len ||
+	    iov->iov_len != readcache_length(bio)) {
+		return NULL;
+	}
+	return x;
+}
+
 static void
 readcache_finish_local(struct readcache_io *io)
 {
@@ -136,15 +151,15 @@ readcache_finish_local(struct readcache_io *io)
 	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
 
 	readcache_profile_begin(&ch->profile);
-	success = readcache_copy(&io->token, bio->u.bdev.iovs, bio->u.bdev.iovcnt);
+	success = readcache_share(&io->token, readcache_exchange(bio)) ||
+		  readcache_copy(&io->token, bio->u.bdev.iovs, bio->u.bdev.iovcnt);
 	readcache_profile_end();
 
 	if (!success) {
 		readcache_record_io_error(dev->cache);
 	}
 
-	/* Copy into the request's original iobuf. Cache memory is never exposed to
-	 * URMA or returned to the iobuf allocator; normal data-CQE ownership remains. */
+	/* The transport holds its own slot reference through completion. */
 	readcache_profile_begin(&ch->profile);
 	readcache_release(dev->cache, &io->token);
 	readcache_profile_end();
@@ -208,19 +223,19 @@ readcache_end_io(struct spdk_bdev_io *bio, bool success)
 
 	readcache_profile_begin(&ch->profile);
 	if (io->token.entry != NULL) {
-		readcache_fill(dev->cache, &io->token, bio->u.bdev.iovs, bio->u.bdev.iovcnt,
-			       success);
+		readcache_fill_iobuf(dev->cache, &io->token, bio->u.bdev.iovs, bio->u.bdev.iovcnt,
+				     success, readcache_exchange(bio));
 		readcache_release(dev->cache, &io->token);
 	}
 	if (io->mutating) {
 		bool is_write = bio->type == SPDK_BDEV_IO_TYPE_WRITE;
 
-		readcache_end_mutation(dev->cache, &io->mutation,
+		readcache_end_mutation_iobuf(dev->cache, &io->mutation,
 				       is_write ? bio->u.bdev.iovs : NULL,
 				       is_write ? bio->u.bdev.iovcnt : 0,
 				       success && bio->type == SPDK_BDEV_IO_TYPE_WRITE &&
 					       atomic_load(&dev->populate_on_write) &&
-					       readcache_host_buffers(bio));
+					       readcache_host_buffers(bio), is_write ? readcache_exchange(bio) : NULL, NULL);
 		io->mutating = false;
 	}
 	readcache_profile_end();
@@ -238,7 +253,8 @@ readcache_background_finish(struct readcache_background *bg, bool success)
 	if (bg->mutating) {
 		/* W2 publishes its committed payload even when R1 warming is off. */
 		readcache_profile_begin(&ch->profile);
-		readcache_end_mutation(dev->cache, &bg->mutation, &bg->iov, 1, success);
+		readcache_end_mutation_iobuf(dev->cache, &bg->mutation, &bg->iov, 1, success,
+					     NULL, bg->lease);
 		readcache_profile_end();
 	}
 	if (!success) {
@@ -248,7 +264,7 @@ readcache_background_finish(struct readcache_background *bg, bool success)
 			    dev->bdev.name, bg->gate.sequence);
 	}
 	TAILQ_REMOVE(&ch->background, bg, link);
-	spdk_dma_free(bg->iov.iov_base);
+	spdk_iobuf_lease_put(bg->lease);
 	/* Keep the range reservation through cache publication and DMA release. */
 	writeback_leave(dev->writeback, &bg->gate, success, readcache_now_us());
 	free(bg);
@@ -308,6 +324,7 @@ readcache_early_write(struct readcache_io *io)
 	struct readcache_bdev *dev = readcache_device(bio);
 	struct readcache_background *bg;
 	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
+	struct spdk_iobuf_exchange *exchange;
 	uint64_t length, copied = 0, charge, alloc_size;
 	size_t align = (size_t)1 << dev->bdev.required_alignment;
 	int i;
@@ -326,8 +343,11 @@ readcache_early_write(struct readcache_io *io)
 	if (length > SIZE_MAX - align - sizeof(*bg)) {
 		return false;
 	}
-	alloc_size = (length + align - 1) / align * align;
-	charge = sizeof(*bg) + alloc_size;
+	alloc_size = spdk_iobuf_lease_capacity(length);
+	if (!alloc_size) {
+		return false;
+	}
+	charge = sizeof(*bg) + sizeof(*bg->lease) + alloc_size;
 	if (!writeback_reserve(dev->writeback, charge, readcache_now_us())) {
 		return false;
 	}
@@ -335,11 +355,19 @@ readcache_early_write(struct readcache_io *io)
 	if (!bg) {
 		goto unreserve;
 	}
-	bg->iov.iov_base = spdk_dma_malloc(alloc_size, align, NULL);
-	if (!bg->iov.iov_base) {
+	exchange = readcache_exchange(bio);
+	bg->lease = readcache_dirty_slot(dev->cache, length, exchange ? exchange->original.iov_base : NULL);
+	if (!bg->lease) {
 		goto free_bg;
 	}
+	bg->iov.iov_base = exchange ? exchange->original.iov_base : bg->lease->data;
+	if ((uintptr_t)bg->iov.iov_base % align) {
+		goto free_dma;
+	}
 	bg->iov.iov_len = length;
+	if (exchange) {
+		copied = length;
+	}
 	for (i = 0; i < bio->u.bdev.iovcnt && copied < length; i++) {
 		size_t n = spdk_min(bio->u.bdev.iovs[i].iov_len, length - copied);
 
@@ -365,13 +393,16 @@ readcache_early_write(struct readcache_io *io)
 		spdk_put_io_channel(bg->channel);
 		goto free_dma;
 	}
+	if (exchange) {
+		spdk_iobuf_exchange_take(exchange, bg->lease);
+	}
 	TAILQ_INSERT_TAIL(&ch->background, bg, link);
 	/* The channel poller submits independently on its next turn. No background
 	 * callback can ever access or complete bio after this completion. */
 	spdk_bdev_io_complete(bio, SPDK_BDEV_IO_STATUS_SUCCESS);
 	return true;
 free_dma:
-	spdk_dma_free(bg->iov.iov_base);
+	spdk_iobuf_lease_put(bg->lease);
 free_bg:
 	free(bg);
 unreserve:
@@ -528,8 +559,8 @@ readcache_read_ready(struct spdk_io_channel *channel, struct spdk_bdev_io *bio, 
 		return;
 	}
 	readcache_profile_begin(&ch->profile);
-	result = readcache_acquire(dev->cache, readcache_offset(bio), readcache_length(bio),
-				   &io->token);
+	result = readcache_acquire_iobuf(dev->cache, readcache_offset(bio), readcache_length(bio),
+					 &io->token, readcache_exchange(bio));
 	readcache_profile_end();
 	if (result == READCACHE_HIT) {
 		readcache_finish_local(io);
@@ -691,6 +722,7 @@ readcache_cleanup_poll(void *ctx)
 	struct readcache_bdev *dev = ctx;
 
 	if (!atomic_load_explicit(&dev->channels_gone, memory_order_acquire)) {
+		readcache_reap_dma(dev->cache);
 		return SPDK_POLLER_IDLE;
 	}
 	assert(dev->open_thread == spdk_get_thread());

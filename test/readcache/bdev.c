@@ -10,9 +10,10 @@ static unsigned int reads, writes, pending_count, completed;
 static uintptr_t current_channel;
 static int submit_error, queue_error;
 static bool fail_get_buf;
-static bool fail_dma;
+extern bool fail_lease;
+extern unsigned int live_leases;
 static uint64_t test_now_us = 1;
-static unsigned int dma_live, channel_holds;
+static unsigned int channel_holds;
 static uint32_t last_read_cdw12 = UINT32_MAX, last_read_cdw13 = UINT32_MAX;
 static struct spdk_io_channel *held_channels[128];
 static struct spdk_bdev_io_wait_entry *queued;
@@ -108,28 +109,6 @@ uint64_t
 spdk_get_ticks_hz(void)
 {
 	return 1000000;
-}
-
-void *
-spdk_dma_malloc(size_t size, size_t align, uint64_t *unused)
-{
-	void *p = NULL;
-
-	if (fail_dma) {
-		fail_dma = false;
-		return NULL;
-	}
-	assert(!posix_memalign(&p, align, size));
-	dma_live++;
-	return p;
-}
-
-void
-spdk_dma_free(void *p)
-{
-	assert(p && dma_live);
-	dma_live--;
-	free(p);
 }
 
 #ifndef READCACHE_REAL_JSON

@@ -20,7 +20,7 @@ struct readcache_entry {
 	unsigned int hits;
 	unsigned int waiter_count;
 	bool indexed, loading, in_protected;
-	void *data;
+	struct spdk_iobuf_lease *lease;
 	struct readcache_entry *hash_next;
 	struct readcache_token *waiters;
 	TAILQ_ENTRY(readcache_entry) lru;
@@ -42,6 +42,8 @@ struct readcache {
 	struct readcache_entry_list probation;
 	struct readcache_entry_list protected;
 	struct readcache_entry_list all;
+	atomic_bool reap_pending;
+	struct readcache_entry_list retired; /* Unindexed, still in use by DMA. */
 	TAILQ_HEAD(, readcache_mutation) mutations;
 	struct readcache_stats stats;
 	enum readcache_policy policy;
@@ -219,7 +221,7 @@ cache_fixed_charge(void)
 static uint64_t
 charge(struct readcache_entry *e)
 {
-	return sizeof(*e) + e->length;
+	return sizeof(*e) + sizeof(*e->lease) + e->lease->capacity;
 }
 
 /* Integer-only percentage; capacity is a byte budget, rounding is harmless. */
@@ -283,9 +285,53 @@ free_entry(struct readcache *c, struct readcache_entry *e)
 	TAILQ_REMOVE(&c->all, e, all);
 	start = profile_now();
 	bytes = e->length;
-	free(e->data);
+	spdk_iobuf_lease_put(e->lease);
 	free(e);
 	profile_record(READCACHE_P_FREE, start, bytes);
+}
+
+static bool
+entry_reclaimable(struct readcache_entry *e)
+{
+	return e->refs == 0 && __atomic_load_n(&e->lease->refs, __ATOMIC_RELAXED) == 1;
+}
+
+/* Once unindexed, new readers cannot acquire a reference. A transport may
+ * finish on another thread or even after this namespace has been destroyed. */
+static void
+retire_entry(struct readcache *c, struct readcache_entry *e)
+{
+	if (entry_reclaimable(e)) {
+		free_entry(c, e);
+	} else {
+		TAILQ_INSERT_TAIL(&c->retired, e, lru);
+		atomic_store_explicit(&c->reap_pending, true, memory_order_relaxed);
+	}
+}
+
+static void
+reap_retired(struct readcache *c)
+{
+	struct readcache_entry *e, *next;
+
+	for (e = TAILQ_FIRST(&c->retired); e; e = next) {
+		next = TAILQ_NEXT(e, lru);
+		if (entry_reclaimable(e)) {
+			TAILQ_REMOVE(&c->retired, e, lru);
+			free_entry(c, e);
+		}
+	}
+	atomic_store_explicit(&c->reap_pending, !TAILQ_EMPTY(&c->retired), memory_order_relaxed);
+}
+
+void
+readcache_reap_dma(struct readcache *c)
+{
+	if (atomic_load_explicit(&c->reap_pending, memory_order_relaxed)) {
+		cache_lock(c);
+		reap_retired(c);
+		cache_unlock(c);
+	}
 }
 
 static void
@@ -310,7 +356,7 @@ unindex(struct readcache *c, struct readcache_entry *e)
 	}
 	e->indexed = false;
 	if (e->refs == 0) {
-		free_entry(c, e);
+		retire_entry(c, e);
 	}
 }
 
@@ -369,39 +415,78 @@ touch(struct readcache *c, struct readcache_entry *e)
 }
 
 static struct readcache_entry *
-evict_victim(struct readcache *c)
+evict_victim(struct readcache *c, uint64_t slot_size)
 {
 	struct readcache_entry *e;
 
 	TAILQ_FOREACH (e, &c->probation, lru) {
-		if (e->refs == 0) {
+		if (entry_reclaimable(e) && (!slot_size || e->lease->capacity == slot_size)) {
 			return e;
 		}
 	}
 	TAILQ_FOREACH (e, &c->protected, lru) {
-		if (e->refs == 0) {
+		if (entry_reclaimable(e) && (!slot_size || e->lease->capacity == slot_size)) {
 			return e;
 		}
 	}
 	return NULL;
 }
 
+/* One bounded reclamation attempt on physical pool pressure. Dirty admission
+ * uses the same rule so a full CLEAN cache cannot permanently crowd it out. */
+static struct spdk_iobuf_lease *
+get_slot(struct readcache *c, uint64_t length, void *hint)
+{
+	struct spdk_iobuf_lease *lease = spdk_iobuf_lease_get(length, hint);
+	struct readcache_entry *victim;
+
+	if (!lease && errno == EAGAIN && !TAILQ_EMPTY(&c->retired)) {
+		reap_retired(c);
+		lease = spdk_iobuf_lease_get(length, hint);
+	}
+	if (!lease && errno == EAGAIN) {
+		victim = evict_victim(c, spdk_iobuf_lease_capacity(length));
+		if (victim) {
+			unindex(c, victim);
+			c->stats.evictions++;
+			lease = spdk_iobuf_lease_get(length, hint);
+		}
+	}
+	return lease;
+}
+
+struct spdk_iobuf_lease *
+readcache_dirty_slot(struct readcache *c, uint64_t length, void *hint)
+{
+	struct spdk_iobuf_lease *lease;
+
+	cache_lock(c);
+	lease = get_slot(c, length, hint);
+	cache_unlock(c);
+	return lease;
+}
+
 static struct readcache_entry *
-allocate_entry(struct readcache *c, uint64_t offset, uint64_t length, bool *allocation_failed)
+allocate_entry(struct readcache *c, uint64_t offset, uint64_t length, bool *allocation_failed,
+	       struct spdk_iobuf_exchange *exchange, struct spdk_iobuf_lease *committed)
 {
 	struct readcache_entry *e, *victim;
-	uint64_t need = sizeof(*e) + length;
+	uint64_t capacity = spdk_iobuf_lease_capacity(length);
+	uint64_t need = sizeof(*e) + sizeof(*e->lease) + capacity;
 	unsigned int b;
 	uint64_t start;
 
 	*allocation_failed = false;
 
-	if (need > c->stats.capacity_bytes - cache_fixed_charge()) {
+	if (!capacity || need > c->stats.capacity_bytes - cache_fixed_charge()) {
 		return NULL;
+	}
+	if (need > c->stats.capacity_bytes - c->stats.allocated_bytes) {
+		reap_retired(c);
 	}
 	while (need > c->stats.capacity_bytes - c->stats.allocated_bytes) {
 		start = profile_now();
-		victim = evict_victim(c);
+		victim = evict_victim(c, 0);
 		if (victim == NULL) {
 			return NULL;
 		}
@@ -416,8 +501,15 @@ allocate_entry(struct readcache *c, uint64_t offset, uint64_t length, bool *allo
 		profile_record(READCACHE_P_ALLOCATE, start, length);
 		return NULL;
 	}
-	e->data = malloc(length);
-	if (e->data == NULL) {
+	if (committed) {
+		spdk_iobuf_lease_ref(committed);
+		e->lease = committed;
+	} else {
+		void *hint = exchange ? exchange->original.iov_base : NULL;
+
+		e->lease = get_slot(c, length, hint);
+	}
+	if (e->lease == NULL) {
 		*allocation_failed = true;
 		free(e);
 		profile_record(READCACHE_P_ALLOCATE, start, length);
@@ -464,6 +556,8 @@ readcache_create(uint64_t capacity_bytes, uint64_t max_io_bytes)
 	TAILQ_INIT(&c->probation);
 	TAILQ_INIT(&c->protected);
 	TAILQ_INIT(&c->all);
+	TAILQ_INIT(&c->retired);
+	atomic_init(&c->reap_pending, false);
 	TAILQ_INIT(&c->mutations);
 	c->policy = READCACHE_POLICY_LRU;
 	c->protected_pct = 50;
@@ -496,8 +590,12 @@ readcache_destroy(struct readcache *c)
 		}
 	}
 	while ((e = TAILQ_FIRST(&c->all)) != NULL) {
-		assert(e->indexed);
-		unindex(c, e);
+		if (e->indexed) {
+			unindex(c, e);
+		} else {
+			TAILQ_REMOVE(&c->retired, e, lru);
+			free_entry(c, e);
+		}
 	}
 	cache_unlock(c);
 	pthread_mutex_destroy(&c->lock);
@@ -508,6 +606,13 @@ readcache_destroy(struct readcache *c)
 enum readcache_result
 readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct readcache_token *t)
 {
+	return readcache_acquire_iobuf(c, offset, length, t, NULL);
+}
+
+enum readcache_result
+readcache_acquire_iobuf(struct readcache *c, uint64_t offset, uint64_t length,
+			struct readcache_token *t, struct spdk_iobuf_exchange *exchange)
+{
 	struct readcache_entry *e;
 	enum readcache_result result;
 	unsigned int i, b;
@@ -517,6 +622,7 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 	t->entry = NULL;
 	t->next = NULL;
 	t->success = false;
+	t->shared = false;
 	t->data_offset = 0;
 	t->length = length;
 	atomic_init(&t->ready, false);
@@ -579,7 +685,7 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 		}
 	}
 	profile_record(READCACHE_P_LOOKUP, start, examined);
-	e = allocate_entry(c, offset, length, &allocation_failed);
+	e = allocate_entry(c, offset, length, &allocation_failed, exchange, NULL);
 	if (e == NULL) {
 		if (allocation_failed) {
 			c->stats.bypass_alloc++;
@@ -636,23 +742,45 @@ readcache_copy(struct readcache_token *t, struct iovec *iov, int iovcnt)
 {
 	uint64_t start = profile_now();
 	bool ok = readcache_token_ready(t) && t->success &&
-		  copy_iov((char *)t->entry->data + t->data_offset, t->length, iov, iovcnt, true);
+		  copy_iov((char *)t->entry->lease->data + t->data_offset, t->length, iov, iovcnt, true);
 	profile_record(READCACHE_P_HIT_COPY, start, t->length);
 	return ok;
+}
+
+bool
+readcache_share(struct readcache_token *t, struct spdk_iobuf_exchange *x)
+{
+	if (!x || !readcache_token_ready(t) || !t->success) {
+		return false;
+	}
+	spdk_iobuf_lease_ref(t->entry->lease);
+	x->lease = t->entry->lease;
+	x->dma_source = (char *)x->lease->data + t->data_offset;
+	t->shared = true;
+	return true;
 }
 
 void
 readcache_fill(struct readcache *c, struct readcache_token *leader, const struct iovec *iov,
 	       int iovcnt, bool success)
 {
+	readcache_fill_iobuf(c, leader, iov, iovcnt, success, NULL);
+}
+
+void
+readcache_fill_iobuf(struct readcache *c, struct readcache_token *leader, const struct iovec *iov,
+		     int iovcnt, bool success, struct spdk_iobuf_exchange *exchange)
+{
 	struct readcache_entry *e = leader->entry;
 	struct readcache_token *t, *next;
 
 	/* Only the miss leader writes this storage. It is pinned and not visible to
 	 * cache hits until publication; invalidation cannot free a pinned entry. */
-	if (success) {
+	if (success && exchange) {
+		spdk_iobuf_exchange_take(exchange, e->lease);
+	} else if (success) {
 		uint64_t start = profile_now();
-		success = copy_iov(e->data, e->length, iov, iovcnt, false);
+		success = copy_iov(e->lease->data, e->length, iov, iovcnt, false);
 		profile_record(READCACHE_P_FILL_COPY, start, e->length);
 	}
 	cache_lock(c);
@@ -661,6 +789,7 @@ readcache_fill(struct readcache *c, struct readcache_token *leader, const struct
 	e->waiter_count = 0;
 	if (success) {
 		c->stats.read_fills++;
+		c->stats.direct_fills += exchange != NULL;
 	} else {
 		c->stats.fill_errors++;
 		unindex(c, e);
@@ -689,9 +818,10 @@ readcache_release(struct readcache *c, struct readcache_token *t)
 	cache_lock(c);
 	assert(e->refs != 0 && readcache_token_ready(t));
 	e->refs--;
+	c->stats.direct_hits += t->shared;
 	t->entry = NULL;
 	if (e->refs == 0 && !e->indexed) {
-		free_entry(c, e);
+		retire_entry(c, e);
 	}
 	cache_unlock(c);
 }
@@ -761,6 +891,14 @@ void
 readcache_end_mutation(struct readcache *c, struct readcache_mutation *m, const struct iovec *iov,
 		       int iovcnt, bool warm)
 {
+	readcache_end_mutation_iobuf(c, m, iov, iovcnt, warm, NULL, NULL);
+}
+
+void
+readcache_end_mutation_iobuf(struct readcache *c, struct readcache_mutation *m,
+			     const struct iovec *iov, int iovcnt, bool warm,
+			     struct spdk_iobuf_exchange *exchange, struct spdk_iobuf_lease *committed)
+{
 	struct readcache_entry *e;
 	bool allocation_failed;
 
@@ -771,11 +909,18 @@ readcache_end_mutation(struct readcache *c, struct readcache_mutation *m, const 
 	 * winning value from completion order, even after the other write finished. */
 	if (warm && c->stats.enabled && m->generation == c->stats.generation && !m->conflicted &&
 	    m->length != 0 && m->length <= c->stats.max_io_bytes) {
-		e = allocate_entry(c, m->offset, m->length, &allocation_failed);
+		e = allocate_entry(c, m->offset, m->length, &allocation_failed, exchange, committed);
 		if (e != NULL) {
 			uint64_t start = profile_now();
-			bool copied = copy_iov(e->data, e->length, iov, iovcnt, false);
-			profile_record(READCACHE_P_WARM_COPY, start, e->length);
+			bool copied = true;
+
+			if (exchange) {
+				spdk_iobuf_exchange_take(exchange, e->lease);
+			} else if (!committed) {
+				copied = copy_iov(e->lease->data, e->length, iov, iovcnt, false);
+				profile_record(READCACHE_P_WARM_COPY, start, e->length);
+			}
+			c->stats.direct_warms += exchange != NULL || committed != NULL;
 			if (copied) {
 				e->loading = false;
 				c->stats.write_fills++;
@@ -794,6 +939,7 @@ readcache_get_stats(struct readcache *c, struct readcache_stats *stats)
 	struct readcache_profile *p;
 
 	cache_lock(c);
+	reap_retired(c);
 	*stats = c->stats;
 	stats->profiling = c->retired_profile;
 	for (p = c->profiles; p; p = p->next) {
@@ -804,7 +950,7 @@ readcache_get_stats(struct readcache *c, struct readcache_stats *stats)
 	stats->protected_pct = (uint8_t)c->protected_pct;
 	stats->protected_bytes = c->protected_bytes;
 	TAILQ_FOREACH (e, &c->all, all) {
-		if (e->refs != 0) {
+		if (!entry_reclaimable(e)) {
 			stats->pinned_bytes += charge(e);
 			stats->pinned_entries++;
 		}
@@ -837,12 +983,13 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 		return -EINVAL;
 	}
 	if (options->has_capacity) {
+		reap_retired(c);
 		if (options->capacity_bytes < cache_fixed_charge() + sizeof(*e) + 1) {
 			cache_unlock(c);
 			return -EINVAL;
 		}
 		TAILQ_FOREACH (e, &c->all, all) {
-			if (e->refs == 0) {
+			if (e->indexed && entry_reclaimable(e)) {
 				evictable += charge(e);
 			}
 		}
@@ -862,7 +1009,7 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 	}
 	if (options->has_capacity) {
 		while (c->stats.allocated_bytes > options->capacity_bytes) {
-			e = evict_victim(c);
+			e = evict_victim(c, 0);
 			assert(e != NULL);
 			c->stats.evictions++;
 			unindex(c, e);

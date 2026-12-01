@@ -1156,7 +1156,8 @@ struct spdk_bdev_io {
 	/** Array of iovecs used for I/O splitting. */
 	struct iovec child_iov[SPDK_BDEV_IO_NUM_CHILD_IOV];
 
-	uint8_t reserved2[32];
+	struct spdk_iobuf_exchange *iobuf_exchange;
+	uint8_t reserved2[24];
 
 	/** Parameters filled in by the user */
 	union {

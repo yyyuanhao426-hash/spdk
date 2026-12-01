@@ -186,6 +186,9 @@ rpc_readcache_get_stats(struct spdk_jsonrpc_request *request, const struct spdk_
 	WRITE_STAT(bypasses);
 	WRITE_STAT(read_fills);
 	WRITE_STAT(write_fills);
+	WRITE_STAT(direct_fills);
+	WRITE_STAT(direct_hits);
+	WRITE_STAT(direct_warms);
 	WRITE_STAT(fill_errors);
 	WRITE_STAT(evictions);
 	WRITE_STAT(invalidations);

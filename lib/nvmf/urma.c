@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include "spdk_internal/iobuf_lease.h"
 #include "spdk_internal/urma_push_profile.h"
 
 /* Modified By Yida: Target-side memory registration cache */
@@ -331,6 +332,7 @@ struct nvmf_urma_rsp_tx_slot {
 struct nvmf_urma_req {
 	struct nvmf_urma_cqe_ctx cqe;
 	struct spdk_nvmf_request req;
+	struct spdk_iobuf_exchange exchange;
 	union nvmf_h2c_msg cmd;
 	union nvmf_c2h_msg rsp;
 	struct spdk_urma_data_desc remote_data;
@@ -2087,6 +2089,8 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 	bondp_jfs_wr_t affinity_wr = {};
 	uint32_t jetty_index;
 	urma_status_t post_status;
+	void *local_addr = push && ureq->exchange.dma_source ?
+			   ureq->exchange.dma_source : ureq->req.iov[0].iov_base;
 	int rc;
 
 	if (ureq->req.iovcnt != 1) {
@@ -2165,14 +2169,14 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 	ureq->cache_entry = NULL;
 	ureq->local_region_external = false;
 	ureq->local_region = spdk_nvme_urma_region_registry_find(device->context,
-							    (uint64_t)ureq->req.iov[0].iov_base,
+							    (uint64_t)local_addr,
 							    ureq->req.length);
 	if (ureq->local_region != NULL) {
 		ureq->local_region_external = true;
 	}
 	for (int i = 0; ureq->local_region == NULL && i < NVMF_URMA_REG_CACHE_SIZE; i++) {
 		struct nvmf_urma_reg_entry *e = &uqpair->reg_cache[i];
-		if (e->used && e->va == ureq->req.iov[0].iov_base && e->len == ureq->req.length) {
+		if (e->used && e->va == local_addr && e->len == ureq->req.length) {
 			ureq->local_region = e->region;
 			ureq->cache_entry = e;
 			break;
@@ -2182,7 +2186,7 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 		/* Modified By Yida(v3): W6 — register_memory (cache miss only) */
 		uint64_t t_reg0 = spdk_get_ticks();
 
-		rc = spdk_nvme_urma_register_memory(device->context, ureq->req.iov[0].iov_base,
+		rc = spdk_nvme_urma_register_memory(device->context, local_addr,
 				ureq->req.length, SPDK_NVME_URMA_MEM_HOST, &ureq->local_region);
 		if (rc != 0) {
 			return rc;
@@ -2193,7 +2197,7 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 		for (int i = 0; i < NVMF_URMA_REG_CACHE_SIZE; i++) {
 			struct nvmf_urma_reg_entry *e = &uqpair->reg_cache[i];
 			if (!e->used) {
-				e->va = ureq->req.iov[0].iov_base;
+				e->va = local_addr;
 				e->len = ureq->req.length;
 				e->region = ureq->local_region;
 				e->used = true;
@@ -2204,7 +2208,7 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 	} else {
 		NVMF_URMA_TGT_INC(reg_hits);
 	}
-	local_sge.addr = (uint64_t)ureq->req.iov[0].iov_base;
+	local_sge.addr = (uint64_t)local_addr;
 	local_sge.len = ureq->req.length;
 	local_sge.tseg = spdk_urma_memory_region_get_tseg(ureq->local_region);
 	remote_sge.addr = ureq->remote_data.address;
@@ -2226,7 +2230,7 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 		return -ESHUTDOWN;
 	}
 	uint8_t local_chip = device->opts.numa_affinity
-				 ? spdk_urma_memory_chip_id(ureq->req.iov[0].iov_base)
+				 ? spdk_urma_memory_chip_id(local_addr)
 				 : SPDK_URMA_INVALID_CHIP_ID;
 
 	if (device->opts.numa_affinity && strncmp(device->dev_name, "bonding", 7) == 0 &&
@@ -2301,6 +2305,10 @@ nvmf_urma_buffers_ready(struct nvmf_urma_req *ureq)
 		/* SE_Review #1: 排空期不再发起数据搬运或 exec，直接释放。 */
 		nvmf_urma_release_req(ureq);
 		return;
+	}
+	if (ureq->req.data_from_pool && ureq->req.iovcnt == 1) {
+		ureq->exchange.original = ureq->req.iov[0];
+		ureq->req.iobuf_exchange = &ureq->exchange;
 	}
 	if (ureq->req.xfer == SPDK_NVME_DATA_HOST_TO_CONTROLLER) {
 		if (nvmf_urma_post_data(ureq, false) != 0) {
@@ -3089,6 +3097,8 @@ nvmf_urma_release_req(struct nvmf_urma_req *ureq)
 	ureq->remote_seg_cached = false;
 	/* Modified By Yida(v3): release — unregister (uncached) + urma_unimport_seg */
 	NVMF_URMA_TGT_STAGE(release, spdk_get_ticks() - t_rel0);
+	spdk_iobuf_exchange_finish(&ureq->exchange, ureq->req.iov);
+	ureq->req.iobuf_exchange = NULL;
 	if (ureq->req.data_from_pool) {
 		spdk_nvmf_request_free_buffers(&ureq->req, &uqpair->group->group,
 					       &uqpair->transport->transport);

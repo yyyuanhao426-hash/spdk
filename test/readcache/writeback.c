@@ -25,7 +25,7 @@ open_writeback(uint64_t capacity, uint64_t slots)
 	};
 	unsigned int i;
 
-	assert(!pending_count && !queued && !dma_live && !channel_holds);
+	assert(!pending_count && !queued && !live_leases && !channel_holds);
 	framework_base = (struct spdk_bdev){.blocklen = BLOCK, .blockcnt = 8, .name = "base"};
 	assert(!bdev_readcache_create_ext("base", "wb", 128 * 1024, BLOCK, false, &o));
 	dev = framework_registered->ctxt;
@@ -60,7 +60,7 @@ close_writeback(void)
 	unsigned int i;
 	int rc = -999;
 
-	assert(!s.pending && !s.allocated_bytes && !dma_live && !channel_holds);
+	assert(!s.pending && !s.allocated_bytes && !channel_holds);
 	assert(!s.active_operations);
 	for (i = 0; i < SPDK_COUNTOF(channels); i++) {
 		framework_destroy(dev, spdk_io_channel_get_ctx(channels[i]));
@@ -68,7 +68,7 @@ close_writeback(void)
 	}
 	bdev_readcache_delete("wb", deleted, &rc);
 	framework_tick_cleanup();
-	assert(!rc && !opens && !claims && !io_devices);
+	assert(!rc && !opens && !claims && !io_devices && !live_leases);
 }
 
 static void
@@ -84,6 +84,76 @@ write_and_release(unsigned int channel, uint64_t offset, unsigned char value)
 	check_done(w, 0, true);
 }
 
+/* Model the transport's whole-slot handoff and completion. */
+static struct spdk_bdev_io *
+exchange_request(unsigned channel, enum spdk_bdev_io_type type, struct spdk_iobuf_exchange *x,
+		 unsigned char value)
+{
+	struct spdk_bdev_io *bio = request(dev, channels[channel], type, 0, value);
+	struct iovec *iov = bio->u.bdev.iovs;
+
+	free(iov->iov_base);
+	assert(posix_memalign(&iov->iov_base, BLOCK, BLOCK) == 0);
+	memset(iov->iov_base, value, BLOCK);
+	x->original = *iov;
+	bio->iobuf_exchange = x;
+	submit(bio);
+	return bio;
+}
+
+static void
+direct_dma_fanout(void)
+{
+	struct spdk_iobuf_exchange cold = {}, wait = {}, write = {}, hits[10] = {};
+	struct spdk_bdev_io *a, *b, *w, *r[10];
+	struct readcache_options clear = {.clear = true};
+	struct readcache_stats s;
+
+	open_writeback(128 * 1024, 32);
+	a = exchange_request(0, SPDK_BDEV_IO_TYPE_READ, &cold, 0);
+	b = exchange_request(1, SPDK_BDEV_IO_TYPE_READ, &wait, 0);
+	assert(pending_count == 1);
+	finish(0, true);
+	poll_channel(1);
+	assert(cold.replacement && wait.dma_source == cold.original.iov_base);
+	assert(*(char *)wait.original.iov_base == 0);
+	void *old = wait.dma_source;
+	spdk_iobuf_exchange_finish(&cold, a->u.bdev.iovs);
+	free(a->u.bdev.iovs[0].iov_base);
+	free(a->u.bdev.iovs);
+	free(a);
+
+	w = exchange_request(2, SPDK_BDEV_IO_TYPE_WRITE, &write, 0x42);
+	assert(write.replacement && w->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	void *committed = write.original.iov_base;
+	spdk_iobuf_exchange_finish(&write, w->u.bdev.iovs);
+	check_done(w, 0, true);
+	poll_channel(2);
+	assert(pending[0].bio->u.bdev.iovs[0].iov_base == committed);
+	finish(0, true);
+	for (unsigned i = 0; i < 10; i++) {
+		r[i] = exchange_request(i, SPDK_BDEV_IO_TYPE_READ, &hits[i], 0);
+		assert(r[i]->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+		assert(hits[i].dma_source == committed);
+	}
+	assert(!readcache_configure(dev->cache, &clear));
+	readcache_get_stats(dev->cache, &s);
+	assert(s.pinned_entries == 2 && s.pinned_bytes >= 2 * BLOCK);
+	assert(s.direct_hits == 11 && s.direct_fills == 1 && s.direct_warms == 1);
+	assert(*(char *)old == 0x11 && *(char *)committed == 0x42);
+	spdk_iobuf_exchange_finish(&wait, b->u.bdev.iovs);
+	check_done(b, 0, true);
+	for (unsigned i = 0; i < 10; i++) {
+		assert(*(char *)hits[i].dma_source == 0x42);
+		spdk_iobuf_exchange_finish(&hits[i], r[i]->u.bdev.iovs);
+		check_done(r[i], 0, true);
+	}
+	readcache_get_stats(dev->cache, &s);
+	assert(!live_leases && !s.pinned_bytes);
+	close_writeback();
+	puts("PASS identical slot through cold SSD read, waiter, W2 ACK, SSD write and ten DMA readers across invalidation");
+}
+
 static void
 fanout_and_ordering(void)
 {
@@ -94,7 +164,7 @@ fanout_and_ordering(void)
 
 	open_writeback(128 * 1024, 32);
 	write_and_release(0, 0, 0x41);
-	assert(!writes && stats().pending == 1 && dma_live == 1 && channel_holds == 1);
+	assert(!writes && stats().pending == 1 && live_leases >= 1 && channel_holds == 1);
 	for (i = 0; i < 10; i++) {
 		r[i] = request(dev, channels[i + 1], SPDK_BDEV_IO_TYPE_READ, 0, 0);
 		submit(r[i]);
@@ -366,7 +436,7 @@ control_and_removal(void)
 	write_and_release(0, 0, 0xb4);
 	framework_event(SPDK_BDEV_EVENT_RESIZE, &framework_base, framework_event_ctx);
 	poll_channel(0);
-	assert(stats().poisoned && stats().failed == 1 && !dma_live);
+	assert(stats().poisoned && stats().failed == 1 && !stats().pending);
 	close_writeback();
 
 	open_writeback(128 * 1024, 32);
@@ -376,9 +446,9 @@ control_and_removal(void)
 	defer_unregister = true;
 	framework_event(SPDK_BDEV_EVENT_REMOVE, &framework_base, framework_event_ctx);
 	poll_channel(1);
-	assert(dma_live == 1 && channel_holds == 1);
+	assert(live_leases >= 1 && channel_holds == 1);
 	finish(0, false);
-	assert(!dma_live && !channel_holds);
+	assert(!channel_holds);
 	for (i = 0; i < SPDK_COUNTOF(channels); i++) {
 		framework_destroy(dev, spdk_io_channel_get_ctx(channels[i]));
 		free(channels[i]);
@@ -412,10 +482,10 @@ pressure_and_errors(void)
 	poll_channel(1);
 	finish(0, true);
 	check_done(w, 0, true);
-	fail_dma = true;
+	fail_lease = true;
 	w = request(dev, channels[1], SPDK_BDEV_IO_TYPE_WRITE, 0, 0x83);
 	submit(w);
-	assert(w->internal.status == SPDK_BDEV_IO_STATUS_PENDING && !dma_live);
+	assert(w->internal.status == SPDK_BDEV_IO_STATUS_PENDING && !stats().pending);
 	finish(0, true);
 	check_done(w, 0, true);
 	write_and_release(0, 0, 0x84);
@@ -504,7 +574,7 @@ background_lifetime(void)
 	assert(rc == -999 && channel_holds == 1 && opens && claims);
 	poll_channel(0); /* background can submit after foreground request is gone */
 	finish(0, true);
-	assert(disk[0] == 0xa1 && !channel_holds && !dma_live);
+	assert(disk[0] == 0xa1 && !channel_holds);
 	for (i = 0; i < SPDK_COUNTOF(channels); i++) {
 		framework_destroy(dev, spdk_io_channel_get_ctx(channels[i]));
 		free(channels[i]);
@@ -515,7 +585,7 @@ background_lifetime(void)
 	deferred_unregister(deferred_device);
 	deferred_unregister = NULL;
 	framework_tick_cleanup();
-	assert(!rc && !opens && !claims && !io_devices);
+	assert(!rc && !opens && !claims && !io_devices && !live_leases);
 	puts("PASS W2: delete after ACK retains background channel, base claim and descriptor "
 	     "until independent DMA and channel drain");
 }
@@ -580,6 +650,7 @@ threaded_ordering(void)
 int
 main(void)
 {
+	direct_dma_fanout();
 	fanout_and_ordering();
 	multi_range_and_scatter();
 	barriers_and_bypasses();

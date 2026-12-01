@@ -7,6 +7,7 @@
 #include "spdk/thread.h"
 #include "spdk_internal/urma_lifetime.h"
 #include "spdk_internal/urma_push_profile.h"
+#include "spdk_internal/iobuf_lease.h"
 
 static unsigned registrations, context_exports, context_releases, imports, unimports;
 static uint64_t fake_ticks;
@@ -32,6 +33,7 @@ int spdk_thread_send_msg(const struct spdk_thread *t, spdk_msg_fn fn, void *arg)
 }
 static uint8_t export_marker = 0xac, local_chip = 1;
 static bool require_context = true, use_cache = true, post_error;
+static uint64_t last_write_addr;
 static uint64_t last_user_ctx, last_send_addr;
 static uint32_t last_length, last_src_chip, last_dst_chip;
 static bool last_inline, last_affinity;
@@ -171,6 +173,9 @@ urma_post_jetty_send_wr(urma_jetty_t *j, urma_jfs_wr_t *w, urma_jfs_wr_t **bad)
 			assert(s->len <= s->tseg->seg.len - (s->addr - s->tseg->seg.ubva.va));
 		}
 	} else {
+		if (w->opcode == URMA_OPC_WRITE) {
+			last_write_addr = w->rw.src.sge->addr;
+		}
 		last_affinity = w->flag.bs.has_drv_ext;
 		if (last_affinity) {
 			const bondp_jfs_wr_t *a = (void *)w;
@@ -241,6 +246,7 @@ struct nvmf_urma_qpair {
 	TAILQ_HEAD(, nvmf_urma_req) working_reqs;
 };
 struct nvmf_urma_req {
+	struct spdk_iobuf_exchange exchange;
 	struct {
 		void *qpair;
 		int iovcnt;
@@ -453,7 +459,12 @@ target_data_test(void)
 	assert(nvmf_urma_post_data(&req, false) == 0 && imports == first + 1);
 	assert(last_affinity && last_src_chip == 1 && last_dst_chip == 2);
 	request_done(&req);
+	req.exchange.dma_source = local;
+	iov.iov_base = remote;
 	assert(nvmf_urma_post_data(&req, true) == 0 && imports == first + 1);
+	assert(last_write_addr == (uintptr_t)local && req.local_region_external);
+	req.exchange.dma_source = NULL;
+	iov.iov_base = local;
 	assert(last_affinity && last_src_chip == 1 && last_dst_chip == 2);
 	request_done(&req);
 	d.opts.electrical_network = true;

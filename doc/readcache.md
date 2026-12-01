@@ -4,10 +4,35 @@
 It shares cached data and in-flight reads across the bdev's channels. Nothing is
 cached unless a readcache bdev is explicitly created and exported.
 
-This first version uses host `malloc` memory and copies hits to the request's
-existing I/O buffer. It does not change iobuf ownership, URMA registration or the
-transport data-completion path. By default writes complete only after the base
-device completes them. An explicit volatile early-ACK policy is described below.
+On `urma_enable_v4`, CLEAN and dirty payloads occupy slots in the target's
+registered iobuf pools. A successful cold READ or warm WRITE exchanges the
+whole request buffer for an empty slot of the same size class and NUMA pool.
+The transport returns the replacement to its PG, servicing ordinary iobuf
+waiters. On a hit or coalesced read the transport posts URMA WRITE from the
+pinned cached address (including the offset for a contained read). Each
+request still obtains a foreground iobuf for fallback. Split bdev requests,
+bounce buffers, and callers without the whole-slot contract use normal iovs.
+The default backend-complete write policy and the W2 read barrier both apply.
+
+The NoF master checks completion, replica references, pins and lease expiry
+before reclaiming metadata. Here the corresponding lifetime is local: LRU or
+SLRU selects an idle CLEAN entry and the last DMA reference releases its slot.
+An overwrite or clear immediately removes a range from lookup. A reader of
+the old range can finish DMA. Dirty writes remain owned through SSD completion.
+
+The shared allocator limits leases to one quarter of each NUMA pool's small
+and large slot counts across all namespaces. It also declines admission when
+the free ring has at most half that quota. With 1024 large slots of 1 MiB,
+at most 256 MiB of large slots can be retained, including dirty and in-flight
+references. Cache admission charges full slot capacity plus metadata. A miss
+that cannot get a slot goes to the backend. To enable the cache in the
+ReadCache Service v2 target, set `NOF_READ_CACHE_MIB` above its default of zero.
+The paired MP's 8 MiB submit ceiling is independent of slot ownership.
+
+In `bdev_readcache_get_stats`, `direct_fills` counts cold read slot transfers,
+`direct_hits` includes followers served by pinned address, and `direct_warms`
+counts write payloads published without copying. Compare their deltas with
+read/write fills and hit/coalesced counts over the same workload interval.
 
 ## Create and inspect
 
@@ -70,10 +95,8 @@ caching is enabled. With the default `0`, RPC export commands remain unchanged.
 Rebuild SPDK and the runtime image to include the new bdev library, RPC handler,
 CLI and takeover script. Kubernetes configuration must pass these variables to
 the target container; setting them only in an MP client does not enable caching.
-No workload JSON or Mooncake C++ change is required. Keep the normal-memory
-limit large enough for the cache, iobuf-related allocations and other runtime
-memory. CLEAN data uses ordinary memory; optional W2 staging buffers use DMA
-memory and need additional hugepage headroom.
+No workload JSON or Mooncake C++ change is required. Budget hugepages for the configured iobuf pools. Entry metadata and the
+scheduler use ordinary memory.
 
 ## Counters and limits
 
@@ -216,11 +239,10 @@ SSD/URMA P99 measurements are separate validation steps.
 ## W2: volatile early ACK with read barriers
 
 W2 targets the rank workload's one write followed by ten or more readers. It
-copies a complete host WRITE payload into independent DMA storage, publishes a
-range reservation, and completes the foreground write. A channel poller submits
-the owned write independently. No background operation retains the original
-request, iobuf, CID or qpair. After backend success the payload warms CLEAN cache
-(even when `populate_on_write` is false), then DMA storage is released.
+takes ownership of an eligible URMA WRITE slot before acknowledging the write.
+Other callers copy the payload once into an owned iobuf. A channel poller
+submits that slot to the base bdev. After backend success it can publish the
+same slot into CLEAN, including when ordinary write warming is disabled.
 
 ```bash
 scripts/rpc.py bdev_readcache_create URMA_RAID0 NoFReadCache1 536870912 \
@@ -268,12 +290,8 @@ write cache even if the base does not: NVMf derives VWC from this property. This
 fork's existing Set Features handler rejects WCE=0 as Feature Not Changeable.
 Ordinary backend completion does not promise power-loss durability.
 
-Dirty quota includes requested aligned DMA sizes and per-operation metadata;
-reservations are charged before allocation, and held until both are freed. DMA
-allocator/hugepage overhead and the fixed scheduler allocation are additional.
-Reserve dirty hugepage capacity on top of the existing iobuf/backend budget; do
-not reduce the iobuf reserve. The Service patch does not change Pod memory or
-hugepage resources automatically. At the hard byte/slot limit, after reaching
+Dirty quota charges a full iobuf slot and per-operation metadata before ACK.
+CLEAN and dirty allocations share the target iobuf lease limit. At the hard byte/slot limit, after reaching
 the 90% watermark (resuming at 70%), or while an accepted write exceeds the age
 limit, new eligible writes fall back to ordered synchronous completion. Allocation
 failure has the same fallback. Age pressure never frees or cancels an ACKed write.
@@ -335,7 +353,7 @@ strict FUA, queued Flush, UNMAP/zeroes/Reset, all read bypasses, resource retrie
 DMA/slot/age backpressure, fail-closed errors and asynchronous teardown/removal.
 It uses a simulated backend. Real NVMe DMA, URMA disconnects, target termination,
 crash generation isolation, object verification and performance remain deployment
-acceptance work. Stage 5 cache-to-URMA zero-copy is separate and unchanged.
+acceptance work.
 
 ## Sampled R0 profiling and measurement windows
 

@@ -422,6 +422,7 @@ static int bdev_readv_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io
 				     struct spdk_memory_domain *domain, void *domain_ctx,
 				     struct spdk_accel_sequence *seq, uint32_t dif_check_flags,
 				     bool has_metadata,
+				     struct spdk_iobuf_exchange *exchange,
 				     spdk_bdev_io_completion_cb cb, void *cb_arg);
 static int bdev_writev_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 				      struct iovec *iov, int iovcnt, void *md_buf,
@@ -430,6 +431,7 @@ static int bdev_writev_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_i
 				      struct spdk_accel_sequence *seq, uint32_t dif_check_flags,
 				      bool has_metadata,
 				      uint32_t nvme_cdw12_raw, uint32_t nvme_cdw13_raw,
+				      struct spdk_iobuf_exchange *exchange,
 				      spdk_bdev_io_completion_cb cb, void *cb_arg);
 
 static int bdev_lock_lba_range(struct spdk_bdev_desc *desc, struct spdk_io_channel *_ch,
@@ -3272,7 +3274,7 @@ bdev_io_split_submit(struct spdk_bdev_io *bdev_io, struct iovec *iov, int iovcnt
 					       bdev_io_use_memory_domain(bdev_io) ? bdev_io->u.bdev.memory_domain_ctx : NULL,
 					       NULL,
 					       bdev_io->u.bdev.dif_check_flags, bdev_io->internal.f.has_metadata,
-					       bdev_io_split_done, bdev_io);
+					       NULL, bdev_io_split_done, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_WRITE:
 		assert(bdev_io->u.bdev.accel_sequence == NULL);
@@ -3286,7 +3288,7 @@ bdev_io_split_submit(struct spdk_bdev_io *bdev_io, struct iovec *iov, int iovcnt
 						bdev_io->u.bdev.dif_check_flags, bdev_io->internal.f.has_metadata,
 						bdev_io->u.bdev.nvme_cdw12.raw,
 						bdev_io->u.bdev.nvme_cdw13.raw,
-						bdev_io_split_done, bdev_io);
+						NULL, bdev_io_split_done, bdev_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_UNMAP:
 		io_wait_fn = _bdev_unmap_split;
@@ -4051,6 +4053,7 @@ bdev_io_init(struct spdk_bdev_io *bdev_io,
 {
 	bdev_io->bdev = bdev;
 	bdev_io->internal.f.raw = 0;
+	bdev_io->iobuf_exchange = NULL;
 	bdev_io->internal.caller_ctx = cb_arg;
 	bdev_io->internal.cb = cb;
 	bdev_io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
@@ -6015,6 +6018,7 @@ bdev_readv_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io_channel *c
 			  uint64_t num_blocks, struct spdk_memory_domain *domain, void *domain_ctx,
 			  struct spdk_accel_sequence *seq, uint32_t dif_check_flags,
 			  bool has_metadata,
+			  struct spdk_iobuf_exchange *exchange,
 			  spdk_bdev_io_completion_cb cb, void *cb_arg)
 {
 	struct spdk_bdev *bdev = spdk_bdev_desc_get_bdev(desc);
@@ -6039,6 +6043,7 @@ bdev_readv_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io_channel *c
 	bdev_io->u.bdev.num_blocks = num_blocks;
 	bdev_io->u.bdev.offset_blocks = offset_blocks;
 	bdev_io_init(bdev_io, bdev, cb_arg, cb);
+	bdev_io->iobuf_exchange = exchange;
 
 	if (seq != NULL) {
 		bdev_io->internal.f.has_accel_sequence = true;
@@ -6071,7 +6076,7 @@ spdk_bdev_readv_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 	struct spdk_bdev *bdev = spdk_bdev_desc_get_bdev(desc);
 
 	return bdev_readv_blocks_with_md(desc, ch, iov, iovcnt, NULL, offset_blocks,
-					 num_blocks, NULL, NULL, NULL, bdev->dif_check_flags, false, cb, cb_arg);
+					 num_blocks, NULL, NULL, NULL, bdev->dif_check_flags, false, NULL, cb, cb_arg);
 }
 
 int
@@ -6091,7 +6096,7 @@ spdk_bdev_readv_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io_chann
 	}
 
 	return bdev_readv_blocks_with_md(desc, ch, iov, iovcnt, md_buf, offset_blocks,
-					 num_blocks, NULL, NULL, NULL, bdev->dif_check_flags, false, cb, cb_arg);
+					 num_blocks, NULL, NULL, NULL, bdev->dif_check_flags, false, NULL, cb, cb_arg);
 }
 
 static inline bool
@@ -6161,7 +6166,8 @@ spdk_bdev_readv_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel *
 			   ~(bdev_get_ext_io_opt(opts, dif_check_flags_exclude_mask, 0));
 
 	return bdev_readv_blocks_with_md(desc, ch, iov, iovcnt, md, offset_blocks,
-					 num_blocks, domain, domain_ctx, seq, dif_check_flags, false, cb, cb_arg);
+					 num_blocks, domain, domain_ctx, seq, dif_check_flags, false,
+					 bdev_get_ext_io_opt(opts, iobuf_exchange, NULL), cb, cb_arg);
 }
 
 static int
@@ -6258,6 +6264,7 @@ bdev_writev_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io_channel *
 			   struct spdk_accel_sequence *seq, uint32_t dif_check_flags,
 			   bool has_metadata,
 			   uint32_t nvme_cdw12_raw, uint32_t nvme_cdw13_raw,
+			   struct spdk_iobuf_exchange *exchange,
 			   spdk_bdev_io_completion_cb cb, void *cb_arg)
 {
 	struct spdk_bdev *bdev = spdk_bdev_desc_get_bdev(desc);
@@ -6286,6 +6293,7 @@ bdev_writev_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io_channel *
 	bdev_io->u.bdev.num_blocks = num_blocks;
 	bdev_io->u.bdev.offset_blocks = offset_blocks;
 	bdev_io_init(bdev_io, bdev, cb_arg, cb);
+	bdev_io->iobuf_exchange = exchange;
 	if (seq != NULL) {
 		bdev_io->internal.f.has_accel_sequence = true;
 		bdev_io->internal.accel_sequence = seq;
@@ -6335,7 +6343,7 @@ spdk_bdev_writev_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 
 	return bdev_writev_blocks_with_md(desc, ch, iov, iovcnt, NULL, offset_blocks,
 					  num_blocks, NULL, NULL, NULL, bdev->dif_check_flags, false, 0, 0,
-					  cb, cb_arg);
+					  NULL, cb, cb_arg);
 }
 
 int
@@ -6356,7 +6364,7 @@ spdk_bdev_writev_blocks_with_md(struct spdk_bdev_desc *desc, struct spdk_io_chan
 
 	return bdev_writev_blocks_with_md(desc, ch, iov, iovcnt, md_buf, offset_blocks,
 					  num_blocks, NULL, NULL, NULL, bdev->dif_check_flags, false, 0, 0,
-					  cb, cb_arg);
+					  NULL, cb, cb_arg);
 }
 
 int
@@ -6413,7 +6421,8 @@ spdk_bdev_writev_blocks_ext(struct spdk_bdev_desc *desc, struct spdk_io_channel 
 
 	return bdev_writev_blocks_with_md(desc, ch, iov, iovcnt, md, offset_blocks, num_blocks,
 					  domain, domain_ctx, seq, dif_check_flags,
-					  false, nvme_cdw12_raw, nvme_cdw13_raw, cb, cb_arg);
+					  false, nvme_cdw12_raw, nvme_cdw13_raw,
+					  bdev_get_ext_io_opt(opts, iobuf_exchange, NULL), cb, cb_arg);
 }
 
 static void
