@@ -130,7 +130,7 @@ def main():
     if args.thread_sanitize:
         flags += ['-fsanitize=thread', '-fno-omit-frame-pointer', '-no-pie']
     with tempfile.TemporaryDirectory(prefix='spdk-readcache-test-') as tmp:
-        for name in ('core', 'bdev', 'rpc', 'writeback'):
+        for name in ('core', 'bdev', 'rpc', 'writeback', 'profile'):
             binary = str(Path(tmp) / name)
             subprocess.run(flags + (['-Wno-pointer-sign'] if name == 'rpc' else []) + [str(ROOT / 'module/bdev/readcache/readcache.c'),
                 str(ROOT / 'module/bdev/readcache/writeback.c'),

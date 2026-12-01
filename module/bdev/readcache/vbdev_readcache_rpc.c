@@ -222,6 +222,32 @@ rpc_readcache_get_stats(struct spdk_jsonrpc_request *request, const struct spdk_
 	WRITE_STAT(protected_entries);
 	WRITE_STAT(probation_entries);
 #undef WRITE_STAT
+	spdk_json_write_named_object_begin(w, "profiling");
+	spdk_json_write_named_uint64(w, "schema", 1);
+	spdk_json_write_named_uint64(w, "sample_interval", READCACHE_PROFILE_INTERVAL);
+	spdk_json_write_named_string(w, "clock", "monotonic_wall_ns");
+	spdk_json_write_named_string(w, "counter_scope", "bdev_lifetime");
+	spdk_json_write_named_uint64(w, "sampled_calls", s.profiling.sampled_calls);
+	spdk_json_write_named_uint64(w, "active_channels", s.profiling.active_channels);
+	spdk_json_write_named_uint64(w, "retired_channels", s.profiling.retired_channels);
+	spdk_json_write_named_object_begin(w, "stages");
+	for (i = 0; i < READCACHE_P_STAGE_COUNT; i++) {
+		const struct readcache_profile_metric *m = &s.profiling.stages[i];
+		unsigned int j;
+		spdk_json_write_named_object_begin(w, readcache_profile_stage_names[i]);
+		spdk_json_write_named_uint64(w, "samples", m->samples);
+		spdk_json_write_named_uint64(w, "total_ns", m->total_ns);
+		spdk_json_write_named_uint64(w, "max_ns", m->max_ns);
+		spdk_json_write_named_uint64(w, "units", m->units);
+		spdk_json_write_named_array_begin(w, "histogram");
+		for (j = 0; j < READCACHE_PROFILE_BUCKETS; j++) {
+			spdk_json_write_uint64(w, m->histogram[j]);
+		}
+		spdk_json_write_array_end(w);
+		spdk_json_write_object_end(w);
+	}
+	spdk_json_write_object_end(w);
+	spdk_json_write_object_end(w);
 	spdk_json_write_named_bool(w, "enabled", s.enabled);
 	spdk_json_write_named_bool(w, "populate_on_write", s.populate_on_write);
 	spdk_json_write_named_string(w, "eviction_policy", s.policy == READCACHE_POLICY_SLRU ?

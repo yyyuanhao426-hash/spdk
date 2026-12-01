@@ -36,6 +36,7 @@ struct readcache_io {
 };
 
 struct readcache_channel {
+	struct readcache_profile profile;
 	struct spdk_io_channel *base_ch;
 	struct spdk_poller *poller;
 	TAILQ_HEAD(, readcache_io) pending;
@@ -131,7 +132,12 @@ readcache_finish_local(struct readcache_io *io)
 {
 	struct spdk_bdev_io *bio = io->bio;
 	struct readcache_bdev *dev = readcache_device(bio);
-	bool success = readcache_copy(&io->token, bio->u.bdev.iovs, bio->u.bdev.iovcnt);
+	bool success;
+	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
+
+	readcache_profile_begin(&ch->profile);
+	success = readcache_copy(&io->token, bio->u.bdev.iovs, bio->u.bdev.iovcnt);
+	readcache_profile_end();
 
 	if (!success) {
 		readcache_record_io_error(dev->cache);
@@ -139,7 +145,9 @@ readcache_finish_local(struct readcache_io *io)
 
 	/* Copy into the request's original iobuf. Cache memory is never exposed to
 	 * URMA or returned to the iobuf allocator; normal data-CQE ownership remains. */
+	readcache_profile_begin(&ch->profile);
 	readcache_release(dev->cache, &io->token);
+	readcache_profile_end();
 	readcache_gate_done(io, success);
 	spdk_bdev_io_complete(bio,
 			      success ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
@@ -192,11 +200,13 @@ readcache_end_io(struct spdk_bdev_io *bio, bool success)
 {
 	struct readcache_io *io = (void *)bio->driver_ctx;
 	struct readcache_bdev *dev = readcache_device(bio);
+	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
 
 	if (!success) {
 		readcache_record_io_error(dev->cache);
 	}
 
+	readcache_profile_begin(&ch->profile);
 	if (io->token.entry != NULL) {
 		readcache_fill(dev->cache, &io->token, bio->u.bdev.iovs, bio->u.bdev.iovcnt,
 			       success);
@@ -213,6 +223,7 @@ readcache_end_io(struct spdk_bdev_io *bio, bool success)
 					       readcache_host_buffers(bio));
 		io->mutating = false;
 	}
+	readcache_profile_end();
 	readcache_gate_done(io, success);
 }
 
@@ -226,7 +237,9 @@ readcache_background_finish(struct readcache_background *bg, bool success)
 
 	if (bg->mutating) {
 		/* W2 publishes its committed payload even when R1 warming is off. */
+		readcache_profile_begin(&ch->profile);
 		readcache_end_mutation(dev->cache, &bg->mutation, &bg->iov, 1, success);
+		readcache_profile_end();
 	}
 	if (!success) {
 		readcache_record_io_error(dev->cache);
@@ -264,8 +277,10 @@ readcache_background_submit(void *arg)
 		return;
 	}
 	if (!bg->mutating) {
+		readcache_profile_begin(&ch->profile);
 		readcache_begin_mutation(dev->cache, bg->gate.offset, bg->gate.length,
 					 &bg->mutation);
+		readcache_profile_end();
 		bg->mutating = true;
 	}
 	rc = spdk_bdev_writev_blocks_ext(dev->desc, ch->base_ch, &bg->iov, 1,
@@ -512,8 +527,10 @@ readcache_read_ready(struct spdk_io_channel *channel, struct spdk_bdev_io *bio, 
 		readcache_submit_base(bio);
 		return;
 	}
+	readcache_profile_begin(&ch->profile);
 	result = readcache_acquire(dev->cache, readcache_offset(bio), readcache_length(bio),
 				   &io->token);
+	readcache_profile_end();
 	if (result == READCACHE_HIT) {
 		readcache_finish_local(io);
 	} else if (result == READCACHE_WAIT) {
@@ -528,6 +545,7 @@ readcache_start(struct readcache_io *io)
 {
 	struct spdk_bdev_io *bio = io->bio;
 	struct readcache_bdev *dev = readcache_device(bio);
+	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
 	uint64_t offset, length;
 
 	if (io->gated && writeback_ready(dev->writeback, &io->gate, readcache_now_us()) < 0) {
@@ -546,7 +564,9 @@ readcache_start(struct readcache_io *io)
 	case SPDK_BDEV_IO_TYPE_RESET:
 		offset = bio->type == SPDK_BDEV_IO_TYPE_RESET ? 0 : readcache_offset(bio);
 		length = bio->type == SPDK_BDEV_IO_TYPE_RESET ? UINT64_MAX : readcache_length(bio);
+		readcache_profile_begin(&ch->profile);
 		readcache_begin_mutation(dev->cache, offset, length, &io->mutation);
+		readcache_profile_end();
 		io->mutating = true;
 		break;
 	default:
@@ -626,6 +646,7 @@ readcache_channel_create(void *ctx, void *buf)
 		spdk_put_io_channel(ch->base_ch);
 		return -ENOMEM;
 	}
+	readcache_profile_init(dev->cache, &ch->profile);
 	return 0;
 }
 
@@ -637,6 +658,7 @@ readcache_channel_destroy(void *ctx, void *buf)
 	assert(TAILQ_EMPTY(&ch->pending));
 	assert(TAILQ_EMPTY(&ch->gated));
 	assert(TAILQ_EMPTY(&ch->background));
+	readcache_profile_fini(&ch->profile);
 	spdk_poller_unregister(&ch->poller);
 	spdk_put_io_channel(ch->base_ch);
 }

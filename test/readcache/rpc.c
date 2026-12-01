@@ -136,6 +136,9 @@ main(void)
 	assert(strstr(result.output, "\"stats_epoch\":2"));
 	assert(strstr(result.output, "\"bypass_external\":0"));
 	assert(strstr(result.output, "\"read_size_hist\":["));
+	assert(strstr(result.output, "\"profiling\":{\"schema\":1"));
+	assert(strstr(result.output, "\"sample_interval\":1024"));
+	assert(strstr(result.output, "\"lock_wait\":{\"samples\":"));
 	assert(strstr(result.output, "\"eviction_policy\":\"lru\""));
 	assert(strstr(result.output, "\"promotions\":0"));
 	/* Policy and protected percentage are online-switchable and atomic. */

@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define READCACHE_BUCKETS 1024
 /* A lookup count of two is enough to tell a fan-out range from a one-hit
@@ -30,6 +31,8 @@ struct readcache_entry {
 TAILQ_HEAD(readcache_entry_list, readcache_entry);
 
 struct readcache {
+	struct readcache_profile *profiles;
+	struct readcache_profile_stats retired_profile;
 	pthread_mutex_t lock;
 	struct readcache_entry *buckets[READCACHE_BUCKETS];
 	/* Eviction order: probation first, protected only when probation has no
@@ -46,6 +49,172 @@ struct readcache {
 	uint64_t protected_limit;
 	uint64_t protected_bytes;
 };
+
+const char *const readcache_profile_stage_names[READCACHE_P_STAGE_COUNT] = {
+	"lock_wait", "lock_hold", "lookup", "mutation_scan", "invalidate",
+	"allocate", "evict", "free", "fill_copy", "hit_copy", "warm_copy"
+};
+static _Thread_local struct readcache_profile *g_profile;
+
+static uint64_t
+profile_now(void)
+{
+	struct timespec ts;
+
+	if (!g_profile) {
+		return 0;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+}
+
+static void
+profile_record(enum readcache_profile_stage stage, uint64_t start, uint64_t units)
+{
+	struct readcache_profile_atomic_metric *m;
+	uint64_t elapsed, old;
+	unsigned int i = 0;
+
+	if (!g_profile) {
+		return;
+	}
+	elapsed = profile_now() - start;
+	m = &g_profile->stages[stage];
+	atomic_fetch_add_explicit(&m->total_ns, elapsed, memory_order_relaxed);
+	atomic_fetch_add_explicit(&m->units, units, memory_order_relaxed);
+	old = atomic_load_explicit(&m->max_ns, memory_order_relaxed);
+	if (elapsed > old) {
+		/* This channel has one writer. RPC only reads these counters. */
+		atomic_store_explicit(&m->max_ns, elapsed, memory_order_relaxed);
+	}
+	while (i < READCACHE_PROFILE_BUCKETS - 1 && elapsed > (UINT64_C(1024) << i)) {
+		i++;
+	}
+	atomic_fetch_add_explicit(&m->histogram[i], 1, memory_order_relaxed);
+	atomic_fetch_add_explicit(&m->samples, 1, memory_order_relaxed);
+}
+
+static void
+profile_merge(struct readcache_profile_stats *s, struct readcache_profile *p)
+{
+	unsigned int i, j;
+
+	s->sampled_calls += atomic_load_explicit(&p->sampled_calls, memory_order_relaxed);
+	for (i = 0; i < READCACHE_P_STAGE_COUNT; i++) {
+		struct readcache_profile_metric *m = &s->stages[i];
+		struct readcache_profile_atomic_metric *a = &p->stages[i];
+		uint64_t max = atomic_load_explicit(&a->max_ns, memory_order_relaxed);
+		m->samples += atomic_load_explicit(&a->samples, memory_order_relaxed);
+		m->total_ns += atomic_load_explicit(&a->total_ns, memory_order_relaxed);
+		m->units += atomic_load_explicit(&a->units, memory_order_relaxed);
+		if (max > m->max_ns) {
+			m->max_ns = max;
+		}
+		for (j = 0; j < READCACHE_PROFILE_BUCKETS; j++) {
+			m->histogram[j] +=
+			    atomic_load_explicit(&a->histogram[j], memory_order_relaxed);
+		}
+	}
+}
+
+void
+readcache_profile_init(struct readcache *c, struct readcache_profile *p)
+{
+	unsigned int i, j;
+
+	memset(p, 0, sizeof(*p));
+	p->cache = c;
+	p->random_state = ((uintptr_t)p >> 3) ^ UINT64_C(0x9e3779b97f4a7c15);
+	if (!p->random_state) {
+		p->random_state = 1;
+	}
+	atomic_init(&p->sampled_calls, 0);
+	for (i = 0; i < READCACHE_P_STAGE_COUNT; i++) {
+		atomic_init(&p->stages[i].samples, 0);
+		atomic_init(&p->stages[i].total_ns, 0);
+		atomic_init(&p->stages[i].max_ns, 0);
+		atomic_init(&p->stages[i].units, 0);
+		for (j = 0; j < READCACHE_PROFILE_BUCKETS; j++) {
+			atomic_init(&p->stages[i].histogram[j], 0);
+		}
+	}
+	pthread_mutex_lock(&c->lock);
+	p->next = c->profiles;
+	c->profiles = p;
+	pthread_mutex_unlock(&c->lock);
+}
+
+void
+readcache_profile_fini(struct readcache_profile *p)
+{
+	struct readcache *c = p->cache;
+	struct readcache_profile **it;
+
+	assert(g_profile != p);
+	pthread_mutex_lock(&c->lock);
+	for (it = &c->profiles; *it != p; it = &(*it)->next) {
+		assert(*it);
+	}
+	*it = p->next;
+	profile_merge(&c->retired_profile, p);
+	c->retired_profile.retired_channels++;
+	pthread_mutex_unlock(&c->lock);
+	p->cache = NULL;
+}
+
+void
+readcache_profile_begin(struct readcache_profile *p)
+{
+	uint64_t x = p->random_state;
+
+	assert(!g_profile);
+	/* xorshift avoids phase-locking the sampler to a repeated acquire/fill/
+	 * release sequence. No clock read or atomic update on unsampled calls. */
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	p->random_state = x;
+	if ((x & (READCACHE_PROFILE_INTERVAL - 1)) == 0) {
+		g_profile = p;
+		atomic_fetch_add_explicit(&p->sampled_calls, 1, memory_order_relaxed);
+	}
+}
+
+void
+readcache_profile_end(void)
+{
+	g_profile = NULL;
+}
+
+static void
+cache_lock(struct readcache *c)
+{
+	uint64_t start = profile_now();
+
+	pthread_mutex_lock(&c->lock);
+	profile_record(READCACHE_P_LOCK_WAIT, start, 0);
+	if (g_profile) {
+		g_profile->lock_start = profile_now();
+	}
+}
+
+static void
+cache_unlock(struct readcache *c)
+{
+	if (g_profile) {
+		profile_record(READCACHE_P_LOCK_HOLD, g_profile->lock_start, 0);
+	}
+	pthread_mutex_unlock(&c->lock);
+}
+
+/* Profiling storage is diagnostic/channel overhead, outside the CLEAN data
+ * quota, so enabling observation preserves the existing cache admission budget. */
+static uint64_t
+cache_fixed_charge(void)
+{
+	return sizeof(struct readcache) - sizeof(struct readcache_profile_stats) * 2 -
+	       sizeof(struct readcache_profile *);
+}
 
 static uint64_t
 charge(struct readcache_entry *e)
@@ -90,24 +259,33 @@ static bool
 mutating(struct readcache *c, uint64_t offset, uint64_t length)
 {
 	struct readcache_mutation *m;
+	uint64_t start = profile_now(), examined = 0;
 
 	TAILQ_FOREACH (m, &c->mutations, link) {
+		examined++;
 		if (overlap(offset, length, m->offset, m->length)) {
+			profile_record(READCACHE_P_MUTATION_SCAN, start, examined);
 			return true;
 		}
 	}
+	profile_record(READCACHE_P_MUTATION_SCAN, start, examined);
 	return false;
 }
 
 static void
 free_entry(struct readcache *c, struct readcache_entry *e)
 {
+	uint64_t start, bytes;
+
 	assert(!e->indexed && !e->refs && !e->waiters && !e->in_protected);
 	c->stats.allocated_bytes -= charge(e);
 	c->stats.entries--;
 	TAILQ_REMOVE(&c->all, e, all);
+	start = profile_now();
+	bytes = e->length;
 	free(e->data);
 	free(e);
+	profile_record(READCACHE_P_FREE, start, bytes);
 }
 
 static void
@@ -214,31 +392,38 @@ allocate_entry(struct readcache *c, uint64_t offset, uint64_t length, bool *allo
 	struct readcache_entry *e, *victim;
 	uint64_t need = sizeof(*e) + length;
 	unsigned int b;
+	uint64_t start;
 
 	*allocation_failed = false;
 
-	if (need > c->stats.capacity_bytes - sizeof(*c)) {
+	if (need > c->stats.capacity_bytes - cache_fixed_charge()) {
 		return NULL;
 	}
 	while (need > c->stats.capacity_bytes - c->stats.allocated_bytes) {
+		start = profile_now();
 		victim = evict_victim(c);
 		if (victim == NULL) {
 			return NULL;
 		}
 		c->stats.evictions++;
 		unindex(c, victim);
+		profile_record(READCACHE_P_EVICT, start, 1);
 	}
+	start = profile_now();
 	e = calloc(1, sizeof(*e));
 	if (e == NULL) {
 		*allocation_failed = true;
+		profile_record(READCACHE_P_ALLOCATE, start, length);
 		return NULL;
 	}
 	e->data = malloc(length);
 	if (e->data == NULL) {
 		*allocation_failed = true;
 		free(e);
+		profile_record(READCACHE_P_ALLOCATE, start, length);
 		return NULL;
 	}
+	profile_record(READCACHE_P_ALLOCATE, start, length);
 	e->offset = offset;
 	e->length = length;
 	e->loading = true;
@@ -265,7 +450,7 @@ readcache_create(uint64_t capacity_bytes, uint64_t max_io_bytes)
 	struct readcache *c;
 
 	if (max_io_bytes == 0 || max_io_bytes > SIZE_MAX - sizeof(struct readcache_entry) ||
-	    capacity_bytes < sizeof(*c) + sizeof(struct readcache_entry) + 1) {
+	    capacity_bytes < cache_fixed_charge() + sizeof(struct readcache_entry) + 1) {
 		return NULL;
 	}
 	c = calloc(1, sizeof(*c));
@@ -287,7 +472,7 @@ readcache_create(uint64_t capacity_bytes, uint64_t max_io_bytes)
 	c->stats.generation = 1;
 	c->stats.stats_epoch = 1;
 	c->stats.max_io_bytes = max_io_bytes;
-	c->stats.allocated_bytes = c->stats.peak_bytes = sizeof(*c);
+	c->stats.allocated_bytes = c->stats.peak_bytes = cache_fixed_charge();
 	c->protected_limit = protected_limit(capacity_bytes, c->protected_pct);
 	return c;
 }
@@ -297,16 +482,16 @@ readcache_destroy(struct readcache *c)
 {
 	struct readcache_entry *e;
 
-	pthread_mutex_lock(&c->lock);
-	if (!TAILQ_EMPTY(&c->mutations)) {
-		pthread_mutex_unlock(&c->lock);
+	cache_lock(c);
+	if (c->profiles || !TAILQ_EMPTY(&c->mutations)) {
+		cache_unlock(c);
 		return -EBUSY;
 	}
 	/* Iterate all entries, not just an LRU list: invalidated entries pinned
 	 * by readers are still live and must keep the cache alive. */
 	TAILQ_FOREACH (e, &c->all, all) {
 		if (e->refs != 0) {
-			pthread_mutex_unlock(&c->lock);
+			cache_unlock(c);
 			return -EBUSY;
 		}
 	}
@@ -314,7 +499,7 @@ readcache_destroy(struct readcache *c)
 		assert(e->indexed);
 		unindex(c, e);
 	}
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 	pthread_mutex_destroy(&c->lock);
 	free(c);
 	return 0;
@@ -326,6 +511,7 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 	struct readcache_entry *e;
 	enum readcache_result result;
 	unsigned int i, b;
+	uint64_t start, examined = 0;
 	bool allocation_failed;
 
 	t->entry = NULL;
@@ -334,7 +520,7 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 	t->data_offset = 0;
 	t->length = length;
 	atomic_init(&t->ready, false);
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	c->stats.read_requests++;
 	c->stats.read_bytes += length;
 	c->stats.size_hist[size_hist_bucket(length)]++;
@@ -356,11 +542,14 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 	}
 	/* Any containing entry has at most max_io_bytes and starts in this address
 	 * bucket or the preceding one. This also merges subreads of a loading read. */
+	start = profile_now();
 	for (i = 0; i < 2; i++) {
 		b = (bucket(c, offset) + READCACHE_BUCKETS - i) % READCACHE_BUCKETS;
 		for (e = c->buckets[b]; e != NULL; e = e->hash_next) {
+			examined++;
 			if (e->offset <= offset && offset - e->offset <= e->length &&
 			    length <= e->length - (offset - e->offset)) {
+				profile_record(READCACHE_P_LOOKUP, start, examined);
 				e->refs++;
 				e->hits++;
 				t->entry = e;
@@ -384,11 +573,12 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 					c->stats.hit_bytes += length;
 					result = READCACHE_HIT;
 				}
-				pthread_mutex_unlock(&c->lock);
+				cache_unlock(c);
 				return result;
 			}
 		}
 	}
+	profile_record(READCACHE_P_LOOKUP, start, examined);
 	e = allocate_entry(c, offset, length, &allocation_failed);
 	if (e == NULL) {
 		if (allocation_failed) {
@@ -402,12 +592,12 @@ readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct 
 	t->entry = e;
 	c->stats.miss_leaders++;
 	c->stats.miss_bytes += length;
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 	return READCACHE_MISS;
 bypass:
 	c->stats.bypasses++;
 	c->stats.bypass_bytes += length;
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 	return READCACHE_BYPASS;
 }
 
@@ -444,8 +634,11 @@ copy_iov(void *data, uint64_t length, const struct iovec *iov, int iovcnt, bool 
 bool
 readcache_copy(struct readcache_token *t, struct iovec *iov, int iovcnt)
 {
-	return readcache_token_ready(t) && t->success &&
-	       copy_iov((char *)t->entry->data + t->data_offset, t->length, iov, iovcnt, true);
+	uint64_t start = profile_now();
+	bool ok = readcache_token_ready(t) && t->success &&
+		  copy_iov((char *)t->entry->data + t->data_offset, t->length, iov, iovcnt, true);
+	profile_record(READCACHE_P_HIT_COPY, start, t->length);
+	return ok;
 }
 
 void
@@ -458,9 +651,11 @@ readcache_fill(struct readcache *c, struct readcache_token *leader, const struct
 	/* Only the miss leader writes this storage. It is pinned and not visible to
 	 * cache hits until publication; invalidation cannot free a pinned entry. */
 	if (success) {
+		uint64_t start = profile_now();
 		success = copy_iov(e->data, e->length, iov, iovcnt, false);
+		profile_record(READCACHE_P_FILL_COPY, start, e->length);
 	}
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	assert(e->loading);
 	e->loading = false;
 	e->waiter_count = 0;
@@ -480,7 +675,7 @@ readcache_fill(struct readcache *c, struct readcache_token *leader, const struct
 	}
 	leader->success = success;
 	atomic_store_explicit(&leader->ready, true, memory_order_release);
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 }
 
 void
@@ -491,14 +686,14 @@ readcache_release(struct readcache *c, struct readcache_token *t)
 	if (e == NULL) {
 		return;
 	}
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	assert(e->refs != 0 && readcache_token_ready(t));
 	e->refs--;
 	t->entry = NULL;
 	if (e->refs == 0 && !e->indexed) {
 		free_entry(c, e);
 	}
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 }
 
 static void
@@ -507,6 +702,7 @@ invalidate(struct readcache *c, uint64_t offset, uint64_t length)
 	struct readcache_entry *e, *next;
 	uint64_t first, last, span;
 	unsigned int b, i;
+	uint64_t start = profile_now(), examined = 0;
 
 	if (length == 0) {
 		return;
@@ -525,12 +721,14 @@ invalidate(struct readcache *c, uint64_t offset, uint64_t length)
 		b = (first + i) % READCACHE_BUCKETS;
 		for (e = c->buckets[b]; e != NULL; e = next) {
 			next = e->hash_next;
+			examined++;
 			if (overlap(offset, length, e->offset, e->length)) {
 				c->stats.invalidations++;
 				unindex(c, e);
 			}
 		}
 	}
+	profile_record(READCACHE_P_INVALIDATE, start, examined);
 }
 
 void
@@ -538,21 +736,25 @@ readcache_begin_mutation(struct readcache *c, uint64_t offset, uint64_t length,
 			 struct readcache_mutation *m)
 {
 	struct readcache_mutation *other;
+	uint64_t start, examined = 0;
 
 	m->offset = offset;
 	m->length = length;
 	m->conflicted = false;
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	m->generation = c->stats.generation;
 	invalidate(c, offset, length);
+	start = profile_now();
 	TAILQ_FOREACH (other, &c->mutations, link) {
+		examined++;
 		if (overlap(offset, length, other->offset, other->length)) {
 			other->conflicted = m->conflicted = true;
 		}
 	}
+	profile_record(READCACHE_P_MUTATION_SCAN, start, examined);
 	TAILQ_INSERT_TAIL(&c->mutations, m, link);
 	c->stats.active_mutations++;
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 }
 
 void
@@ -562,7 +764,7 @@ readcache_end_mutation(struct readcache *c, struct readcache_mutation *m, const 
 	struct readcache_entry *e;
 	bool allocation_failed;
 
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	TAILQ_REMOVE(&c->mutations, m, link);
 	c->stats.active_mutations--;
 	/* Overlapping writes may complete out of media order. Never infer the
@@ -571,7 +773,10 @@ readcache_end_mutation(struct readcache *c, struct readcache_mutation *m, const 
 	    m->length != 0 && m->length <= c->stats.max_io_bytes) {
 		e = allocate_entry(c, m->offset, m->length, &allocation_failed);
 		if (e != NULL) {
-			if (copy_iov(e->data, e->length, iov, iovcnt, false)) {
+			uint64_t start = profile_now();
+			bool copied = copy_iov(e->data, e->length, iov, iovcnt, false);
+			profile_record(READCACHE_P_WARM_COPY, start, e->length);
+			if (copied) {
 				e->loading = false;
 				c->stats.write_fills++;
 			} else {
@@ -579,16 +784,22 @@ readcache_end_mutation(struct readcache *c, struct readcache_mutation *m, const 
 			}
 		}
 	}
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 }
 
 void
 readcache_get_stats(struct readcache *c, struct readcache_stats *stats)
 {
 	struct readcache_entry *e;
+	struct readcache_profile *p;
 
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	*stats = c->stats;
+	stats->profiling = c->retired_profile;
+	for (p = c->profiles; p; p = p->next) {
+		stats->profiling.active_channels++;
+		profile_merge(&stats->profiling, p);
+	}
 	stats->policy = (uint8_t)c->policy;
 	stats->protected_pct = (uint8_t)c->protected_pct;
 	stats->protected_bytes = c->protected_bytes;
@@ -607,7 +818,7 @@ readcache_get_stats(struct readcache *c, struct readcache_stats *stats)
 			stats->probation_entries += !e->in_protected;
 		}
 	}
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 }
 
 int
@@ -616,18 +827,18 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 	struct readcache_entry *e;
 	uint64_t evictable = 0;
 
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	/* Validate everything before mutating state: a mixed request must be
 	 * all-or-nothing, including the new policy fields. */
 	if ((options->has_policy && options->policy != READCACHE_POLICY_LRU &&
 	     options->policy != READCACHE_POLICY_SLRU) ||
 	    (options->has_protected_pct && options->protected_pct > 100)) {
-		pthread_mutex_unlock(&c->lock);
+		cache_unlock(c);
 		return -EINVAL;
 	}
 	if (options->has_capacity) {
-		if (options->capacity_bytes < sizeof(*c) + sizeof(*e) + 1) {
-			pthread_mutex_unlock(&c->lock);
+		if (options->capacity_bytes < cache_fixed_charge() + sizeof(*e) + 1) {
+			cache_unlock(c);
 			return -EINVAL;
 		}
 		TAILQ_FOREACH (e, &c->all, all) {
@@ -636,7 +847,7 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 			}
 		}
 		if (c->stats.allocated_bytes - evictable > options->capacity_bytes) {
-			pthread_mutex_unlock(&c->lock);
+			cache_unlock(c);
 			return -EBUSY;
 		}
 	}
@@ -692,27 +903,27 @@ readcache_configure(struct readcache *c, const struct readcache_options *options
 		c->stats.generation = old.generation;
 		c->stats.stats_epoch = old.stats_epoch + 1;
 	}
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 	return 0;
 }
 
 void
 readcache_record_external_bypass(struct readcache *c, uint64_t length)
 {
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	c->stats.read_requests++;
 	c->stats.read_bytes += length;
 	c->stats.size_hist[size_hist_bucket(length)]++;
 	c->stats.bypasses++;
 	c->stats.bypass_bytes += length;
 	c->stats.bypass_external++;
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 }
 
 void
 readcache_record_io_error(struct readcache *c)
 {
-	pthread_mutex_lock(&c->lock);
+	cache_lock(c);
 	c->stats.io_errors++;
-	pthread_mutex_unlock(&c->lock);
+	cache_unlock(c);
 }

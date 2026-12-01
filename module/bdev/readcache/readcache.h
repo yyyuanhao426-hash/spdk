@@ -22,6 +22,45 @@ struct readcache_token {
 	bool success;
 };
 
+/* Owner-thread sampled profiling. Channels register embedded storage; RPC reads
+ * atomics, so sampling adds no shared counter lock. Lifetime counters deliberately
+ * survive CLEAN reset_stats. Durations are monotonic wall time (including stalls).
+ * Histogram bucket i <= 1024ns << i, with bucket 15 as overflow. */
+#define READCACHE_PROFILE_INTERVAL 1024
+#define READCACHE_PROFILE_BUCKETS 16
+enum readcache_profile_stage {
+	READCACHE_P_LOCK_WAIT, READCACHE_P_LOCK_HOLD, READCACHE_P_LOOKUP,
+	READCACHE_P_MUTATION_SCAN, READCACHE_P_INVALIDATE, READCACHE_P_ALLOCATE,
+	READCACHE_P_EVICT, READCACHE_P_FREE, READCACHE_P_FILL_COPY,
+	READCACHE_P_HIT_COPY, READCACHE_P_WARM_COPY, READCACHE_P_STAGE_COUNT
+};
+struct readcache_profile_metric {
+	uint64_t samples, total_ns, max_ns, units;
+	uint64_t histogram[READCACHE_PROFILE_BUCKETS];
+};
+struct readcache_profile_stats {
+	uint64_t sampled_calls, active_channels, retired_channels;
+	struct readcache_profile_metric stages[READCACHE_P_STAGE_COUNT];
+};
+struct readcache_profile_atomic_metric {
+	atomic_uint_fast64_t samples, total_ns, max_ns, units;
+	atomic_uint_fast64_t histogram[READCACHE_PROFILE_BUCKETS];
+};
+struct readcache_profile {
+	struct readcache_profile *next;
+	struct readcache *cache;
+	uint64_t random_state, lock_start;
+	atomic_uint_fast64_t sampled_calls;
+	struct readcache_profile_atomic_metric stages[READCACHE_P_STAGE_COUNT];
+};
+void readcache_profile_init(struct readcache *cache, struct readcache_profile *profile);
+void readcache_profile_fini(struct readcache_profile *profile);
+/* A scope brackets one synchronous core call, never an async I/O lifetime.
+ * Scopes cannot nest; call end even when this scope was not sampled. */
+void readcache_profile_begin(struct readcache_profile *profile);
+void readcache_profile_end(void);
+extern const char *const readcache_profile_stage_names[READCACHE_P_STAGE_COUNT];
+
 struct readcache_mutation {
 	uint64_t offset;
 	uint64_t length;
@@ -54,6 +93,7 @@ enum readcache_policy {
 #define READCACHE_SIZE_HIST_BUCKETS 16
 
 struct readcache_stats {
+	struct readcache_profile_stats profiling;
 	struct writeback_stats writeback;
 	uint64_t read_requests, hits, miss_leaders, coalesced, bypasses;
 	uint64_t read_fills, write_fills, fill_errors, evictions, invalidations;

@@ -336,3 +336,55 @@ DMA/slot/age backpressure, fail-closed errors and asynchronous teardown/removal.
 It uses a simulated backend. Real NVMe DMA, URMA disconnects, target termination,
 crash generation isolation, object verification and performance remain deployment
 acceptance work. Stage 5 cache-to-URMA zero-copy is separate and unchanged.
+
+## Sampled R0 profiling and measurement windows
+
+`bdev_readcache_get_stats` now includes an additive `profiling` object (schema 1).
+Each channel independently samples approximately one in 1024 synchronous core
+calls using a PRNG, avoiding aliasing with repeated acquire/fill/release patterns.
+Unsampled calls do not read a clock or update shared profiling counters. Samples
+use monotonic wall nanoseconds, so descheduling and mutex waits are included;
+these durations are not CPU execution time. There is no per-request logging.
+
+Stages are `lock_wait`, `lock_hold`, `lookup`, `mutation_scan`, `invalidate`,
+`allocate`, `evict`, `free`, `fill_copy`, `hit_copy`, and `warm_copy`. Every stage
+reports `samples`, `total_ns`, `max_ns`, `units`, and a 16-bin histogram. Histogram
+bucket i covers durations <= 1024 ns << i; the last bucket is overflow (>16.78 ms).
+Units are sampled requested bytes for allocation/free/copies, examined entries
+for lookup/mutation/invalidation scans, reclaimed entries for eviction, and zero
+for locks. Byte counts on failed copies/allocations are requested, not successful
+bytes. `hit_copy` includes coalesced-reader copies too. `allocate` measures entry
+and payload allocation, excluding preceding eviction; `free` measures allocator
+calls. Lookup excludes LRU promotion/touch; these still contribute to lock hold.
+
+Stages overlap: lock hold includes locked work, eviction includes free, and
+invalidation can include free. Do not sum stage totals into an I/O latency or
+interpret sampled histogram quantiles as application P99. They compare sampled
+stage averages/tails. `max_ns` is a bdev-lifetime sampled maximum; subtracting two
+maxima does not produce a window maximum. Window histogram/counter deltas do.
+
+Profiling is accumulated for the bdev lifetime independently of CLEAN
+`reset_stats`; retiring a channel merges its counters instead of losing them.
+RPC snapshots can observe concurrent atomic counter updates; take quiesced
+endpoints for exact histogram accounting. The small fixed profiling state and
+per-channel counters are diagnostic overhead outside the CLEAN quota, preserving
+its original admission/eviction budget. Account for this additional process
+memory separately. No dirty budget, write policy or cache algorithm is changed.
+
+The ReadCache MP workflow automatically captures RPC-only endpoints before its
+parallel start barrier and after all benchmark processes exit, before checking
+reader failures or removing keys. Under each scenario log directory it writes
+`target_windows/<size>/before.json`, `after.json`, raw endpoint files and
+`compare.json`. Reports contain cache byte deltas, profiling sample/histogram
+deltas, CPU throttling deltas and reactor/thread busy fractions for this window.
+They reject changed identities, CLEAN epochs/configuration, decreasing counters,
+collection errors and endpoints whose processes did not all exit. They do not
+replace the benchmark's reader verification/success checks. Capture is sequential,
+with UTC collection bounds in each endpoint; it is not a simultaneous cluster
+snapshot. No target counters are reset by collection. The existing end-of-run
+`target_logs` remains available separately.
+
+Rebuild the target runtime image to expose `profiling`. Keep the 512 MiB R0
+parameters, CPU/memory limits, QPS and workload fixed for the next measurement;
+Service variables need no change. Old targets still yield cache/CPU windows, but
+reports mark profiling as unavailable. Keep Windows output paths short.
