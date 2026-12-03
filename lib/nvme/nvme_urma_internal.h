@@ -32,15 +32,23 @@
 #define SPDK_URMA_MAX_JETTY_PER_EP 32
 #define SPDK_URMA_INVALID_CHIP_ID UINT8_MAX
 
-/* End-to-end correlation for Admin requests (Identify, Get/Set Features,
- * Fabrics Connect/Property Get/Set, ...).  Admin/Fabrics commands are rare and
- * must always be diagnosable; I/O commands are only logged when the initiator
- * explicitly requested a stage trace, so this does not add a per-I/O log flood.
- * Keeping the gate in one place makes target and initiator log the same set of
- * commands, which is what makes a mount failure correlatable across both logs. */
+/* Connection provenance and per-command correlation are optional. Keep
+ * provider/completion errors independent from this process-start setting. */
+static inline bool
+spdk_urma_diag_enabled(void)
+{
+	static _Thread_local int enabled = -1;
+
+	if (enabled < 0) {
+		const char *v = getenv("SPDK_URMA_DIAG");
+		enabled = v != NULL && strcmp(v, "1") == 0;
+	}
+	return enabled;
+}
+
 #define SPDK_URMA_DIAG_ADMIN(qid, opc, trace_flags) \
-	((qid) == 0 || (opc) == SPDK_NVME_OPC_FABRIC || \
-	 ((trace_flags) & SPDK_URMA_STAGE_TRACE_REQUESTED) != 0)
+	(((qid) == 0 || (opc) == SPDK_NVME_OPC_FABRIC || \
+	  ((trace_flags) & SPDK_URMA_STAGE_TRACE_REQUESTED) != 0) && spdk_urma_diag_enabled())
 
 /* fctype lives in the Fabrics command layout; for Admin opcodes it is not
  * meaningful, so report 0 rather than misread cdw0 bits. */
@@ -250,6 +258,8 @@ int spdk_urma_import_rjetty(struct spdk_urma_device *device,
 			  const struct spdk_urma_endpoint_desc *desc, uint32_t index,
 			  const void *data, urma_target_jetty_t **target);
 
+uint32_t spdk_urma_qpair_depth_limit(struct spdk_urma_device *device, urma_jetty_t **jettys,
+		uint32_t count, uint32_t jfr_depth, uint32_t *rx_width);
 int spdk_urma_validate_cmd(const struct spdk_urma_msg_hdr *hdr,
 			   const struct spdk_urma_capsule_cmd *cmd);
 int spdk_urma_import_segment(struct spdk_urma_device *device,

@@ -4,6 +4,7 @@
 #include "nvmf_internal.h"
 #include "spdk/json.h"
 #include "spdk_internal/urma_lifetime.h"
+#include "spdk_internal/iobuf_lease.h"
 #define URMA_STAGE_SIDE 2
 #include "spdk_internal/urma_stage_buffer.h"
 

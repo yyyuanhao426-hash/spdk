@@ -3,6 +3,7 @@
 #include "nvme_urma_internal.h"
 #include "nvmf_internal.h"
 #include "spdk_internal/urma_lifetime.h"
+#include "spdk_internal/iobuf_lease.h"
 
 #define NVMF_URMA_REG_CACHE_SIZE 128
 /* REAL_TYPES */
@@ -15,6 +16,17 @@ static pthread_mutex_t provider_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local bool fail_allocation, fail_registration;
 static _Thread_local unsigned int fail_post_countdown;
 static _Thread_local long host_page_override;
+static uint32_t queue_credits[2][3];
+static unsigned member_count;
+urma_status_t
+urma_user_ctl(urma_context_t *ctx, urma_user_ctl_in_t *in, urma_user_ctl_out_t *out)
+{
+	assert(in->opcode == BONDP_USER_CTL_QUERY_PORT);
+	bondp_query_port_out_t *ports = (void *)(uintptr_t)out->addr;
+	ports->enabled_count = ports->active_count = member_count ? member_count : 1;
+	return URMA_SUCCESS;
+}
+
 static void capsule_allocation_release(void *p);
 
 static void *
@@ -214,6 +226,17 @@ urma_post_jetty_recv_wr(urma_jetty_t *jetty, urma_jfr_wr_t *wr, urma_jfr_wr_t **
 		return URMA_FAIL;
 	}
 	pthread_mutex_lock(&provider_lock);
+	if (member_count) {
+		uint32_t *credits = queue_credits[jetty->jetty_id.id];
+		unsigned least = 0;
+
+		for (unsigned p = 1; p < member_count; p++) {
+			if (credits[p] < credits[least]) {
+				least = p;
+			}
+		}
+		credits[least]++;
+	}
 	posts++;
 	pthread_mutex_unlock(&provider_lock);
 	return URMA_SUCCESS;
@@ -226,6 +249,7 @@ target_init(struct nvmf_urma_qpair *q, struct spdk_urma_device *device,
 	memset(q, 0, sizeof(*q));
 	q->device = device;
 	q->jetty_count = 1;
+	q->capsule_rx_width = 1;
 	q->jettys = jettys;
 	q->jfrs = jfrs;
 	q->resource_count = count;
@@ -244,6 +268,23 @@ target_fini(struct nvmf_urma_qpair *q)
 	}
 	assert(!spdk_urma_lifetime_refs(&q->lifetime));
 	nvmf_urma_capsule_resources_fini(q);
+}
+
+/* Model two independent destination JFRs. A burst may all reach the
+ * same one before completions are polled and its slots reposted. */
+
+static void
+check_burst(unsigned depth)
+{
+	for (unsigned j = 0; j < 2; j++) {
+		for (unsigned p = 0; p < member_count; p++) {
+			if (queue_credits[j][p] < depth) {
+				fprintf(stderr, "RNR: jetty=%u member=%u posted=%u burst=%u\n",
+					j, p, queue_credits[j][p], depth);
+				abort();
+			}
+		}
+	}
 }
 
 static int
@@ -285,6 +326,7 @@ initiator_init(struct nvme_urma_qpair *q, struct spdk_urma_device *device,
 	memset(q, 0, sizeof(*q));
 	q->device = device;
 	q->jetty_count = 1;
+	q->capsule_rx_width = 1;
 	q->jettys = jettys;
 	q->jfrs = jfrs;
 	q->num_entries = count;
@@ -345,6 +387,54 @@ initiator_test(bool tx, unsigned int count)
 		       tx ? "tx" : "rx", count);
 	}
 	return rc;
+}
+
+static void
+burst_test(unsigned paths)
+{
+	urma_context_t ctx = {};
+	struct spdk_urma_device d = {.context = &ctx};
+	urma_jfr_t fr = {.jfr_cfg.depth = 128};
+	urma_jfr_t *jfrs[] = {&fr, &fr};
+	urma_jetty_t js[2] = {};
+	urma_jetty_t *jettys[] = {&js[0], &js[1]};
+	struct nvmf_urma_qpair target;
+	struct nvme_urma_qpair initiator;
+	const unsigned depth = 7;
+
+	js[1].jetty_id.id = 1;
+	strcpy(d.dev_name, paths == 1 ? "udmac0" : "bonding_dev_0");
+	d.opts.bonding_balance = paths > 1;
+	member_count = paths;
+	d.opts.capsule_transport = SPDK_URMA_CAPSULE_TRANSPORT_URMA;
+	uint32_t width;
+	assert(spdk_urma_qpair_depth_limit(&d, jettys, 2, fr.jfr_cfg.depth, &width) ==
+	       1 + fr.jfr_cfg.depth / (2 * paths));
+	target_init(&target, &d, jfrs, jettys, depth);
+	target.jetty_count = 2;
+	target.capsule_rx_width = width;
+	target.qpair.sq_head_max = depth;
+	memset(queue_credits, 0, sizeof(queue_credits));
+	assert(nvmf_urma_capsule_resources_init(&target) == 0);
+	check_burst(depth);
+	target_fini(&target);
+	initiator_init(&initiator, &d, jfrs, jettys, depth);
+	initiator.jetty_count = 2;
+	initiator.capsule_rx_width = width;
+	memset(queue_credits, 0, sizeof(queue_credits));
+	assert(nvme_urma_capsule_resources_init(&initiator) == 0);
+	check_burst(depth);
+	initiator_fini(&initiator);
+	if (paths > 1) {
+		member_count = URMA_UBAGG_DEV_MAX_NUM + 1;
+		assert(spdk_urma_qpair_depth_limit(&d, jettys, 2, 128, &width) ==
+		       1 + 128 / (2 * URMA_UBAGG_DEV_MAX_NUM));
+		assert(width == 2 * URMA_UBAGG_DEV_MAX_NUM);
+		assert(spdk_urma_qpair_depth_limit(&d, jettys, 2, 1, &width) == 0);
+	}
+	member_count = 0;
+	printf("PASS burst of %u capsules to any JFR: 2 jettys x %u members, both directions\n",
+	       depth, paths);
 }
 
 static void
@@ -458,7 +548,7 @@ reconnect_and_failure_test(void)
 	target_init(&target, &device, jfrs, jettys, 2);
 	target.capsule_transport = SPDK_URMA_CAPSULE_TRANSPORT_TCP;
 	assert(!nvmf_urma_capsule_resources_init(&target));
-	assert(!target.capsule_rx_slots && target.capsule_tx_slots);
+	assert(!target.capsule_rx_slots && !target.capsule_tx_slots);
 	target_fini(&target);
 	puts("PASS capsule lifecycle: HELLO idempotence, RX/TX separation, ten reconnects, "
 	     "allocation/registration/partial-post failure, raw and TCP selection");
@@ -538,6 +628,8 @@ main(int argc, char **argv)
 		}
 	}
 	if (!rc && all) {
+		burst_test(1);
+		burst_test(3);
 		allocator_test();
 		reconnect_and_failure_test();
 		concurrent_test();

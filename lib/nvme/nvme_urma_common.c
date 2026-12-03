@@ -66,7 +66,7 @@ struct spdk_nvme_urma_memory_region {
 struct spdk_urma_host_staging_slot {
 	struct spdk_urma_host_staging_pool *pool;
 	void *addr;
-	bool busy;
+	uint32_t span; /* At each occupied slot: remaining slots in this allocation. */
 };
 
 struct spdk_urma_host_staging_pool {
@@ -289,6 +289,49 @@ spdk_urma_import_rjetty(struct spdk_urma_device *device, const struct spdk_urma_
 	}
 	free(rjetty);
 	return rc;
+}
+
+/* SEND and RECV scheduling are independent: all in-flight capsules may reach
+ * one jetty, and bondp may select any physical member of that jetty. Prepost
+ * the negotiated window at each destination. Limit total posted memory to one
+ * configured JFR depth per qpair, or one WR per destination for a shallow
+ * multi-jetty endpoint. NVMe reserves one entry in its submission queue. */
+uint32_t
+spdk_urma_qpair_depth_limit(struct spdk_urma_device *device, urma_jetty_t **jettys,
+			    uint32_t count, uint32_t jfr_depth, uint32_t *rx_width)
+{
+	uint32_t members = 1;
+
+	if (device->opts.capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_TCP) {
+		*rx_width = 0;
+		return spdk_min((uint64_t)count * jfr_depth, (uint64_t)UINT32_MAX);
+	}
+	if (strncmp(device->dev_name, "bonding", 7) == 0) {
+		for (uint32_t i = 0; i < count; i++) {
+			bondp_query_port_in_t query = {.jetty = jettys[i]};
+			bondp_query_port_out_t ports = {};
+			urma_user_ctl_in_t in = {
+				.opcode = BONDP_USER_CTL_QUERY_PORT,
+				.addr = (uintptr_t)&query, .len = sizeof(query),
+			};
+			urma_user_ctl_out_t out = {.addr = (uintptr_t)&ports, .len = sizeof(ports)};
+
+			if (urma_user_ctl(device->context, &in, &out) != URMA_SUCCESS ||
+			    ports.enabled_count == 0 || ports.enabled_count > URMA_UBAGG_DEV_MAX_NUM ||
+			    ports.active_count > ports.enabled_count) {
+				/* An older provider may not export the member count. */
+				members = URMA_UBAGG_DEV_MAX_NUM;
+				break;
+			}
+			members = spdk_max(members, ports.enabled_count);
+		}
+	}
+	*rx_width = members * count;
+	if (*rx_width == 0 || jfr_depth < members) {
+		return 0;
+	}
+	uint32_t credits = spdk_max(1u, jfr_depth / *rx_width);
+	return credits == UINT32_MAX ? credits : credits + 1;
 }
 
 int
@@ -1162,7 +1205,7 @@ spdk_urma_host_staging_acquire(struct spdk_urma_device *device, size_t length,
 		device->host_staging_slot_bytes = bytes;
 	}
 	if (device->host_staging_slots == 0 || length == 0 ||
-	    length > device->host_staging_slot_bytes) {
+	    length > (size_t)device->host_staging_slots * device->host_staging_slot_bytes) {
 		goto out;
 	}
 	pool = device->host_staging;
@@ -1207,21 +1250,39 @@ spdk_urma_host_staging_acquire(struct spdk_urma_device *device, size_t length,
 		goto out;
 	}
 	rc = -EAGAIN;
-	for (uint32_t i = 0; i < pool->count; i++) {
-		uint32_t index = pool->next++ % pool->count;
-		struct spdk_urma_host_staging_slot *candidate = &pool->slots[index];
-
-		if (!candidate->busy) {
-			candidate->busy = true;
-			pool->used++;
-			*slot = candidate;
-			*addr = candidate->addr;
-			*region = pool->region;
-			URMA_HOST_STAT_ADD(staging_hits, 1);
-			rc = 0;
+	uint32_t needed = 1 + (length - 1) / pool->slot_bytes;
+	if (needed > pool->count - pool->used) {
+		goto out;
+	}
+	/* Larger requests must find a contiguous interval within the allocation.
+	 * Scan in address order so a free run spanning the cursor is usable. */
+	uint32_t index = needed == 1 ? pool->next : 0;
+	uint32_t run = 0;
+	for (uint32_t scanned = 0; scanned < pool->count; scanned++) {
+		run = pool->slots[index].span == 0 ? run + 1 : 0;
+		if (run == needed) {
 			break;
 		}
+		if (++index == pool->count) {
+			index = 0;
+		}
 	}
+	if (run != needed) {
+		goto out;
+	}
+
+	struct spdk_urma_host_staging_slot *first = &pool->slots[index + 1 - run];
+	for (uint32_t i = 0; i < run; i++) {
+		first[i].span = run - i;
+	}
+	pool->used += run;
+	pool->next = (index + 1) % pool->count;
+	*slot = first;
+	*addr = first->addr;
+	*region = pool->region;
+	URMA_HOST_STAT_ADD(staging_hits, 1);
+	rc = 0;
+
 out:
 	if (rc != 0) {
 		URMA_HOST_STAT_ADD(staging_fallbacks, 1);
@@ -1239,9 +1300,12 @@ spdk_urma_host_staging_release(struct spdk_urma_host_staging_slot *slot)
 	pthread_mutex_lock(&g_host_staging_mutex);
 	locked = spdk_urma_memory_now_ns();
 	URMA_HOST_STAT_ADD(staging_lock_wait_ns, locked - start);
-	assert(slot->busy && slot->pool->used > 0);
-	slot->busy = false;
-	slot->pool->used--;
+	uint32_t count = slot->span;
+	assert(count != 0 && slot->pool->used >= count);
+	for (uint32_t i = 0; i < count; i++) {
+		slot[i].span = 0;
+	}
+	slot->pool->used -= count;
 	URMA_HOST_STAT_ADD(staging_releases, 1);
 	URMA_HOST_STAT_ADD(staging_lock_hold_ns, spdk_urma_memory_now_ns() - locked);
 	pthread_mutex_unlock(&g_host_staging_mutex);

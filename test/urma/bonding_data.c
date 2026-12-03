@@ -242,7 +242,7 @@ struct nvmf_urma_qpair {
 	struct nvmf_urma_cmd_rx_slot *capsule_rx_slots;
 	struct spdk_nvme_urma_memory_region *capsule_rx_region, *capsule_tx_region;
 	struct nvmf_urma_rsp_tx_slot *capsule_tx_slots;
-	uint32_t capsule_rx_count, capsule_tx_count, next_tx_slot, resource_count, pending_responses;
+	uint32_t capsule_rx_width, capsule_rx_count, capsule_tx_count, next_tx_slot, resource_count, pending_responses;
 	TAILQ_HEAD(, nvmf_urma_req) working_reqs;
 };
 struct nvmf_urma_req {
@@ -801,6 +801,7 @@ response_test(void)
 		.jettys = jettys, .target_jettys = peers, .jetty_count = 1,
 		.capsule_transport = SPDK_URMA_CAPSULE_TRANSPORT_URMA, .resource_count = 2};
 	q.qpair.sq_head_max = 1;
+	q.capsule_rx_width = 1;
 	q.capsule_tx_cqe = (struct nvmf_urma_cqe_ctx){NVMF_URMA_CQE_CAPSULE_TX, &q};
 	TAILQ_INIT(&q.working_reqs);
 	spdk_urma_lifetime_init(&q.lifetime);

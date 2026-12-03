@@ -277,7 +277,7 @@ struct nvme_urma_cmd_tx_slot {
 struct nvme_urma_req {
 	struct nvme_request *req;
 	struct spdk_nvme_urma_memory_region *region;
-	/* Only partially overlapping, unregistered HOST payloads need staging. */
+	/* Owned copy for a staged HOST payload, private or borrowed from the pool. */
 	void *bounce_buffer;
 	struct spdk_urma_host_staging_slot *staging_slot;
 	/* Modified By Yida: cache entry when region is cached (NULL if not cached) */
@@ -315,6 +315,7 @@ struct nvme_urma_qpair {
 	struct nvme_urma_rsp_rx_slot *capsule_rx_slots;
 	struct spdk_nvme_urma_memory_region *capsule_rx_region;
 	uint32_t capsule_rx_count;
+	uint32_t capsule_rx_width; /* jetty/member destinations provisioned per command */
 	/* SE_Review #4: RX slot 数组只在首次连接分配一次（地址作为 CR user_ctx
 	 * 必须存活到旧连接的遗留 CR 排干为止），cap 记录容量；断连只 unregister
 	 * region，不释放数组。 */
@@ -492,7 +493,8 @@ nvme_urma_admin_region_diag(struct nvme_urma_qpair *uqpair, struct nvme_urma_req
 	urma_target_seg_t *tseg;
 	int saved_errno;
 
-	if (ureq->region == NULL || !nvme_urma_request_has_transient_payload(uqpair, req)) {
+	if (ureq->region == NULL || !spdk_urma_diag_enabled() ||
+	    !nvme_urma_request_has_transient_payload(uqpair, req)) {
 		return;
 	}
 	tseg = spdk_urma_memory_region_get_tseg(ureq->region);
@@ -609,7 +611,8 @@ nvme_urma_create_jetty(struct nvme_urma_qpair *uqpair)
 	jfs.max_sge = SPDK_URMA_DEFAULT_MAX_SGE;
 	jfs.flag.bs.multi_path = spdk_urma_device_uses_multipath(uqpair->device);
 	if (uqpair->device->opts.capsule_transport ==
-	    SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
+	    SPDK_URMA_CAPSULE_TRANSPORT_URMA &&
+	    strncmp(uqpair->device->dev_name, "bonding", 7) != 0) {
 		if (uqpair->device->attr.dev_cap.max_jfs_inline_len < capsule_inline_size) {
 			SPDK_ERRLOG("URMA capsule SEND requires %u inline bytes, device supports %u\n",
 				    capsule_inline_size,
@@ -689,10 +692,21 @@ nvme_urma_exchange_hello(struct nvme_urma_qpair *uqpair)
 	}
 	local.transport_mode = uqpair->device->opts.transport_mode;
 	local.tp_type = uqpair->device->opts.tp_type;
-	local.max_queue_depth = spdk_min(uqpair->num_entries + 1,
-					 (uint32_t)spdk_min(
-						 (uint64_t)uqpair->jfrs[0]->jfr_cfg.depth *
-						 uqpair->jetty_count, (uint64_t)UINT32_MAX));
+	local.max_queue_depth = spdk_urma_qpair_depth_limit(uqpair->device, uqpair->jettys,
+				uqpair->jetty_count, uqpair->jfrs[0]->jfr_cfg.depth,
+				&uqpair->capsule_rx_width);
+	local.max_queue_depth = spdk_min(local.max_queue_depth, uqpair->num_entries + 1);
+	if (uqpair->capsule_rx_slots != NULL && uqpair->capsule_rx_width != 0) {
+		/* Slot addresses remain stable across reconnects. */
+		local.max_queue_depth = spdk_min(local.max_queue_depth,
+				1 + uqpair->capsule_rx_slots_cap / uqpair->capsule_rx_width);
+	}
+	if (local.max_queue_depth < 2) {
+		SPDK_ERRLOG("Insufficient capsule receive capacity on %s: depth=%u width=%u\n",
+			    uqpair->device->dev_name, uqpair->jfrs[0]->jfr_cfg.depth,
+			    uqpair->capsule_rx_width);
+		return -ENOSPC;
+	}
 	local.max_io_size = uqpair->max_io_size;
 	local.capsule_transport = uqpair->device->opts.capsule_transport;
 	rc = spdk_urma_export_rjettys(uqpair->device, uqpair->jettys, &local, &local_data);
@@ -817,30 +831,29 @@ nvme_urma_post_rsp_receive(struct nvme_urma_rsp_rx_slot *slot)
 static int
 nvme_urma_capsule_resources_init(struct nvme_urma_qpair *uqpair)
 {
+	uint64_t slots = (uint64_t)uqpair->num_entries * uqpair->capsule_rx_width;
 	urma_target_seg_t *tseg;
 	int rc;
 
 	if (uqpair->capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
 		return 0;
 	}
-	uqpair->capsule_rx_count = uqpair->num_entries;
-	if (uqpair->capsule_rx_count == 0 ||
-	    (uint64_t)uqpair->capsule_rx_count >
-	    (uint64_t)uqpair->jfrs[0]->jfr_cfg.depth * uqpair->jetty_count) {
+	if (slots == 0 || slots > UINT32_MAX ||
+	    slots > (uint64_t)uqpair->jfrs[0]->jfr_cfg.depth * uqpair->jetty_count ||
+	    (uqpair->capsule_rx_slots != NULL && slots > uqpair->capsule_rx_slots_cap)) {
 		return -EINVAL;
 	}
 	if (uqpair->capsule_rx_slots == NULL) {
-		/* 首次连接分配，容量按本 qpair 的 num_entries 上限；此后各轮连接
-		 * 只会用它的前 capsule_rx_count 项。地址进 CR user_ctx，必须
-		 * 活到 qpair 销毁，中途断连/重连不释放。 */
-		uqpair->capsule_rx_slots_cap = uqpair->capsule_rx_count;
+		/* CRs contain slot addresses. Retain the first allocation across reconnects. */
+		uqpair->capsule_rx_slots_cap = (uint32_t)slots;
 		uqpair->capsule_rx_slots = spdk_urma_alloc_capsule_slots(uqpair->capsule_rx_slots_cap,
 								 sizeof(*uqpair->capsule_rx_slots));
 	}
-	uqpair->pending_rsps = calloc(uqpair->capsule_rx_count, sizeof(*uqpair->pending_rsps));
+	uqpair->pending_rsps = calloc(uqpair->num_entries, sizeof(*uqpair->pending_rsps));
 	if (uqpair->capsule_rx_slots == NULL || uqpair->pending_rsps == NULL) {
 		return -ENOMEM;
 	}
+	uqpair->capsule_rx_count = (uint32_t)slots;
 	if (pthread_mutex_init(&uqpair->pending_rsp_lock, NULL) != 0) {
 		return -EIO;
 	}
@@ -1449,13 +1462,13 @@ nvme_urma_queue_response(struct nvme_urma_qpair *uqpair,
 	pthread_mutex_lock(&uqpair->pending_rsp_lock);
 	if (spdk_urma_lifetime_is_closing(&uqpair->lifetime)) {
 		rc = -ESHUTDOWN;
-	} else if (uqpair->pending_rsp_count == uqpair->capsule_rx_count) {
+	} else if (uqpair->pending_rsp_count == uqpair->num_entries) {
 		SPDK_ERRLOG("pending response queue full: qid=%u cid=%u count=%u\n",
 			    uqpair->qpair.id, rsp->cpl.cid, uqpair->pending_rsp_count);
 		rc = -ENOSPC;
 	} else {
 		uqpair->pending_rsps[uqpair->pending_rsp_tail] = *rsp;
-		uqpair->pending_rsp_tail = (uqpair->pending_rsp_tail + 1) % uqpair->capsule_rx_count;
+		uqpair->pending_rsp_tail = (uqpair->pending_rsp_tail + 1) % uqpair->num_entries;
 		uqpair->pending_rsp_count++;
 	}
 	pthread_mutex_unlock(&uqpair->pending_rsp_lock);
@@ -1478,7 +1491,7 @@ nvme_urma_drain_queued_responses(struct nvme_urma_qpair *uqpair,
 		if (uqpair->pending_rsp_count != 0) {
 			rsp = uqpair->pending_rsps[uqpair->pending_rsp_head];
 			uqpair->pending_rsp_head = (uqpair->pending_rsp_head + 1) %
-						  uqpair->capsule_rx_count;
+						  uqpair->num_entries;
 			uqpair->pending_rsp_count--;
 			found = true;
 		}

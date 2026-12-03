@@ -525,6 +525,42 @@ check_staging(void)
 }
 
 static void
+check_large_staging(void)
+{
+	const size_t bytes = 8u << 20;
+	struct pool_fixture fixture;
+	struct spdk_urma_host_staging_slot *slots[4], *extra;
+	struct spdk_nvme_urma_memory_region *region;
+	void *addresses[4], *addr;
+	unsigned before = registrations;
+
+	fixture_init(&fixture);
+	unsetenv("SPDK_URMA_HOST_STAGING_SLOTS");
+	unsetenv("SPDK_URMA_HOST_STAGING_SLOT_BYTES");
+	for (unsigned i = 0; i < 4; i++) {
+		assert(spdk_urma_host_staging_acquire(&fixture.device, bytes,
+				&slots[i], &addresses[i], &region) == 0);
+		if (i) {
+			assert((char *)addresses[i] == (char *)addresses[i - 1] + bytes);
+		}
+	}
+	spdk_urma_host_staging_release(slots[0]);
+	spdk_urma_host_staging_release(slots[2]);
+	/* 16 MiB free in total, but neither free run can contain 8 MiB + 1. */
+	assert(spdk_urma_host_staging_acquire(&fixture.device, bytes + 1,
+			&extra, &addr, &region) == -EAGAIN);
+	spdk_urma_host_staging_release(slots[1]);
+	assert(spdk_urma_host_staging_acquire(&fixture.device, bytes + 1,
+			&extra, &addr, &region) == 0 && addr == addresses[0]);
+	assert(!spdk_urma_host_staging_fini(&fixture.device));
+	spdk_urma_host_staging_release(extra);
+	spdk_urma_host_staging_release(slots[3]);
+	assert(spdk_urma_host_staging_fini(&fixture.device) && registrations == before + 1);
+	puts("PASS four outstanding 8 MiB transfers share one default grant, fragmented runs "
+	     "fall back and released neighbors coalesce");
+}
+
+static void
 check_memory_type(void)
 {
 	struct pool_fixture fixture;
@@ -563,6 +599,7 @@ main(void)
 	check_io_ownership();
 	check_io_concurrent();
 	check_staging();
+	check_large_staging();
 	check_memory_type();
 	/* The only rejected grant was the intentional HOST/CUDA type-isolation control. */
 	assert(registrations == unregistrations && duplicate_grants == 1);

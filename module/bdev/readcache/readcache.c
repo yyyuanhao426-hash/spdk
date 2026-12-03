@@ -54,34 +54,36 @@ struct readcache {
 
 const char *const readcache_profile_stage_names[READCACHE_P_STAGE_COUNT] = {
 	"lock_wait", "lock_hold", "lookup", "mutation_scan", "invalidate",
-	"allocate", "evict", "free", "fill_copy", "hit_copy", "warm_copy"
+	"allocate", "evict", "free", "fill_copy", "hit_copy", "warm_copy",
+	"read_hit", "read_join", "read_outside_base", "write_outside_base", "early_ack",
+	"base_read", "base_write", "base_flush", "background_write"
 };
 static _Thread_local struct readcache_profile *g_profile;
 
-static uint64_t
-profile_now(void)
+uint64_t
+readcache_profile_now_ns(void)
 {
 	struct timespec ts;
 
-	if (!g_profile) {
-		return 0;
-	}
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
 }
 
-static void
-profile_record(enum readcache_profile_stage stage, uint64_t start, uint64_t units)
+static inline uint64_t
+profile_now(void)
+{
+	return g_profile ? readcache_profile_now_ns() : 0;
+}
+
+void
+readcache_profile_elapsed(struct readcache_profile *profile, enum readcache_profile_stage stage,
+			  uint64_t elapsed, uint64_t units)
 {
 	struct readcache_profile_atomic_metric *m;
-	uint64_t elapsed, old;
+	uint64_t old;
 	unsigned int i = 0;
 
-	if (!g_profile) {
-		return;
-	}
-	elapsed = profile_now() - start;
-	m = &g_profile->stages[stage];
+	m = &profile->stages[stage];
 	atomic_fetch_add_explicit(&m->total_ns, elapsed, memory_order_relaxed);
 	atomic_fetch_add_explicit(&m->units, units, memory_order_relaxed);
 	old = atomic_load_explicit(&m->max_ns, memory_order_relaxed);
@@ -94,6 +96,14 @@ profile_record(enum readcache_profile_stage stage, uint64_t start, uint64_t unit
 	}
 	atomic_fetch_add_explicit(&m->histogram[i], 1, memory_order_relaxed);
 	atomic_fetch_add_explicit(&m->samples, 1, memory_order_relaxed);
+}
+
+static void
+profile_record(enum readcache_profile_stage stage, uint64_t start, uint64_t units)
+{
+	if (g_profile) {
+		readcache_profile_elapsed(g_profile, stage, readcache_profile_now_ns() - start, units);
+	}
 }
 
 static void
@@ -164,19 +174,25 @@ readcache_profile_fini(struct readcache_profile *p)
 	p->cache = NULL;
 }
 
-void
-readcache_profile_begin(struct readcache_profile *p)
+bool
+readcache_profile_select(struct readcache_profile *p)
 {
 	uint64_t x = p->random_state;
 
-	assert(!g_profile);
 	/* xorshift avoids phase-locking the sampler to a repeated acquire/fill/
 	 * release sequence. No clock read or atomic update on unsampled calls. */
 	x ^= x << 13;
 	x ^= x >> 7;
 	x ^= x << 17;
 	p->random_state = x;
-	if ((x & (READCACHE_PROFILE_INTERVAL - 1)) == 0) {
+	return (x & (READCACHE_PROFILE_INTERVAL - 1)) == 0;
+}
+
+void
+readcache_profile_begin(struct readcache_profile *p)
+{
+	assert(!g_profile);
+	if (readcache_profile_select(p)) {
 		g_profile = p;
 		atomic_fetch_add_explicit(&p->sampled_calls, 1, memory_order_relaxed);
 	}

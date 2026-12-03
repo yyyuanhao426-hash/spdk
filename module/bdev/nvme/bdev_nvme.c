@@ -198,6 +198,7 @@ struct nvme_bdev_io {
 
 	/* Current tsc at submit time. */
 	uint64_t submit_tsc;
+	uint64_t flush_submit_tsc;
 
 	/* How many times the current I/O was retried. */
 	int32_t retry_count;
@@ -4333,9 +4334,25 @@ bdev_nvme_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
 {
 	struct nvme_bdev *nbdev = ctx;
 	struct nvme_ns *nvme_ns;
+	uint64_t flush_completions, flush_ticks;
 
 	assert(spdk_thread_is_app_thread(NULL));
 
+	pthread_mutex_lock(&nbdev->mutex);
+	flush_completions = nbdev->flush_completions;
+	flush_ticks = nbdev->flush_ticks;
+	pthread_mutex_unlock(&nbdev->mutex);
+	if (flush_completions) {
+		SPDK_NOTICELOG("nvme_flush_timing bdev=%s scope=lifetime completions=%" PRIu64
+			       " avg_us=%.3f\n", nbdev->disk.name, flush_completions,
+			       (double)flush_ticks / flush_completions * 1e6 / spdk_get_ticks_hz());
+	}
+	spdk_json_write_named_object_begin(w, "nvme_flush");
+	spdk_json_write_named_uint64(w, "completions", flush_completions);
+	spdk_json_write_named_uint64(w, "total_ticks", flush_ticks);
+	spdk_json_write_named_bool(w, "enable_flush", g_opts.enable_flush);
+	spdk_json_write_named_bool(w, "write_cache", nbdev->disk.write_cache);
+	spdk_json_write_object_end(w);
 	spdk_json_write_named_array_begin(w, "nvme");
 	TAILQ_FOREACH(nvme_ns, &nbdev->nvme_ns_list, tailq) {
 		nvme_namespace_info_json(w, nvme_ns);
@@ -8942,12 +8959,30 @@ bdev_nvme_write_zeroes(struct nvme_bdev_io *bio, uint64_t offset_blocks, uint64_
 					     io_flags);
 }
 
+static void
+bdev_nvme_flush_done(void *ref, const struct spdk_nvme_cpl *cpl)
+{
+	struct nvme_bdev_io *bio = ref;
+	struct nvme_bdev *nbdev = spdk_bdev_io_from_ctx(bio)->bdev->ctxt;
+
+	if (!spdk_nvme_cpl_is_error(cpl)) {
+		uint64_t elapsed = spdk_get_ticks() - bio->flush_submit_tsc;
+
+		pthread_mutex_lock(&nbdev->mutex);
+		nbdev->flush_ticks += elapsed;
+		nbdev->flush_completions++;
+		pthread_mutex_unlock(&nbdev->mutex);
+	}
+	bdev_nvme_queued_done(bio, cpl);
+}
+
 static int
 bdev_nvme_flush(struct nvme_bdev_io *bio)
 {
+	bio->flush_submit_tsc = spdk_get_ticks();
 	return spdk_nvme_ns_cmd_flush(bio->io_path->nvme_ns->ns,
 				      bio->io_path->qpair->qpair,
-				      bdev_nvme_queued_done, bio);
+				      bdev_nvme_flush_done, bio);
 }
 
 static int

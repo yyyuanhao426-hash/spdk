@@ -45,10 +45,9 @@ token、wire 格式和注册次数不变。已有生命周期保持：先排空 
 最后 free。initiator 断连时保留 slot 地址，重连重新注册，qpair 删除时才释放。
 不把 slot 留给尚未排空的 CQE 的规则也保持。
 
-当前 target 的 `stage=rx_init` 是整个 `capsule_resources_init()` 的错误标签，
-该函数先初始化 TX，再检查 RX。TCP capsule 模式跳过 RX，但 bonding 仍可初始化
-response TX 池；因此该日志标签本身不能证明具体是 RX 失败。历史二进制需按
-其源码版本、实际 slot 大小及队列深度核对，本修复同时覆盖 RX 和 TX。
+target 的 `stage=rx_init` 覆盖整个 `capsule_resources_init()`。旧版 bonding 在 TCP
+capsule 下也曾初始化 response TX 池，分析历史日志时需结合版本和注册失败地址。
+当前 TCP capsule 跳过两端的 capsule 收发池。
 
 每池额外申请的补齐空间小于一个对齐页，此外还有 allocator 自身开销；不是 RSS
 硬上限。qpair 数和队列深度不变，原 iobuf/whole-pool/application buffer 不改。
@@ -214,8 +213,9 @@ WRITE 提交前从应用 payload/offset 复制到 slot；成功 READ 在回调�
 | 总容量 | 两者乘积最多 256 MiB；默认每共享 context 32 MiB 普通 host 内存 |
 
 参数无效时记录一次错误并使用安全回退。池与 target iobuf、业务 chunk、readcache
-预算独立，不自动从 `-I/-O` 推测。默认覆盖 Doc 77 的 256 KiB child；更大的实际
-命令会回退，不能仅看对象大小判断是否命中。显式整池流量不会为这个池分配内存。
+预算独立，不自动从 `-I/-O` 推测。默认池可为 256 KiB child 借一个槽，也可为
+8 MiB 命令一次借 32 个连续槽，完成后一起归还。连续空间不足时回退到逐请求路径。
+显式整池命中时，直接使用应用地址。
 
 池的 segment 以稳定段语义发送（非 TRANSIENT），所以 target 复用已有的全段
 import 缓存，不再为每个 child import/unimport。所有 qpair 完成 drain、共享 device

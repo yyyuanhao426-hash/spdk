@@ -31,6 +31,10 @@ struct readcache_io {
 	bool mutating;
 	bool gated;
 	bool fua_flush;
+	bool joined;
+	uint64_t start_ns;
+	uint64_t base_start_ns;
+	uint64_t base_elapsed_ns;
 	struct writeback_node gate;
 	TAILQ_ENTRY(readcache_io) link;
 };
@@ -54,7 +58,8 @@ struct readcache_background {
 	struct spdk_bdev_io_wait_entry wait;
 	struct iovec iov;
 	struct spdk_iobuf_lease *lease;
-	bool submitted, mutating;
+	bool submitted, mutating, sampled;
+	uint64_t base_start_ns;
 	TAILQ_ENTRY(readcache_background) link;
 };
 
@@ -164,6 +169,10 @@ readcache_finish_local(struct readcache_io *io)
 	readcache_release(dev->cache, &io->token);
 	readcache_profile_end();
 	readcache_gate_done(io, success);
+	if (success && io->start_ns) {
+		readcache_profile_elapsed(&ch->profile, io->joined ? READCACHE_P_READ_JOIN : READCACHE_P_READ_HIT,
+					  readcache_profile_now_ns() - io->start_ns, 0);
+	}
 	spdk_bdev_io_complete(bio,
 			      success ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
 }
@@ -275,8 +284,15 @@ readcache_background_finish(struct readcache_background *bg, bool success)
 static void
 readcache_background_done(struct spdk_bdev_io *base, bool success, void *arg)
 {
+	struct readcache_background *bg = arg;
+	struct readcache_channel *ch = spdk_io_channel_get_ctx(bg->channel);
+
+	if (success && bg->sampled) {
+		readcache_profile_elapsed(&ch->profile, READCACHE_P_BG_WRITE,
+					  readcache_profile_now_ns() - bg->base_start_ns, 0);
+	}
 	spdk_bdev_free_io(base);
-	readcache_background_finish(arg, success);
+	readcache_background_finish(bg, success);
 }
 
 static void
@@ -298,6 +314,9 @@ readcache_background_submit(void *arg)
 					 &bg->mutation);
 		readcache_profile_end();
 		bg->mutating = true;
+	}
+	if (bg->sampled) {
+		bg->base_start_ns = readcache_profile_now_ns();
 	}
 	rc = spdk_bdev_writev_blocks_ext(dev->desc, ch->base_ch, &bg->iov, 1,
 					 bg->gate.offset / dev->bdev.blocklen,
@@ -396,9 +415,14 @@ readcache_early_write(struct readcache_io *io)
 	if (exchange) {
 		spdk_iobuf_exchange_take(exchange, bg->lease);
 	}
+	bg->sampled = io->start_ns != 0;
 	TAILQ_INSERT_TAIL(&ch->background, bg, link);
 	/* The channel poller submits independently on its next turn. No background
 	 * callback can ever access or complete bio after this completion. */
+	if (bg->sampled) {
+		readcache_profile_elapsed(&ch->profile, READCACHE_P_EARLY_ACK,
+					  readcache_profile_now_ns() - io->start_ns, 0);
+	}
 	spdk_bdev_io_complete(bio, SPDK_BDEV_IO_STATUS_SUCCESS);
 	return true;
 free_dma:
@@ -416,6 +440,20 @@ readcache_base_done(struct spdk_bdev_io *base_io, bool success, void *arg)
 	struct spdk_bdev_io *bio = arg;
 	struct readcache_io *io = (void *)bio->driver_ctx;
 	struct readcache_bdev *dev = readcache_device(bio);
+	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
+
+	if (success && io->start_ns) {
+		enum readcache_profile_stage stage = READCACHE_P_BASE_FLUSH;
+		uint64_t elapsed = readcache_profile_now_ns() - io->base_start_ns;
+
+		if (bio->type == SPDK_BDEV_IO_TYPE_READ) {
+			stage = READCACHE_P_BASE_READ;
+		} else if (bio->type == SPDK_BDEV_IO_TYPE_WRITE && !io->fua_flush) {
+			stage = READCACHE_P_BASE_WRITE;
+		}
+		io->base_elapsed_ns += elapsed;
+		readcache_profile_elapsed(&ch->profile, stage, elapsed, 0);
+	}
 
 	/* This fork's NVMe bdev consumes CDW12 directive bits, but does not map
 	 * its FUA bit into NVMe io_flags (RAID may drop it too). In W2, enforce
@@ -430,6 +468,15 @@ readcache_base_done(struct spdk_bdev_io *base_io, bool success, void *arg)
 	}
 
 	readcache_end_io(bio, success);
+	if (success && io->start_ns && bio->type != SPDK_BDEV_IO_TYPE_FLUSH) {
+		enum readcache_profile_stage stage = bio->type == SPDK_BDEV_IO_TYPE_READ ?
+						     READCACHE_P_READ_OUTSIDE_BASE : READCACHE_P_WRITE_OUTSIDE_BASE;
+
+		/* Same request and clock. Retried submissions and gate waits remain
+		 * in wrapper time. A W2 FUA write excludes both base commands. */
+		readcache_profile_elapsed(&ch->profile, stage,
+					  readcache_profile_now_ns() - io->start_ns - io->base_elapsed_ns, 0);
+	}
 	spdk_bdev_io_complete_base_io_status(bio, base_io);
 	spdk_bdev_free_io(base_io);
 }
@@ -474,6 +521,9 @@ readcache_submit_base(struct spdk_bdev_io *bio)
 		opts.nvme_cdw13 = bio->u.bdev.nvme_cdw13;
 	}
 
+	if (io->start_ns) {
+		io->base_start_ns = readcache_profile_now_ns();
+	}
 	if (io->fua_flush) {
 		rc = spdk_bdev_flush_blocks(dev->desc, ch->base_ch, offset, length,
 					    readcache_base_done, bio);
@@ -565,6 +615,7 @@ readcache_read_ready(struct spdk_io_channel *channel, struct spdk_bdev_io *bio, 
 	if (result == READCACHE_HIT) {
 		readcache_finish_local(io);
 	} else if (result == READCACHE_WAIT) {
+		io->joined = true;
 		TAILQ_INSERT_TAIL(&ch->pending, io, link);
 	} else {
 		readcache_submit_base(bio);
@@ -617,6 +668,10 @@ readcache_submit(struct spdk_io_channel *channel, struct spdk_bdev_io *bio)
 	memset(io, 0, sizeof(*io));
 	io->bio = bio;
 	io->ch = channel;
+	if ((bio->type == SPDK_BDEV_IO_TYPE_READ || bio->type == SPDK_BDEV_IO_TYPE_WRITE ||
+	     bio->type == SPDK_BDEV_IO_TYPE_FLUSH) && readcache_profile_select(&ch->profile)) {
+		io->start_ns = readcache_profile_now_ns();
+	}
 	if (dev->writeback) {
 		if (readcache_early_write(io)) {
 			return;

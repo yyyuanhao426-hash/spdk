@@ -30,7 +30,7 @@ struct nvmf_urma_qpair {
 	urma_jfr_t **jfrs;
 	urma_jetty_t **jettys;
 	urma_target_jetty_t **target_jettys;
-	uint32_t jetty_count, max_io_size;
+	uint32_t capsule_rx_width, jetty_count, max_io_size;
 	enum spdk_urma_capsule_transport capsule_transport;
 	int fd;
 	size_t hs_off0, hs_off1, hs_off2, hs_remote_length, hs_local_length;
@@ -45,7 +45,8 @@ struct nvme_urma_qpair {
 	urma_jfr_t **jfrs;
 	urma_jetty_t **jettys;
 	urma_target_jetty_t **target_jettys;
-	uint32_t jetty_count, max_io_size, num_entries;
+	uint32_t capsule_rx_width, jetty_count, max_io_size, num_entries, capsule_rx_slots_cap;
+	void *capsule_rx_slots;
 	enum spdk_urma_capsule_transport capsule_transport;
 	int fd;
 };
@@ -147,6 +148,15 @@ nvmf_urma_handshake_rx_barrier(struct nvmf_urma_qpair *uqpair)
 	return rx_barrier_rc;
 }
 
+urma_status_t
+urma_user_ctl(urma_context_t *ctx, urma_user_ctl_in_t *in, urma_user_ctl_out_t *out)
+{
+	assert(in->opcode == BONDP_USER_CTL_QUERY_PORT);
+	bondp_query_port_out_t *ports = (void *)(uintptr_t)out->addr;
+	ports->enabled_count = ports->active_count = 2;
+	return URMA_SUCCESS;
+}
+
 /* REAL_FUNCTIONS */
 
 struct endpoint {
@@ -234,6 +244,10 @@ roundtrip(bool bond, urma_transport_mode_t m, unsigned count)
 			}
 		} while (rc == -EAGAIN);
 		assert(rc == 0 && imports == (int)count && exports == releases);
+		/* The acceptor cannot release Connect until poll_group_add installs
+		 * the owner, request array and registered response slots. */
+		assert(q.hs_state == NVMF_URMA_HS_SEND_RSP && q.hs_off0 == 0);
+		assert(nvmf_urma_handshake_progress(&q) == 0);
 		assert(q.max_io_size == target_max_io);
 		assert(binds == (mode == URMA_TM_RC ? (int)count : 0));
 		/* HELLO_RSP is the per-qpair RX-ready barrier: exactly one post,

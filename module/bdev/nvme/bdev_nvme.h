@@ -216,6 +216,9 @@ struct nvme_bdev {
 	bool					multipath_conf_updating;
 	TAILQ_ENTRY(nvme_bdev)			tailq;
 	struct nvme_error_stat			*err_stat;
+	/* Successful NVMe Flush commands, protected by mutex. */
+	uint64_t				flush_completions;
+	uint64_t				flush_ticks;
 };
 
 struct nvme_qpair {

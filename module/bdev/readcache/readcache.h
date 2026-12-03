@@ -33,7 +33,11 @@ enum readcache_profile_stage {
 	READCACHE_P_LOCK_WAIT, READCACHE_P_LOCK_HOLD, READCACHE_P_LOOKUP,
 	READCACHE_P_MUTATION_SCAN, READCACHE_P_INVALIDATE, READCACHE_P_ALLOCATE,
 	READCACHE_P_EVICT, READCACHE_P_FREE, READCACHE_P_FILL_COPY,
-	READCACHE_P_HIT_COPY, READCACHE_P_WARM_COPY, READCACHE_P_STAGE_COUNT
+	READCACHE_P_HIT_COPY, READCACHE_P_WARM_COPY,
+	READCACHE_P_READ_HIT, READCACHE_P_READ_JOIN, READCACHE_P_READ_OUTSIDE_BASE,
+	READCACHE_P_WRITE_OUTSIDE_BASE, READCACHE_P_EARLY_ACK, READCACHE_P_BASE_READ,
+	READCACHE_P_BASE_WRITE, READCACHE_P_BASE_FLUSH, READCACHE_P_BG_WRITE,
+	READCACHE_P_STAGE_COUNT
 };
 struct readcache_profile_metric {
 	uint64_t samples, total_ns, max_ns, units;
@@ -60,6 +64,12 @@ void readcache_profile_fini(struct readcache_profile *profile);
  * Scopes cannot nest; call end even when this scope was not sampled. */
 void readcache_profile_begin(struct readcache_profile *profile);
 void readcache_profile_end(void);
+/* An independent sampling decision at wrapper submission. A selected request
+ * carries its timestamps across callbacks on its owning channel. */
+bool readcache_profile_select(struct readcache_profile *profile);
+uint64_t readcache_profile_now_ns(void);
+void readcache_profile_elapsed(struct readcache_profile *profile, enum readcache_profile_stage stage,
+			       uint64_t elapsed, uint64_t units);
 extern const char *const readcache_profile_stage_names[READCACHE_P_STAGE_COUNT];
 
 struct readcache_mutation {

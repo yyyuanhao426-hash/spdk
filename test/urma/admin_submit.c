@@ -751,9 +751,16 @@ bond_staging_reuse_test(void)
 	assert(recv(fds[0][1], &frame, sizeof(frame), MSG_DONTWAIT) > 0);
 	assert(memcmp((void *)(uintptr_t)frame.capsule.data.address, buffers + 64, 8192) == 0);
 	complete_request(&qs[0], &subrange, false);
-	/* Oversized payloads retain the transient path without enlarging the pool. */
+	/* A larger child can borrow consecutive slots from the same grant. */
 	req.payload.contig_or_cb_arg = buffers;
 	req.payload.size = 524288;
+	unsigned before_large = registrations;
+	assert(nvme_urma_qpair_submit_request(&qs[0].qpair, &req) == 0);
+	assert(recv(fds[0][1], &frame, sizeof(frame), MSG_DONTWAIT) > 0);
+	assert(frame.capsule.data.flags == 0 && registrations == before_large);
+	assert(memcmp((void *)(uintptr_t)frame.capsule.data.address, buffers, 524288) == 0);
+	complete_request(&qs[0], &req, false);
+	req.payload.size = 5 * 262144;
 	assert(nvme_urma_qpair_submit_request(&qs[0].qpair, &req) == 0);
 	assert(recv(fds[0][1], &frame, sizeof(frame), MSG_DONTWAIT) > 0);
 	assert(frame.capsule.data.flags & SPDK_URMA_DATA_TRANSIENT);

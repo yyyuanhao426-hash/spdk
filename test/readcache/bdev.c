@@ -697,6 +697,13 @@ main(void)
 		check_done(bio[i], 0x11, true);
 	}
 	assert(completed == 10);
+	/* The synthetic channels have a zero PRNG seed, selecting every I/O. */
+	ch = spdk_io_channel_get_ctx(channels[0]);
+	assert(ch->profile.stages[READCACHE_P_BASE_READ].samples == 1);
+	assert(ch->profile.stages[READCACHE_P_READ_OUTSIDE_BASE].samples == 1);
+	ch = spdk_io_channel_get_ctx(channels[1]);
+	assert(ch->profile.stages[READCACHE_P_BASE_READ].samples == 0);
+	assert(ch->profile.stages[READCACHE_P_READ_JOIN].samples == 1);
 	puts("PASS production bdev: ten channel reads -> one backend read, all buffers verified");
 
 	write_io = request(&dev, channels[0], SPDK_BDEV_IO_TYPE_WRITE, 0, 0x22);
@@ -708,6 +715,10 @@ main(void)
 	submit(bio[0]);
 	check_done(bio[0], 0x22, true);
 	assert(reads == 1);
+	assert(ch->profile.stages[READCACHE_P_READ_HIT].samples == 1);
+	ch = spdk_io_channel_get_ctx(channels[0]);
+	assert(ch->profile.stages[READCACHE_P_BASE_WRITE].samples == 1);
+	assert(ch->profile.stages[READCACHE_P_WRITE_OUTSIDE_BASE].samples == 1);
 	puts("PASS production bdev: successful SSD write precedes cache warm and completion");
 
 	old = request(&dev, channels[0], SPDK_BDEV_IO_TYPE_READ, 1, 0);

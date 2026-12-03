@@ -56,7 +56,18 @@ def main():
         subprocess.run(command + [str(work / 'test.c'), str(ROOT / 'lib/nvme/nvme_urma_common.c'),
             '-Wl,--gc-sections', '-Wl,--wrap=spdk_urma_memory_chip_id',
             '-Wl,--wrap=posix_memalign', '-pthread', '-o', str(work / 'test')], check=True)
-        subprocess.run([str(work / 'test')], check=True)
+        if args.transport_ref:
+            subprocess.run([str(work / 'test')], check=True)
+            return
+        for setting in ('0', '1'):
+            env = dict(os.environ, SPDK_URMA_DIAG=setting)
+            result = subprocess.run([str(work / 'test')], env=env, text=True, capture_output=True)
+            if result.returncode:
+                raise RuntimeError(result.stdout + result.stderr)
+            for stage in ('admin_region_ready', 'admin_region_release'):
+                assert ('stage=' + stage in result.stderr) == (setting == '1'), (setting, stage)
+        print(result.stdout, end='')
+        print('PASS SPDK_URMA_DIAG toggles successful grant diagnostics independently of failure reporting')
 
 if __name__ == '__main__':
     main()

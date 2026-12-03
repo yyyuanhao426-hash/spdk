@@ -328,6 +328,11 @@ barriers_and_bypasses(void)
 	}
 
 	open_writeback(128 * 1024, 32);
+	/* Select every request in this ordering/retry scenario. */
+	for (unsigned int i = 0; i < 4; i++) {
+		struct readcache_channel *ch = spdk_io_channel_get_ctx(channels[i]);
+		ch->profile.random_state = 0;
+	}
 	write_and_release(0, 0, 0x71);
 	flush = request(dev, channels[1], SPDK_BDEV_IO_TYPE_FLUSH, 7, 0);
 	submit(flush); /* namespace-wide even if flush range is unrelated */
@@ -362,6 +367,13 @@ barriers_and_bypasses(void)
 	assert(pending_count == 1 && pending[0].bio->type == SPDK_BDEV_IO_TYPE_FLUSH);
 	finish(0, true);
 	check_done(fua, 0, true);
+	struct readcache_stats measured;
+	readcache_get_stats(dev->cache, &measured);
+	assert(measured.profiling.stages[READCACHE_P_EARLY_ACK].samples == 2);
+	assert(measured.profiling.stages[READCACHE_P_BG_WRITE].samples == 2);
+	assert(measured.profiling.stages[READCACHE_P_BASE_WRITE].samples == 1);
+	assert(measured.profiling.stages[READCACHE_P_BASE_FLUSH].samples == 2);
+	assert(measured.profiling.stages[READCACHE_P_WRITE_OUTSIDE_BASE].samples == 1);
 
 	write_and_release(0, 2, 0x74);
 	zero = request(dev, channels[4], SPDK_BDEV_IO_TYPE_WRITE_ZEROES, 2, 0);

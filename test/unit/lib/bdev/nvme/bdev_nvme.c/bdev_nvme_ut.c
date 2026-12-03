@@ -2509,6 +2509,7 @@ test_submit_nvme_cmd(void)
 	struct spdk_io_channel *ch;
 	int rc;
 	struct spdk_bdev_nvme_ctrlr_opts bdev_opts = {0};
+	bool saved_write_cache, saved_enable_flush;
 
 	spdk_bdev_nvme_get_default_ctrlr_opts(&bdev_opts);
 	bdev_opts.multipath = false;
@@ -2555,6 +2556,15 @@ test_submit_nvme_cmd(void)
 	ut_test_submit_nvme_cmd(ch, bdev_io, SPDK_BDEV_IO_TYPE_WRITE_UNCORRECTABLE);
 
 	ut_test_submit_nop(ch, bdev_io, SPDK_BDEV_IO_TYPE_FLUSH);
+	CU_ASSERT(nbdev->flush_completions == 0);
+	saved_write_cache = nbdev->disk.write_cache;
+	saved_enable_flush = g_opts.enable_flush;
+	nbdev->disk.write_cache = true;
+	g_opts.enable_flush = true;
+	ut_test_submit_nvme_cmd(ch, bdev_io, SPDK_BDEV_IO_TYPE_FLUSH);
+	CU_ASSERT(nbdev->flush_completions == 1);
+	nbdev->disk.write_cache = saved_write_cache;
+	g_opts.enable_flush = saved_enable_flush;
 
 	ut_test_submit_fused_nvme_cmd(ch, bdev_io);
 

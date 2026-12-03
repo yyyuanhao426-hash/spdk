@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 #include "spdk/stdinc.h"
 #include "spdk/rpc.h"
+#include "spdk/log.h"
 #include "spdk/string.h"
 #include "spdk/util.h"
 #include "vbdev_readcache.h"
@@ -237,6 +238,13 @@ rpc_readcache_get_stats(struct spdk_jsonrpc_request *request, const struct spdk_
 	for (i = 0; i < READCACHE_P_STAGE_COUNT; i++) {
 		const struct readcache_profile_metric *m = &s.profiling.stages[i];
 		unsigned int j;
+
+		/* A snapshot log, outside the datapath. Window deltas use the RPC. */
+		if (i >= READCACHE_P_READ_HIT && m->samples) {
+			SPDK_NOTICELOG("readcache_timing bdev=%s scope=lifetime stage=%s samples=%" PRIu64
+				       " avg_us=%.3f\n", req.name, readcache_profile_stage_names[i],
+				       m->samples, (double)m->total_ns / m->samples / 1000.0);
+		}
 		spdk_json_write_named_object_begin(w, readcache_profile_stage_names[i]);
 		spdk_json_write_named_uint64(w, "samples", m->samples);
 		spdk_json_write_named_uint64(w, "total_ns", m->total_ns);

@@ -65,7 +65,7 @@ struct nvmf_urma_reg_entry {
 /* Modified By Yida(v3): target-side staged latency instrumentation, mirrors
  * lib/nvme/nvme_urma.c g_timing (tick accumulators + printf dump). Stages:
  * W4a parse capsule / W4b iobuf alloc / W5 import_seg / W6 register_memory /
- * W7 post WR / W8 JFC wait (pull) / W9 exec->completion (bdev/SSD) /
+ * W7 post WR / W8 JFC wait (pull) / W9 exec->completion (target request) /
  * C2H push JFC wait / W10 send_response / release (unreg+unimport). */
 struct nvmf_urma_tgt_timing {
 	uint64_t capsule_ticks;  /* W4a: read_full hdr+capsule */
@@ -195,7 +195,7 @@ nvmf_urma_timing_dump(void)
 	printf("  W8 JFC wait (pull):  %lu ticks, n=%lu, avg=%lu ns, total=%lu ms\n",
 	       jfc, jfc_n, jfc_n ? jfc / jfc_n * 1000000000ULL / hz : 0,
 	       jfc * 1000 / hz);
-	printf("  W9 exec->cpl (SSD):  %lu ticks, n=%lu, avg=%lu ns, total=%lu ms\n",
+	printf("  W9 exec->cpl (target):  %lu ticks, n=%lu, avg=%lu ns, total=%lu ms\n",
 	       exec, exec_n, exec_n ? exec / exec_n * 1000000000ULL / hz : 0,
 	       exec * 1000 / hz);
 	printf("  push JFC wait (C2H): %lu ticks, n=%lu, avg=%lu ns, total=%lu ms\n",
@@ -403,6 +403,7 @@ struct nvmf_urma_qpair {
 	struct nvmf_urma_cmd_rx_slot *capsule_rx_slots;
 	struct spdk_nvme_urma_memory_region *capsule_rx_region;
 	uint32_t capsule_rx_count;
+	uint32_t capsule_rx_width; /* jetty/member destinations provisioned per command */
 	enum nvmf_urma_hs_state hs_state;
 	size_t hs_off0;
 	size_t hs_off1;
@@ -635,7 +636,8 @@ nvmf_urma_create_jetty(struct nvmf_urma_qpair *uqpair)
 	jfs.priority = device->priority;
 	jfs.max_sge = SPDK_URMA_DEFAULT_MAX_SGE;
 	jfs.flag.bs.multi_path = spdk_urma_device_uses_multipath(device);
-	if (device->opts.capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
+	if (device->opts.capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA &&
+	    strncmp(device->dev_name, "bonding", 7) != 0) {
 		if (device->attr.dev_cap.max_jfs_inline_len < capsule_inline_size) {
 			SPDK_ERRLOG("URMA capsule SEND requires %u inline bytes, device supports %u\n",
 				    capsule_inline_size, device->attr.dev_cap.max_jfs_inline_len);
@@ -720,7 +722,8 @@ nvmf_urma_rsp_tx_pool_init(struct nvmf_urma_qpair *uqpair)
 {
 	int rc;
 
-	if (strncmp(uqpair->device->dev_name, "bonding", 7) != 0) {
+	if (uqpair->capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_URMA ||
+	    strncmp(uqpair->device->dev_name, "bonding", 7) != 0) {
 		return 0;
 	}
 	uqpair->capsule_tx_count = uqpair->resource_count;
@@ -746,9 +749,11 @@ nvmf_urma_rsp_tx_pool_init(struct nvmf_urma_qpair *uqpair)
 		slot->cqe.owner = slot;
 		slot->qpair = uqpair;
 	}
-	SPDK_NOTICELOG("URMA_DIAG role=target stage=tx_pool_ready owner=%p qid=%u "
-		       "slots=%u frame_bytes=%zu\n", uqpair, uqpair->qpair.qid,
-		       uqpair->capsule_tx_count, sizeof(struct spdk_urma_capsule_rsp_frame));
+	if (spdk_urma_diag_enabled()) {
+		SPDK_NOTICELOG("URMA_DIAG role=target stage=tx_pool_ready owner=%p qid=%u "
+			       "slots=%u frame_bytes=%zu\n", uqpair, uqpair->qpair.qid,
+			       uqpair->capsule_tx_count, sizeof(struct spdk_urma_capsule_rsp_frame));
+	}
 	return 0;
 }
 
@@ -792,8 +797,10 @@ nvmf_urma_rsp_tx_acquire(struct nvmf_urma_qpair *uqpair)
  * capsule_resources_init() again; a successful barrier post must not be
  * duplicated because every posted WR owns a lifetime reference. */
 static int
-nvmf_urma_capsule_rx_post(struct nvmf_urma_qpair *uqpair, uint32_t count)
+nvmf_urma_capsule_rx_post(struct nvmf_urma_qpair *uqpair, uint32_t credits)
 {
+	uint64_t slots = (uint64_t)credits * uqpair->capsule_rx_width;
+	uint32_t count;
 	urma_target_seg_t *tseg;
 	int rc;
 
@@ -803,10 +810,11 @@ nvmf_urma_capsule_rx_post(struct nvmf_urma_qpair *uqpair, uint32_t count)
 	if (uqpair->capsule_rx_slots != NULL) {
 		return 0; /* already posted: every posted WR owns a lifetime ref */
 	}
-	if (count == 0 ||
-	    (uint64_t)count > (uint64_t)uqpair->jfrs[0]->jfr_cfg.depth * uqpair->jetty_count) {
+	if (slots == 0 || slots > UINT32_MAX ||
+	    slots > (uint64_t)uqpair->jfrs[0]->jfr_cfg.depth * uqpair->jetty_count) {
 		return -EINVAL;
 	}
+	count = (uint32_t)slots;
 	uqpair->capsule_rx_count = count;
 	uqpair->capsule_rx_slots = spdk_urma_alloc_capsule_slots(count, sizeof(*uqpair->capsule_rx_slots));
 	if (uqpair->capsule_rx_slots == NULL) {
@@ -837,10 +845,12 @@ nvmf_urma_capsule_rx_post(struct nvmf_urma_qpair *uqpair, uint32_t count)
 			return -EIO;
 		}
 	}
-	SPDK_NOTICELOG("URMA_DIAG role=target stage=rx_posted owner=%p peer=%s service=%s "
-		       "qid=%u recv_count=%u phase=hello_barrier\n", uqpair,
-		       uqpair->peer_addr, uqpair->service, uqpair->qpair.qid,
-		       uqpair->capsule_rx_count);
+	if (spdk_urma_diag_enabled()) {
+		SPDK_NOTICELOG("URMA_DIAG role=target stage=rx_posted owner=%p peer=%s service=%s "
+			       "qid=%u recv_count=%u credits=%u rx_width=%u phase=hello_barrier\n", uqpair,
+			       uqpair->peer_addr, uqpair->service, uqpair->qpair.qid,
+			       uqpair->capsule_rx_count, uqpair->qpair.sq_head_max, uqpair->capsule_rx_width);
+	}
 	return 0;
 }
 
@@ -851,7 +861,7 @@ nvmf_urma_capsule_rx_post(struct nvmf_urma_qpair *uqpair, uint32_t count)
 static int
 nvmf_urma_handshake_rx_barrier(struct nvmf_urma_qpair *uqpair)
 {
-	return nvmf_urma_capsule_rx_post(uqpair, uqpair->qpair.sq_head_max + 1);
+	return nvmf_urma_capsule_rx_post(uqpair, uqpair->qpair.sq_head_max);
 }
 
 static int
@@ -869,7 +879,7 @@ nvmf_urma_capsule_resources_init(struct nvmf_urma_qpair *uqpair)
 	/* poll_group_add() runs asynchronously after spdk_nvmf_tgt_new_qpair().
 	 * The HELLO_RSP barrier has normally posted these WRs already; this is
 	 * the idempotent fallback using the negotiated queue depth. */
-	return nvmf_urma_capsule_rx_post(uqpair, uqpair->qpair.sq_head_max + 1);
+	return nvmf_urma_capsule_rx_post(uqpair, uqpair->qpair.sq_head_max);
 }
 
 static void
@@ -970,14 +980,15 @@ nvmf_urma_handshake_apply(struct nvmf_urma_qpair *uqpair)
 	    remote->jetty_count > SPDK_URMA_MAX_JETTY_PER_EP) {
 		return -EPROTO;
 	}
-	max_queue_depth = spdk_min(remote->max_queue_depth,
-				   spdk_min(uqpair->transport->transport.opts.max_queue_depth,
-					    (uint32_t)spdk_min(
-						    (uint64_t)uqpair->jfrs[0]->jfr_cfg.depth *
-						    uqpair->jetty_count,
-						    (uint64_t)UINT32_MAX)));
+	max_queue_depth = spdk_urma_qpair_depth_limit(device, uqpair->jettys,
+				uqpair->jetty_count, uqpair->jfrs[0]->jfr_cfg.depth,
+				&uqpair->capsule_rx_width);
+	max_queue_depth = spdk_min(max_queue_depth, remote->max_queue_depth);
+	max_queue_depth = spdk_min(max_queue_depth, uqpair->transport->transport.opts.max_queue_depth);
 	if (max_queue_depth < 2) {
-		return -EINVAL;
+		SPDK_ERRLOG("Insufficient capsule receive capacity on %s: depth=%u width=%u\n",
+			    device->dev_name, uqpair->jfrs[0]->jfr_cfg.depth, uqpair->capsule_rx_width);
+		return -ENOSPC;
 	}
 	uqpair->qpair.qid = hdr->qid;
 	uqpair->qpair.sq_head_max = max_queue_depth - 1;
@@ -1104,6 +1115,11 @@ nvmf_urma_handshake_progress(struct nvmf_urma_qpair *uqpair)
 		uqpair->hs_off1 = 0;
 		uqpair->hs_off2 = 0;
 		uqpair->hs_state = NVMF_URMA_HS_SEND_RSP;
+		if (uqpair->capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
+			/* Let the framework install the owner thread and request/TX
+			 * pools before the peer can send Connect to a shared JFC. */
+			return 0;
+		}
 		/* fallthrough */
 	case NVMF_URMA_HS_SEND_RSP:
 		if (uqpair->hs_off0 < sizeof(uqpair->hs_rsp.hdr)) {
@@ -1163,9 +1179,11 @@ nvmf_urma_accept_reject(struct nvmf_urma_qpair *uqpair)
 	 * drain state machine used by qpair_fini; no framework qpair exists yet,
 	 * so the fini callback stays NULL. */
 	if (uqpair->capsule_rx_slots != NULL) {
-		SPDK_NOTICELOG("URMA_DIAG role=target stage=reject_drain owner=%p peer=%s "
-			       "qid=%u recv_count=%u\n", uqpair, uqpair->peer_addr,
-			       uqpair->qpair.qid, uqpair->capsule_rx_count);
+		if (spdk_urma_diag_enabled()) {
+			SPDK_NOTICELOG("URMA_DIAG role=target stage=reject_drain owner=%p peer=%s "
+				       "qid=%u recv_count=%u\n", uqpair, uqpair->peer_addr,
+				       uqpair->qpair.qid, uqpair->capsule_rx_count);
+		}
 		nvmf_urma_accept_reject_drain(uqpair);
 		return;
 	}
@@ -1199,22 +1217,18 @@ nvmf_urma_accept_reject(struct nvmf_urma_qpair *uqpair)
 static void
 nvmf_urma_handshake_complete(struct nvmf_urma_qpair *uqpair)
 {
-	int flags = fcntl(uqpair->fd, F_GETFL);
-
 	nvmf_urma_handshake_detach(uqpair);
 	free(uqpair->hs_remote_data);
-	free(uqpair->hs_local_data);
 	uqpair->hs_remote_data = NULL;
-	uqpair->hs_local_data = NULL;
+	if (uqpair->hs_state == NVMF_URMA_HS_DONE) {
+		int flags = fcntl(uqpair->fd, F_GETFL);
 
-	/* SE_Review #3: 握手完成即恢复阻塞语义——TCP capsule 路径的
-	 * read_full/write_full 依赖阻塞 socket，残余阻塞由 accept 时设置的
-	 * SO_RCVTIMEO/SO_SNDTIMEO 兜底。URMA 模式下握手后 fd 只承载 lifetime
-	 * EOF 检查（MSG_DONTWAIT），阻塞与否无影响。 */
-	if (flags >= 0) {
-		fcntl(uqpair->fd, F_SETFL, flags & ~O_NONBLOCK);
+		free(uqpair->hs_local_data);
+		uqpair->hs_local_data = NULL;
+		if (flags >= 0) {
+			fcntl(uqpair->fd, F_SETFL, flags & ~O_NONBLOCK);
+		}
 	}
-	uqpair->hs_state = NVMF_URMA_HS_DONE;
 	/* Modified By Yida(v3): 每条新连接视作新一轮测量的开始 */
 	nvmf_urma_timing_reset();
 	spdk_nvmf_tgt_new_qpair(uqpair->transport->transport.tgt, &uqpair->qpair);
@@ -1805,10 +1819,12 @@ nvmf_urma_poll_group_add(struct spdk_nvmf_transport_poll_group *base, struct spd
 		return rc;
 	}
 	TAILQ_INSERT_TAIL(&group->qpairs, uqpair, link);
-	SPDK_NOTICELOG("URMA_DIAG role=target stage=rx_ready owner=%p peer=%s service=%s "
-		       "qid=%u recv_count=%u tx_count=%u\n", uqpair, uqpair->peer_addr,
-		       uqpair->service, uqpair->qpair.qid, uqpair->capsule_rx_count,
-		       uqpair->capsule_tx_count);
+	if (spdk_urma_diag_enabled()) {
+		SPDK_NOTICELOG("URMA_DIAG role=target stage=rx_ready owner=%p peer=%s service=%s "
+			       "qid=%u recv_count=%u tx_count=%u\n", uqpair, uqpair->peer_addr,
+			       uqpair->service, uqpair->qpair.qid, uqpair->capsule_rx_count,
+			       uqpair->capsule_tx_count);
+	}
 	return 0;
 }
 
@@ -1829,10 +1845,12 @@ nvmf_urma_disconnect_qpair_at(struct nvmf_urma_qpair *uqpair, const char *caller
 {
 	int rc;
 
-	SPDK_ERRLOG("URMA_DIAG role=target stage=disconnect owner=%p peer=%s service=%s "
-		    "qid=%u caller=%s:%d active=%d fd=%d\n", uqpair,
-		    uqpair->peer_addr, uqpair->service, uqpair->qpair.qid, caller, line,
-		    spdk_nvmf_qpair_is_active(&uqpair->qpair), uqpair->fd);
+	if (spdk_urma_diag_enabled()) {
+		SPDK_ERRLOG("URMA_DIAG role=target stage=disconnect owner=%p peer=%s service=%s "
+			    "qid=%u caller=%s:%d active=%d fd=%d\n", uqpair,
+			    uqpair->peer_addr, uqpair->service, uqpair->qpair.qid, caller, line,
+			    spdk_nvmf_qpair_is_active(&uqpair->qpair), uqpair->fd);
+	}
 	if (!spdk_nvmf_qpair_is_active(&uqpair->qpair)) {
 		return;
 	}
@@ -2977,7 +2995,23 @@ nvmf_urma_poll_group_poll(struct spdk_nvmf_transport_poll_group *base)
 		}
 		total += retried;
 		if (uqpair->capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
-			int rc = nvmf_urma_check_lifetime_socket(uqpair);
+			int rc;
+
+			if (uqpair->hs_state == NVMF_URMA_HS_SEND_RSP) {
+				rc = nvmf_urma_handshake_progress(uqpair);
+				if (rc == -EAGAIN && spdk_get_ticks() < uqpair->hs_deadline_tsc) {
+					continue;
+				}
+				free(uqpair->hs_local_data);
+				uqpair->hs_local_data = NULL;
+				if (rc != 0) {
+					nvmf_urma_disconnect_qpair(uqpair);
+					total++;
+					continue;
+				}
+				total++;
+			}
+			rc = nvmf_urma_check_lifetime_socket(uqpair);
 
 			if (rc < 0) {
 				SPDK_ERRLOG("URMA_DIAG role=target stage=socket_close qid=%u rc=%d\n",
@@ -3128,7 +3162,7 @@ nvmf_urma_req_complete(struct spdk_nvmf_request *req)
 	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(qpair);
 	uint64_t now = spdk_get_ticks();
 
-	/* Modified By Yida(v3): W9 — spdk_nvmf_request_exec -> completion (bdev/SSD) */
+	/* Modified By Yida(v3): W9 — spdk_nvmf_request_exec -> target request completion */
 	if (ureq->exec_tick != 0) {
 		NVMF_URMA_TGT_STAGE(exec, now - ureq->exec_tick);
 		ureq->exec_tick = 0;
@@ -3310,6 +3344,7 @@ nvmf_urma_qpair_drain_finish(struct nvmf_urma_qpair *uqpair)
 	if (uqpair->fd >= 0) {
 		close(uqpair->fd);
 	}
+	free(uqpair->hs_local_data);
 	free(uqpair->reqs);
 	free(uqpair);
 	if (cb_fn != NULL) {

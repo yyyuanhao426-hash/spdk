@@ -23,6 +23,7 @@ struct nvmf_urma_qpair {
 	uint32_t jetty_count, send_jfc_index;
 };
 static bool expected_multipath;
+static bool expected_inline;
 static unsigned created;
 
 void
@@ -56,6 +57,7 @@ urma_create_jetty(urma_context_t *context, urma_jetty_cfg_t *cfg)
 	}
 	assert(cfg->jfs_cfg.trans_mode == URMA_TM_RM);
 	assert(cfg->jfs_cfg.priority == 0);
+	assert((cfg->jfs_cfg.max_inline_data != 0) == expected_inline);
 	assert(cfg->jfs_cfg.depth == 128);
 	created++;
 	return calloc(1, sizeof(urma_jetty_t));
@@ -86,8 +88,9 @@ check(const char *name, bool balance, bool iod_multi, bool expected)
 		.send_jfc_count = 1, .recv_jfc_count = 1, .jfr_count = 1,
 	};
 	snprintf(d.dev_name, sizeof(d.dev_name), "%s", name);
-	d.attr.dev_cap.max_jfs_inline_len = 65535;
+	d.attr.dev_cap.max_jfs_inline_len = strncmp(name, "bonding", 7) == 0 ? 0 : 65535;
 	expected_multipath = expected;
+	expected_inline = d.attr.dev_cap.max_jfs_inline_len != 0;
 	struct nvme_urma_qpair initiator = {.device = &d};
 	struct nvmf_urma_qpair target = {.device = &d};
 	assert(nvme_urma_create_jetty(&initiator) == 0);
