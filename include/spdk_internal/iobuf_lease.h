@@ -20,6 +20,12 @@ struct spdk_iobuf_exchange {
 	struct spdk_iobuf_lease *lease;
 	void *dma_source;
 	void *replacement;
+	/* Optional, per-request READ diagnostics. The transport owns this exchange
+	 * until the bdev completion. A NULL path means no wrapper decision observed. */
+	bool trace_read;
+	const char *read_path;
+	uint64_t read_start_tick;
+	uint64_t read_elapsed_ticks;
 };
 
 uint64_t spdk_iobuf_lease_capacity(uint64_t len);

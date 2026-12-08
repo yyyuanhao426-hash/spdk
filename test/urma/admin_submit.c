@@ -254,7 +254,7 @@ complete_request(struct nvme_urma_qpair *q, struct nvme_request *request, bool e
 	response.cpl.cid = request->cmd.cid;
 	response.cpl.sqid = q->qpair.id;
 	response.cpl.status.sc = error ? SPDK_NVME_SC_INTERNAL_DEVICE_ERROR : 0;
-	assert(nvme_urma_complete_response(q, &response) == 1);
+	assert(nvme_urma_complete_response(q, &response, 0, 0) == 1);
 }
 
 static void

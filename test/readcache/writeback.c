@@ -104,7 +104,7 @@ exchange_request(unsigned channel, enum spdk_bdev_io_type type, struct spdk_iobu
 static void
 direct_dma_fanout(void)
 {
-	struct spdk_iobuf_exchange cold = {}, wait = {}, write = {}, hits[10] = {};
+	struct spdk_iobuf_exchange cold = {.trace_read = true}, wait = {.trace_read = true}, write = {}, hits[10] = {};
 	struct spdk_bdev_io *a, *b, *w, *r[10];
 	struct readcache_options clear = {.clear = true};
 	struct readcache_stats s;
@@ -113,8 +113,12 @@ direct_dma_fanout(void)
 	a = exchange_request(0, SPDK_BDEV_IO_TYPE_READ, &cold, 0);
 	b = exchange_request(1, SPDK_BDEV_IO_TYPE_READ, &wait, 0);
 	assert(pending_count == 1);
+	test_now_us += 41;
 	finish(0, true);
+	test_now_us += 13;
 	poll_channel(1);
+	assert(!strcmp(cold.read_path, "miss_leader") && cold.read_elapsed_ticks == 41);
+	assert(!strcmp(wait.read_path, "join") && wait.read_elapsed_ticks == 54);
 	assert(cold.replacement && wait.dma_source == cold.original.iov_base);
 	assert(*(char *)wait.original.iov_base == 0);
 	void *old = wait.dma_source;
@@ -132,7 +136,9 @@ direct_dma_fanout(void)
 	assert(pending[0].bio->u.bdev.iovs[0].iov_base == committed);
 	finish(0, true);
 	for (unsigned i = 0; i < 10; i++) {
+		hits[i].trace_read = i == 0;
 		r[i] = exchange_request(i, SPDK_BDEV_IO_TYPE_READ, &hits[i], 0);
+		assert(i == 0 ? !strcmp(hits[i].read_path, "hit") : !hits[i].read_path);
 		assert(r[i]->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
 		assert(hits[i].dma_source == committed);
 	}

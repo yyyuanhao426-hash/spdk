@@ -211,6 +211,11 @@ readcache_poll(void *arg)
 	for (io = TAILQ_FIRST(&ch->pending); io != NULL; io = next) {
 		next = TAILQ_NEXT(io, link);
 		if (readcache_token_ready(&io->token)) {
+			struct spdk_iobuf_exchange *x = io->bio->iobuf_exchange;
+
+			if (x && x->trace_read) {
+				x->read_elapsed_ticks = spdk_get_ticks() - x->read_start_tick;
+			}
 			TAILQ_REMOVE(&ch->pending, io, link);
 			readcache_finish_local(io);
 			count++;
@@ -442,6 +447,9 @@ readcache_base_done(struct spdk_bdev_io *base_io, bool success, void *arg)
 	struct readcache_bdev *dev = readcache_device(bio);
 	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
 
+	if (bio->type == SPDK_BDEV_IO_TYPE_READ && bio->iobuf_exchange && bio->iobuf_exchange->trace_read) {
+		bio->iobuf_exchange->read_elapsed_ticks = spdk_get_ticks() - bio->iobuf_exchange->read_start_tick;
+	}
 	if (success && io->start_ns) {
 		enum readcache_profile_stage stage = READCACHE_P_BASE_FLUSH;
 		uint64_t elapsed = readcache_profile_now_ns() - io->base_start_ns;
@@ -531,6 +539,9 @@ readcache_submit_base(struct spdk_bdev_io *bio)
 	}
 	switch (bio->type) {
 	case SPDK_BDEV_IO_TYPE_READ:
+		if (bio->iobuf_exchange && bio->iobuf_exchange->trace_read) {
+			bio->iobuf_exchange->read_start_tick = spdk_get_ticks();
+		}
 		rc = spdk_bdev_readv_blocks_ext(dev->desc, ch->base_ch, bio->u.bdev.iovs,
 						bio->u.bdev.iovcnt, offset, length,
 						readcache_base_done, bio, &opts);
@@ -604,6 +615,9 @@ readcache_read_ready(struct spdk_io_channel *channel, struct spdk_bdev_io *bio, 
 	 * because every mutating command invalidates overlapping entries before
 	 * it reaches the backend. */
 	if (!readcache_host_buffers(bio)) {
+		if (bio->iobuf_exchange && bio->iobuf_exchange->trace_read) {
+			bio->iobuf_exchange->read_path = "bypass";
+		}
 		readcache_record_external_bypass(dev->cache, readcache_length(bio));
 		readcache_submit_base(bio);
 		return;
@@ -612,6 +626,16 @@ readcache_read_ready(struct spdk_io_channel *channel, struct spdk_bdev_io *bio, 
 	result = readcache_acquire_iobuf(dev->cache, readcache_offset(bio), readcache_length(bio),
 					 &io->token, readcache_exchange(bio));
 	readcache_profile_end();
+	if (bio->iobuf_exchange && bio->iobuf_exchange->trace_read) {
+		static const char *const paths[] = {
+			[READCACHE_HIT] = "hit", [READCACHE_WAIT] = "join",
+			[READCACHE_MISS] = "miss_leader", [READCACHE_BYPASS] = "bypass",
+		};
+		bio->iobuf_exchange->read_path = paths[result];
+		if (result == READCACHE_WAIT) {
+			bio->iobuf_exchange->read_start_tick = spdk_get_ticks();
+		}
+	}
 	if (result == READCACHE_HIT) {
 		readcache_finish_local(io);
 	} else if (result == READCACHE_WAIT) {

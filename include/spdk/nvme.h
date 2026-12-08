@@ -675,8 +675,14 @@ struct spdk_nvme_ns_cmd_ext_io_opts {
 	 *  qpair is part of a poll group).
 	 */
 	void *accel_sequence;
+	/** Optional initiator-local identity of a sampled VSegment read. Zero disables tracing. */
+	uint64_t urma_parent_trace_id;
+	uint64_t urma_vsegment_op_id;
+	uint32_t urma_child_index;
+	uint32_t urma_sub_io_index;
 };
-SPDK_STATIC_ASSERT(sizeof(struct spdk_nvme_ns_cmd_ext_io_opts) == 56, "Incorrect size");
+#define SPDK_NVME_URMA_PARENT_TRACE 1
+SPDK_STATIC_ASSERT(sizeof(struct spdk_nvme_ns_cmd_ext_io_opts) == 80, "Incorrect size");
 
 /**
  * Parse the string representation of a transport ID.

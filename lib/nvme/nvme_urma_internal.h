@@ -72,6 +72,7 @@ enum spdk_urma_msg_type {
 enum spdk_urma_stage_trace_flags {
 	SPDK_URMA_STAGE_TRACE_REQUESTED = 1u << 0,
 	SPDK_URMA_STAGE_TRACE_COMPLETE = 1u << 1,
+	SPDK_URMA_STAGE_TRACE_PARENT = 1u << 2,
 };
 
 #pragma pack(push, 1)

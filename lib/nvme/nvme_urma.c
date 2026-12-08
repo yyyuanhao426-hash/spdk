@@ -274,7 +274,14 @@ struct nvme_urma_cmd_tx_slot {
 	struct spdk_urma_capsule_cmd_frame frame;
 };
 
+struct nvme_urma_pending_response {
+	struct spdk_urma_capsule_rsp rsp;
+	uint64_t received_tick;
+	uint64_t process_tick;
+};
+
 struct nvme_urma_req {
+	const struct spdk_nvme_ns_cmd_ext_io_opts *parent_opts;
 	struct nvme_request *req;
 	struct spdk_nvme_urma_memory_region *region;
 	/* Owned copy for a staged HOST payload, private or borrowed from the pool. */
@@ -321,7 +328,7 @@ struct nvme_urma_qpair {
 	 * region，不释放数组。 */
 	uint32_t capsule_rx_slots_cap;
 	struct spdk_urma_lifetime lifetime;
-	struct spdk_urma_capsule_rsp *pending_rsps;
+	struct nvme_urma_pending_response *pending_rsps;
 	uint32_t pending_rsp_head;
 	uint32_t pending_rsp_tail;
 	uint32_t pending_rsp_count;
@@ -1125,7 +1132,12 @@ nvme_urma_qpair_submit_request(struct spdk_nvme_qpair *qpair, struct nvme_reques
 	}
 	ureq->req = req;
 	ureq->submit_tick = spdk_get_ticks();  /* total round-trip start */
-	if (nvme_urma_stage_trace_threshold_ticks() != 0) {
+	if (qpair->id && req->cmd.opc == SPDK_NVME_OPC_READ && req->payload.opts &&
+	    req->payload.opts->size >= SPDK_SIZEOF(req->payload.opts, urma_sub_io_index) &&
+	    req->payload.opts->urma_parent_trace_id) {
+		ureq->parent_opts = req->payload.opts;
+	}
+	if (ureq->parent_opts || nvme_urma_stage_trace_threshold_ticks() != 0) {
 		ureq->trace_seq = __atomic_add_fetch(&g_stage_trace_seq, 1, __ATOMIC_RELAXED);
 	}
 	/* Modified by Yin: submit 前分配唯一 cid，防 completion 匹配到错误 request。
@@ -1139,6 +1151,9 @@ nvme_urma_qpair_submit_request(struct spdk_nvme_qpair *qpair, struct nvme_reques
 	capsule.trace_seq = ureq->trace_seq;
 	if (ureq->trace_seq != 0) {
 		capsule.trace_flags = SPDK_URMA_STAGE_TRACE_REQUESTED;
+		if (ureq->parent_opts) {
+			capsule.trace_flags |= SPDK_URMA_STAGE_TRACE_PARENT;
+		}
 	}
 	if (req->payload.size != 0) {
 		capsule.cmd.dptr.sgl1.address = 0;
@@ -1314,7 +1329,8 @@ send_error:
 
 static int
 nvme_urma_complete_response(struct nvme_urma_qpair *uqpair,
-			    const struct spdk_urma_capsule_rsp *rsp)
+			    const struct spdk_urma_capsule_rsp *rsp, uint64_t received_tick,
+			    uint64_t process_tick)
 {
 	struct spdk_nvme_qpair *qpair = &uqpair->qpair;
 	struct nvme_urma_req *ureq;
@@ -1367,8 +1383,9 @@ nvme_urma_complete_response(struct nvme_urma_qpair *uqpair,
 	__atomic_add_fetch(&g_timing.total_ticks, roundtrip_ticks, __ATOMIC_RELAXED);
 	__atomic_add_fetch(&g_timing.total_count, 1, __ATOMIC_RELAXED);
 	threshold_ticks = nvme_urma_stage_trace_threshold_ticks();
-	if (urma_stage_mode() == URMA_STAGE_LEGACY &&
-	    ureq->trace_seq != 0 && roundtrip_ticks >= threshold_ticks) {
+	const struct spdk_nvme_ns_cmd_ext_io_opts *opts = ureq->parent_opts;
+	if (ureq->trace_seq && (opts || (urma_stage_mode() == URMA_STAGE_LEGACY &&
+						 threshold_ticks && roundtrip_ticks >= threshold_ticks))) {
 		const struct spdk_urma_stage_trace *stage = &rsp->stage;
 		const struct spdk_nvme_cmd *cmd = &ureq->req->cmd;
 		uint64_t initiator_hz = spdk_get_ticks_hz();
@@ -1412,7 +1429,7 @@ nvme_urma_complete_response(struct nvme_urma_qpair *uqpair,
 			outside_us = residual_us > pre_send_us + release_us ?
 				     residual_us - pre_send_us - release_us : 0;
 		}
-		printf("URMA_SLOW_IO trace_seq=%" PRIu64 " qid=%u cid=%u opcode=%u "
+		printf("%s trace_seq=%" PRIu64 " qid=%u cid=%u opcode=%u "
 		       "lba=%" PRIu64 " blocks=%u roundtrip_us=%" PRIu64 " "
 		       "completion_mono_ns=%" PRIu64 " initiator_submit_tick=%" PRIu64 " "
 		       "initiator_complete_tick=%" PRIu64 " target_valid=%u target_lcore=%u "
@@ -1423,14 +1440,27 @@ nvme_urma_complete_response(struct nvme_urma_qpair *uqpair,
 		       "rx_buffer_us=%" PRIu64 " buffer_exec_us=%" PRIu64 " "
 		       "bdev_us=%" PRIu64 " bdev_post_us=%" PRIu64 " "
 		       "data_us=%" PRIu64 " pre_send_us=%" PRIu64 " "
-		       "release_us=%" PRIu64 " outside_us=%" PRIu64 " residual_us=%" PRIu64 "\n",
-		       ureq->trace_seq, uqpair->qpair.id, cmd->cid, cmd->opc, lba, blocks,
+		       "release_us=%" PRIu64 " outside_us=%" PRIu64 " residual_us=%" PRIu64
+		       " parent_trace_id=%" PRIu64 " vsegment_op_id=%" PRIu64 " child_idx=%u sub_io_idx=%u"
+		       " target_parent_trace=%u rx_to_ready_us=%" PRIu64
+		       " rx_queue_us=%" PRIu64 " rx_process_us=%" PRIu64 " rx_tick_valid=%u\n",
+		       opts ? "URMA_CHILD_IO" : "URMA_SLOW_IO", ureq->trace_seq, uqpair->qpair.id, cmd->cid, cmd->opc, lba, blocks,
 		       roundtrip_us, completion_mono_ns, ureq->submit_tick, t_total1,
 		       valid ? 1u : 0u, stage->target_lcore,
 		       stage->target_ticks_hz, stage->rx_tick, stage->buffer_tick, stage->exec_tick,
 		       stage->bdev_cpl_tick, stage->data_post_tick, stage->data_cpl_tick, target_us,
 		       rx_buffer_us, buffer_exec_us, bdev_us, bdev_post_us, data_us,
-		       pre_send_us, release_us, outside_us, residual_us);
+		       pre_send_us, release_us, outside_us, residual_us,
+		       opts ? opts->urma_parent_trace_id : 0, opts ? opts->urma_vsegment_op_id : 0,
+		       opts ? opts->urma_child_index : 0, opts ? opts->urma_sub_io_index : 0,
+		       (unsigned)((stage->flags & SPDK_URMA_STAGE_TRACE_PARENT) != 0),
+		       received_tick && received_tick <= t_total1 ?
+		       nvme_urma_ticks_to_us(t_total1 - received_tick, initiator_hz) : 0,
+		       process_tick && received_tick && process_tick >= received_tick ?
+		       nvme_urma_ticks_to_us(process_tick - received_tick, initiator_hz) : 0,
+		       process_tick && process_tick <= t_total1 ?
+		       nvme_urma_ticks_to_us(t_total1 - process_tick, initiator_hz) : 0,
+		       (unsigned)(received_tick != 0 && received_tick <= t_total1));
 	}
 	if (urma_stage_mode() == URMA_STAGE_BUFFER && ureq->trace_seq != 0 &&
 	    ureq->req->cmd.opc == SPDK_NVME_OPC_READ) {
@@ -1455,7 +1485,8 @@ nvme_urma_complete_response(struct nvme_urma_qpair *uqpair,
 
 static int
 nvme_urma_queue_response(struct nvme_urma_qpair *uqpair,
-			 const struct spdk_urma_capsule_rsp *rsp)
+			 const struct spdk_urma_capsule_rsp *rsp, uint64_t received_tick,
+			 uint64_t process_tick)
 {
 	int rc = 0;
 
@@ -1467,7 +1498,9 @@ nvme_urma_queue_response(struct nvme_urma_qpair *uqpair,
 			    uqpair->qpair.id, rsp->cpl.cid, uqpair->pending_rsp_count);
 		rc = -ENOSPC;
 	} else {
-		uqpair->pending_rsps[uqpair->pending_rsp_tail] = *rsp;
+		uqpair->pending_rsps[uqpair->pending_rsp_tail].rsp = *rsp;
+		uqpair->pending_rsps[uqpair->pending_rsp_tail].received_tick = received_tick;
+		uqpair->pending_rsps[uqpair->pending_rsp_tail].process_tick = process_tick;
 		uqpair->pending_rsp_tail = (uqpair->pending_rsp_tail + 1) % uqpair->num_entries;
 		uqpair->pending_rsp_count++;
 	}
@@ -1483,13 +1516,13 @@ nvme_urma_drain_queued_responses(struct nvme_urma_qpair *uqpair,
 	int hard_err = 0;
 
 	while (completed < max_completions) {
-		struct spdk_urma_capsule_rsp rsp;
+		struct nvme_urma_pending_response pending;
 		bool found = false;
 		int rc;
 
 		pthread_mutex_lock(&uqpair->pending_rsp_lock);
 		if (uqpair->pending_rsp_count != 0) {
-			rsp = uqpair->pending_rsps[uqpair->pending_rsp_head];
+			pending = uqpair->pending_rsps[uqpair->pending_rsp_head];
 			uqpair->pending_rsp_head = (uqpair->pending_rsp_head + 1) %
 						  uqpair->num_entries;
 			uqpair->pending_rsp_count--;
@@ -1499,7 +1532,8 @@ nvme_urma_drain_queued_responses(struct nvme_urma_qpair *uqpair,
 		if (!found) {
 			break;
 		}
-		rc = nvme_urma_complete_response(uqpair, &rsp);
+		rc = nvme_urma_complete_response(uqpair, &pending.rsp, pending.received_tick,
+						pending.process_tick);
 		/* A response routed from a shared JFC transfers the original RX WR
 		 * lifetime reference to this queue entry.  Keep the qpair alive until
 		 * the owner has executed the completion handler. */
@@ -1556,7 +1590,7 @@ nvme_urma_qpair_defer_error(struct nvme_urma_qpair *uqpair, int err)
 
 static int32_t
 nvme_urma_process_capsule_cr_inner(struct nvme_urma_qpair *poller, const urma_cr_t *cr,
-				   uint32_t *completed, bool *reference_transferred)
+				   uint32_t *completed, bool *reference_transferred, uint64_t batch_tick)
 {
 	struct nvme_urma_cqe_ctx *ctx;
 	struct nvme_urma_qpair *owner;
@@ -1656,7 +1690,7 @@ nvme_urma_process_capsule_cr_inner(struct nvme_urma_qpair *poller, const urma_cr
 				       frame.capsule.cpl.status.sc, cr->status);
 		}
 		if (owner != poller) {
-			rc = nvme_urma_queue_response(owner, &frame.capsule);
+			rc = nvme_urma_queue_response(owner, &frame.capsule, batch_tick, t_compl0);
 			if (rc < 0) {
 				/* owner 的 pending 队列满是 owner 的故障，不是 poller 的。 */
 				nvme_urma_qpair_defer_error(owner, rc);
@@ -1665,7 +1699,7 @@ nvme_urma_process_capsule_cr_inner(struct nvme_urma_qpair *poller, const urma_cr
 			*reference_transferred = true;
 			return rc;
 		}
-		rc = nvme_urma_complete_response(owner, &frame.capsule);
+		rc = nvme_urma_complete_response(owner, &frame.capsule, batch_tick, t_compl0);
 		if (rc < 0) {
 			return rc;
 		}
@@ -1677,7 +1711,7 @@ nvme_urma_process_capsule_cr_inner(struct nvme_urma_qpair *poller, const urma_cr
 
 static int32_t
 nvme_urma_process_capsule_cr(struct nvme_urma_qpair *poller, const urma_cr_t *cr,
-			     uint32_t *completed)
+			     uint32_t *completed, uint64_t batch_tick)
 {
 	struct nvme_urma_cqe_ctx *ctx;
 	struct nvme_urma_qpair *owner;
@@ -1696,11 +1730,31 @@ nvme_urma_process_capsule_cr(struct nvme_urma_qpair *poller, const urma_cr_t *cr
 		return -EPROTO;
 	}
 	rc = nvme_urma_process_capsule_cr_inner(poller, cr, completed,
-					       &reference_transferred);
+					       &reference_transferred, batch_tick);
 	if (!reference_transferred) {
 		spdk_urma_lifetime_put(&owner->lifetime);
 	}
 	return rc;
+}
+
+/* CRs in a single poll result have already reached the CPU together.
+ * Use the same observation time even when an earlier callback delays dispatch. */
+static int
+nvme_urma_process_capsule_batch(struct nvme_urma_qpair *poller, urma_cr_t *cr, int count,
+				uint32_t *completed)
+{
+	uint64_t batch_tick = count > 0 ? spdk_get_ticks() : 0;
+	int first_error = 0;
+
+	for (int i = 0; i < count; i++) {
+		int rc = nvme_urma_process_capsule_cr(poller, &cr[i], completed, batch_tick);
+
+		/* Drain the rest even on error to release each CR's lifetime reference. */
+		if (rc != 0 && first_error == 0) {
+			first_error = rc;
+		}
+	}
+	return first_error;
 }
 
 /* Called while the shared receive-JFC lock is still held.  Claiming here
@@ -1753,14 +1807,7 @@ nvme_urma_process_capsule_completions(struct nvme_urma_qpair *uqpair,
 			hard_err = -EIO;
 			break;
 		}
-		for (int i = 0; i < count; i++) {
-			int rc = nvme_urma_process_capsule_cr(uqpair, &cr[i], &completed);
-			if (rc != 0 && hard_err == 0) {
-				/* SE_Review #5: 记下错误但继续处理本批剩余 CR，
-				 * 避免连带丢弃其他 qpair 的成功完成。 */
-				hard_err = rc;
-			}
-		}
+		hard_err = nvme_urma_process_capsule_batch(uqpair, cr, count, &completed);
 	}
 	for (uint32_t j = 0; j < uqpair->device->recv_jfc_count && completed < max_completions &&
 	     hard_err == 0; j++) {
@@ -1772,12 +1819,7 @@ nvme_urma_process_capsule_completions(struct nvme_urma_qpair *uqpair,
 			hard_err = -EIO;
 			break;
 		}
-		for (int i = 0; i < count; i++) {
-			int rc = nvme_urma_process_capsule_cr(uqpair, &cr[i], &completed);
-			if (rc != 0 && hard_err == 0) {
-				hard_err = rc;
-			}
-		}
+		hard_err = nvme_urma_process_capsule_batch(uqpair, cr, count, &completed);
 	}
 	if (hard_err == 0 && !spdk_urma_lifetime_is_closing(&uqpair->lifetime)) {
 		int deferred = 0;
@@ -1898,10 +1940,11 @@ nvme_urma_qpair_process_completions(struct spdk_nvme_qpair *qpair, uint32_t max_
 				rc = -EPROTO;
 				goto fail;
 			}
-			__atomic_add_fetch(&g_timing.compl_ticks, spdk_get_ticks() - t_compl0,
+			uint64_t received_tick = spdk_get_ticks(); /* complete TCP response in hand */
+			__atomic_add_fetch(&g_timing.compl_ticks, received_tick - t_compl0,
 					   __ATOMIC_RELAXED);
 			__atomic_add_fetch(&g_timing.compl_count, 1, __ATOMIC_RELAXED);
-			rc = nvme_urma_complete_response(uqpair, &rsp);
+			rc = nvme_urma_complete_response(uqpair, &rsp, received_tick, received_tick);
 			if (rc < 0) {
 				goto fail;
 			}
@@ -2095,9 +2138,7 @@ nvme_urma_qpair_flush(struct nvme_urma_qpair *uqpair)
 		do {
 			count = urma_flush_jetty(uqpair->jettys[i], SPDK_COUNTOF(completions),
 						 completions);
-			for (int j = 0; j < count; j++) {
-				(void)nvme_urma_process_capsule_cr(uqpair, &completions[j], &completed);
-			}
+			(void)nvme_urma_process_capsule_batch(uqpair, completions, count, &completed);
 		} while (count == SPDK_COUNTOF(completions));
 	}
 }
@@ -2135,9 +2176,7 @@ nvme_urma_qpair_quiesce_receives(struct nvme_urma_qpair *uqpair)
 			break;
 		}
 		spdk_urma_device_unlock_recv_jfcs(uqpair->device);
-		for (int i = 0; i < count; i++) {
-			(void)nvme_urma_process_capsule_cr(uqpair, &completions[i], &completed);
-		}
+		(void)nvme_urma_process_capsule_batch(uqpair, completions, count, &completed);
 		polled += count;
 		if (polled >= SPDK_URMA_RX_QUIESCE_BUDGET) {
 			return false;

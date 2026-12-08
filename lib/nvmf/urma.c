@@ -353,6 +353,7 @@ struct nvmf_urma_req {
 	uint64_t exec_tick;    /* spdk_nvmf_request_exec called; 0 = not timed */
 	/* Round 7 target stages echoed in the response. */
 	struct spdk_urma_stage_trace stage_trace;
+	uint64_t first_slot_wait_tick;
 	/* Modified By Yida(v4): index into g_rx_trace for this I/O's per-I/O record */
 	uint32_t trace_idx;
 	TAILQ_ENTRY(nvmf_urma_req) link;
@@ -1911,6 +1912,7 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 		.stage = ureq->stage_trace,
 	};
 	int rc;
+	uint64_t slot_wait_ticks = 0;
 	uint64_t t_rsp0 = spdk_get_ticks(); /* Modified By Yida(v3): W10 start */
 
 	/* All data WRs have completed before a response is sent. The initiator
@@ -1963,6 +1965,9 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 		if (strncmp(uqpair->device->dev_name, "bonding", 7) == 0) {
 			slot = nvmf_urma_rsp_tx_acquire(uqpair);
 			if (slot == NULL) {
+				if ((rsp.stage.flags & SPDK_URMA_STAGE_TRACE_PARENT) && !ureq->first_slot_wait_tick) {
+					ureq->first_slot_wait_tick = spdk_get_ticks();
+				}
 				/* A response may reach the peer before our SEND CR is
 				 * polled. Hold this request and retry after TX completions. */
 				if (ureq->state != NVMF_URMA_REQ_WAIT_TX) {
@@ -1970,6 +1975,9 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 					uqpair->pending_responses++;
 				}
 				return 0;
+			}
+			if (ureq->first_slot_wait_tick) {
+				slot_wait_ticks = spdk_get_ticks() - ureq->first_slot_wait_tick;
 			}
 			slot->frame = frame;
 			sge.addr = (uint64_t)&slot->frame;
@@ -2016,6 +2024,17 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 		memcpy(msg, &hdr, sizeof(hdr));
 		memcpy(msg + sizeof(hdr), &rsp, sizeof(rsp));
 		rc = nvmf_urma_write_full(uqpair->fd, msg, sizeof(msg));
+	}
+	if (rsp.stage.flags & SPDK_URMA_STAGE_TRACE_PARENT) {
+		uint64_t post_done = spdk_get_ticks();
+		fprintf(stderr, "URMA_CHILD_TARGET trace_seq=%" PRIu64 " qid=%u cid=%u nsid=%u"
+			" target_rx_tick=%" PRIu64 " target_hz=%" PRIu64 " data_cpl_tick=%" PRIu64
+			" rsp_post_done_tick=%" PRIu64 " slot_wait_ticks=%" PRIu64
+			" cache_path=%s cache_wait_ticks=%" PRIu64 " rc=%d\n",
+			rsp.stage.trace_seq, uqpair->qpair.qid, rsp.cpl.cid, ureq->cmd.nvme_cmd.nsid,
+			rsp.stage.rx_tick, rsp.stage.target_ticks_hz, rsp.stage.data_cpl_tick,
+			post_done, slot_wait_ticks, ureq->exchange.read_path ? ureq->exchange.read_path : "unknown",
+			ureq->exchange.read_elapsed_ticks, rc);
 	}
 	/* Review doc32: rc=0 on a TCP write proves only that bytes entered the
 	 * socket, not that master received/parsed/matched the response.  Log the
@@ -2393,6 +2412,7 @@ nvmf_urma_handle_capsule(struct nvmf_urma_qpair *uqpair,
 	ureq->exec_tick = 0;
 	ureq->trace_idx = UINT32_MAX;
 	memset(&ureq->stage_trace, 0, sizeof(ureq->stage_trace));
+	ureq->first_slot_wait_tick = 0;
 	ureq->req.p99_read_enter_tick = 0;
 	ureq->req.p99_read_submit_tick = 0;
 	ureq->req.p99_read_submit_return_tick = 0;
@@ -2409,6 +2429,11 @@ nvmf_urma_handle_capsule(struct nvmf_urma_qpair *uqpair,
 		ureq->stage_trace.rx_tick = t_parse0;
 		ureq->stage_trace.target_lcore = spdk_env_get_current_core();
 		ureq->stage_trace.flags = SPDK_URMA_STAGE_TRACE_REQUESTED;
+		if (capsule->cmd.opc == SPDK_NVME_OPC_READ &&
+		    (capsule->trace_flags & SPDK_URMA_STAGE_TRACE_PARENT)) {
+			ureq->stage_trace.flags |= SPDK_URMA_STAGE_TRACE_PARENT;
+			ureq->exchange.trace_read = true;
+		}
 	}
 	NVMF_URMA_TGT_STAGE(peek_wait, t_parse0 - t_peek);
 	if (nvmf_urma_trace_enabled()) {

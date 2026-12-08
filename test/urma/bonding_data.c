@@ -272,6 +272,7 @@ struct nvmf_urma_req {
 	uint64_t exec_tick;
 	uint64_t post_tick;
 	struct spdk_urma_stage_trace stage_trace;
+	uint64_t first_slot_wait_tick;
 };
 enum { NVMF_URMA_REQ_PUSHING, NVMF_URMA_REQ_PULLING, NVMF_URMA_REQ_EXECUTING, NVMF_URMA_REQ_WAIT_TX };
 static struct nvmf_urma_qpair *
@@ -382,17 +383,24 @@ nvme_urma_post_rsp_receive(struct nvme_urma_rsp_rx_slot *s)
 {
 	return repost_result;
 }
+static uint64_t expected_batch_tick;
 static int
-nvme_urma_queue_response(struct nvme_urma_qpair *q, const struct spdk_urma_capsule_rsp *s)
+nvme_urma_queue_response(struct nvme_urma_qpair *q, const struct spdk_urma_capsule_rsp *s,
+			 uint64_t tick, uint64_t process_tick)
 {
-	assert(false);
-	return -1;
+	assert(expected_batch_tick && tick == expected_batch_tick);
+	assert(process_tick >= tick);
+	fake_ticks += 300;
+	return 0;
 }
 static int
-nvme_urma_complete_response(struct nvme_urma_qpair *q, const struct spdk_urma_capsule_rsp *s)
+nvme_urma_complete_response(struct nvme_urma_qpair *q, const struct spdk_urma_capsule_rsp *s,
+			    uint64_t tick, uint64_t process_tick)
 {
-	assert(false);
-	return -1;
+	assert(expected_batch_tick && tick == expected_batch_tick);
+	assert(process_tick >= tick);
+	fake_ticks += 300;
+	return 1;
 }
 /* REAL_INITIATOR_SEND_FUNCTIONS */
 
@@ -595,7 +603,7 @@ send_test(void)
 	urma_cr_t cr = {0};
 	cr.user_ctx = last_user_ctx;
 	cr.status = URMA_CR_SUCCESS;
-	assert(nvme_urma_process_capsule_cr(&q, &cr, &done) == 0 &&
+	assert(nvme_urma_process_capsule_cr(&q, &cr, &done, 0) == 0 &&
 	       spdk_urma_lifetime_refs(&q.lifetime) == 0);
 	frame.capsule.data.length = 4096;
 	frame.capsule.seg_ctx_length = sizeof(urma_seg_t) + 64;
@@ -611,12 +619,12 @@ send_test(void)
 	struct nvme_urma_qpair other = {0};
 	spdk_urma_lifetime_init(&other.lifetime);
 	cr.user_ctx = tx;
-	assert(nvme_urma_process_capsule_cr(&other, &cr, &done) == 0 &&
+	assert(nvme_urma_process_capsule_cr(&other, &cr, &done, 0) == 0 &&
 	       spdk_urma_lifetime_refs(&q.lifetime) == 0);
 	assert(nvme_urma_send_cmd_capsule(&q, &frame) == 0);
 	cr.user_ctx = last_user_ctx;
 	cr.status = URMA_CR_WR_FLUSH_ERR;
-	assert(nvme_urma_process_capsule_cr(&other, &cr, &done) == 0 && q.deferred_error == -EIO &&
+	assert(nvme_urma_process_capsule_cr(&other, &cr, &done, 0) == 0 && q.deferred_error == -EIO &&
 	       !q.capsule_tx_slots[0].busy);
 	assert(strstr(diagnostics, "role=initiator stage=cr_error"));
 	q.deferred_error = 0;
@@ -626,7 +634,7 @@ send_test(void)
 	assert(nvme_urma_send_cmd_capsule(&q, &frame) == 0);
 	cr.user_ctx = last_user_ctx;
 	spdk_urma_lifetime_close(&q.lifetime);
-	assert(nvme_urma_process_capsule_cr(&other, &cr, &done) == 0 &&
+	assert(nvme_urma_process_capsule_cr(&other, &cr, &done, 0) == 0 &&
 	       !q.capsule_tx_slots[0].busy && spdk_urma_lifetime_refs(&q.lifetime) == 0);
 	frame.hdr.length--;
 	assert(spdk_urma_validate_cmd(&frame.hdr, &frame.capsule) == -EPROTO);
@@ -682,7 +690,7 @@ bond_command_test(void)
 	spdk_urma_lifetime_init(&poller.lifetime);
 	urma_cr_t cr = {.status = URMA_CR_SUCCESS, .user_ctx = tx};
 	uint32_t done = 0;
-	assert(nvme_urma_process_capsule_cr(&poller, &cr, &done) == 0);
+	assert(nvme_urma_process_capsule_cr(&poller, &cr, &done, 0) == 0);
 	assert(!q.capsule_tx_slots[0].busy && spdk_urma_lifetime_refs(&q.lifetime) == 0);
 	post_error = true;
 	assert(nvme_urma_send_cmd_capsule(&q, &frame) == -EIO);
@@ -693,7 +701,7 @@ bond_command_test(void)
 	cr.user_ctx = last_user_ctx;
 	cr.status = URMA_CR_WR_FLUSH_ERR;
 	spdk_urma_lifetime_close(&q.lifetime);
-	assert(nvme_urma_process_capsule_cr(&poller, &cr, &done) == 0);
+	assert(nvme_urma_process_capsule_cr(&poller, &cr, &done, 0) == 0);
 	assert(!q.capsule_tx_slots[0].busy && spdk_urma_lifetime_refs(&q.lifetime) == 0);
 	spdk_nvme_urma_unregister_memory(q.capsule_tx_region);
 	free(q.capsule_tx_slots);
@@ -707,7 +715,7 @@ bond_command_test(void)
 	fail_registration_at = 0;
 	assert(nvme_urma_send_cmd_capsule(&q, &frame) == 0);
 	cr = (urma_cr_t){.status = URMA_CR_SUCCESS, .user_ctx = last_user_ctx};
-	assert(nvme_urma_process_capsule_cr(&q, &cr, &done) == 0);
+	assert(nvme_urma_process_capsule_cr(&q, &cr, &done, 0) == 0);
 	spdk_nvme_urma_unregister_memory(q.capsule_tx_region);
 	free(q.capsule_tx_slots);
 	strict_registered_send = false;
@@ -738,7 +746,7 @@ diagnostics_test(void)
 	uint32_t completed = 0;
 	bool transferred = false;
 	diagnostics[0] = 0;
-	assert(nvme_urma_process_capsule_cr_inner(&poller, &cr, &completed, &transferred) == 0);
+	assert(nvme_urma_process_capsule_cr_inner(&poller, &cr, &completed, &transferred, 0) == 0);
 	assert(owner.deferred_error == -ECONNRESET);
 	assert(strstr(diagnostics, "role=initiator stage=tx_direction"));
 
@@ -751,11 +759,32 @@ diagnostics_test(void)
 	owner.deferred_error = 0;
 	repost_result = -EIO;
 	diagnostics[0] = 0;
-	assert(nvme_urma_process_capsule_cr_inner(&poller, &cr, &completed, &transferred) == 0);
+	assert(nvme_urma_process_capsule_cr_inner(&poller, &cr, &completed, &transferred, 0) == 0);
 	assert(owner.deferred_error == -EIO);
 	assert(strstr(diagnostics, "stage=recv_repost"));
 	assert(!strstr(diagnostics, "stage=cr_error"));
 	repost_result = 0;
+	/* Both CRs come from one poll; the first callback advances the fake clock. */
+	struct nvme_urma_rsp_rx_slot local = rx, remote = rx;
+	local.qpair = &poller;
+	local.cqe.owner = &local;
+	remote.cqe.owner = &remote;
+	local.frame.hdr = (struct spdk_urma_msg_hdr){
+		.magic = SPDK_URMA_WIRE_MAGIC, .version = SPDK_URMA_WIRE_VERSION,
+		.type = SPDK_URMA_MSG_CAPSULE_RSP, .length = sizeof(local.frame.capsule),
+	};
+	remote.frame.hdr = local.frame.hdr;
+	urma_cr_t batch[2] = {cr, cr};
+	batch[0].user_ctx = (uintptr_t)&local.cqe;
+	batch[1].user_ctx = (uintptr_t)&remote.cqe;
+	spdk_urma_lifetime_init(&poller.lifetime);
+	assert(spdk_urma_lifetime_try_get(&poller.lifetime));
+	assert(spdk_urma_lifetime_try_get(&owner.lifetime));
+	expected_batch_tick = fake_ticks + 1;
+	assert(nvme_urma_process_capsule_batch(&poller, batch, 2, &completed) == 0);
+	assert(completed == 1 && fake_ticks >= expected_batch_tick + 600);
+	spdk_urma_lifetime_put(&owner.lifetime); /* reference transferred to the queue */
+	expected_batch_tick = 0;
 	puts("PASS real target TX-direction guard and CR errors, initiator owner routing and successful-CR receive-repost diagnostics");
 }
 static void

@@ -177,7 +177,8 @@ def main():
                 send_functions = "".join(extract_function(source, name) for name in (
                     "nvme_urma_next_jetty", "nvme_urma_tx_pool_init", "nvme_urma_send_cmd_capsule",
                     "nvme_urma_cr_owner_qpair", "nvme_urma_qpair_defer_error",
-                    "nvme_urma_process_capsule_cr_inner", "nvme_urma_process_capsule_cr"))
+                    "nvme_urma_process_capsule_cr_inner", "nvme_urma_process_capsule_cr",
+                    "nvme_urma_process_capsule_batch"))
                 data = data.replace("/* REAL_TARGET_DATA_FUNCTIONS */", target_functions)
                 data = data.replace("/* REAL_INITIATOR_SEND_FUNCTIONS */", send_functions)
                 (work / "data.c").write_text(data)
