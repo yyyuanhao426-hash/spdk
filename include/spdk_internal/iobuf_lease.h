@@ -24,8 +24,11 @@ struct spdk_iobuf_exchange {
 	 * until the bdev completion. A NULL path means no wrapper decision observed. */
 	bool trace_read;
 	const char *read_path;
+	const char *read_cache_name;
 	uint64_t read_start_tick;
 	uint64_t read_elapsed_ticks;
+	uint64_t read_fill_id, read_fill_created_ns, read_fill_ready_ns;
+	uint64_t read_wait_observed_ns, read_copy_done_ns;
 };
 
 uint64_t spdk_iobuf_lease_capacity(uint64_t len);

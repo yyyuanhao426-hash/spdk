@@ -76,6 +76,39 @@ fanout(void)
 	puts("PASS fanout: ten cold reads, one miss leader and nine merged readers");
 }
 
+/* No parent trace participates: an unsampled leader must explain its waiter. */
+static void
+fill_trace(void)
+{
+	struct readcache *c = readcache_create(CAPACITY, BLOCK);
+	struct readcache_token leader, waiter, hot, next;
+	uint64_t id;
+
+	readcache_trace_enable(c, true);
+	assert(readcache_acquire(c, 0, BLOCK, &leader) == READCACHE_MISS);
+	id = leader.fill_trace.id;
+	assert(id && leader.fill_trace.created_ns && !leader.fill_trace.ready_ns);
+	assert(readcache_acquire(c, 1024, 1024, &waiter) == READCACHE_WAIT);
+	assert(waiter.fill_trace.id == id && waiter.fill_trace.offset == 0);
+	fill(c, &leader, 0x51);
+	assert(readcache_token_ready(&waiter));
+	assert(waiter.fill_trace.ready_ns >= leader.fill_trace.created_ns);
+	assert(waiter.fill_trace.ready_ns == leader.fill_trace.ready_ns);
+	assert(waiter.fill_trace.waiters == 1 && leader.fill_trace.waiters == 1);
+	readcache_release(c, &leader);
+	readcache_release(c, &waiter);
+	assert(readcache_acquire(c, 0, BLOCK, &hot) == READCACHE_HIT);
+	assert(hot.fill_trace.id == id && hot.fill_trace.ready_ns);
+	readcache_release(c, &hot);
+	assert(readcache_acquire(c, BLOCK, BLOCK, &next) == READCACHE_MISS);
+	assert(next.fill_trace.id > id);
+	readcache_fill(c, &next, NULL, 0, false);
+	assert(next.fill_trace.ready_ns && !next.success);
+	readcache_release(c, &next);
+	assert(readcache_destroy(c) == 0);
+	puts("PASS fill trace: unsampled leader, subrange waiter, publication, hit and failure");
+}
+
 static void
 overwrite(void)
 {
@@ -518,6 +551,7 @@ main(void)
 	direct_write_subrange();
 	subrange_and_control();
 	fanout();
+	fill_trace();
 	overwrite();
 	write_warm_and_conflict();
 	failure_and_budget();

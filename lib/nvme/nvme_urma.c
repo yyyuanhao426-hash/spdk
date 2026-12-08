@@ -1660,7 +1660,10 @@ nvme_urma_process_capsule_cr_inner(struct nvme_urma_qpair *poller, const urma_cr
 			nvme_urma_qpair_defer_error(owner, -EPROTO);
 			return 0;
 		}
+		uint64_t repost_start = (frame.capsule.stage.flags & SPDK_URMA_STAGE_TRACE_PARENT) ?
+					spdk_get_ticks() : 0;
 		rc = nvme_urma_post_rsp_receive(slot);
+		uint64_t repost_done = repost_start ? spdk_get_ticks() : 0;
 		if (rc != 0) {
 			SPDK_ERRLOG("URMA_DIAG role=initiator stage=recv_repost owner=%p "
 				    "poller=%p qid=%u rc=%d cr_status=%d\n", owner, poller,
@@ -1675,6 +1678,20 @@ nvme_urma_process_capsule_cr_inner(struct nvme_urma_qpair *poller, const urma_cr
 		    frame.hdr.qid != owner->qpair.id) {
 			nvme_urma_qpair_defer_error(owner, -EPROTO);
 			return 0;
+		}
+		if (frame.capsule.stage.flags & SPDK_URMA_STAGE_TRACE_PARENT) {
+			uint32_t posted = 0;
+
+			for (uint32_t i = 0; i < owner->capsule_rx_count; i++) {
+				posted += spdk_urma_rx_ref_is_posted(&owner->capsule_rx_slots[i].rx_ref);
+			}
+			printf("URMA_CHILD_RXBUF trace_seq=%" PRIu64 " qid=%u cid=%u"
+			       " target_rx_tick=%" PRIu64 " initiator_hz=%" PRIu64
+			       " repost_start_tick=%" PRIu64 " repost_done_tick=%" PRIu64
+			       " rx_depth=%u rx_posted_snapshot=%u\n",
+			       frame.capsule.stage.trace_seq, owner->qpair.id, frame.capsule.cpl.cid,
+			       frame.capsule.stage.rx_tick, spdk_get_ticks_hz(), repost_start, repost_done,
+			       owner->capsule_rx_count, posted);
 		}
 		__atomic_add_fetch(&g_timing.compl_ticks, spdk_get_ticks() - t_compl0,
 				   __ATOMIC_RELAXED);

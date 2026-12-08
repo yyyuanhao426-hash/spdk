@@ -15,6 +15,7 @@
 #define READCACHE_PROMOTE_HITS 2
 
 struct readcache_entry {
+	struct readcache_fill_trace fill_trace;
 	uint64_t offset, length;
 	unsigned int refs;
 	unsigned int hits;
@@ -31,6 +32,8 @@ struct readcache_entry {
 TAILQ_HEAD(readcache_entry_list, readcache_entry);
 
 struct readcache {
+	bool trace_enabled;
+	uint64_t next_fill_id;
 	struct readcache_profile *profiles;
 	struct readcache_profile_stats retired_profile;
 	pthread_mutex_t lock;
@@ -619,6 +622,13 @@ readcache_destroy(struct readcache *c)
 	return 0;
 }
 
+void
+readcache_trace_enable(struct readcache *c, bool enabled)
+{
+	/* Construction-time option, never toggled while readers are active. */
+	c->trace_enabled = enabled;
+}
+
 enum readcache_result
 readcache_acquire(struct readcache *c, uint64_t offset, uint64_t length, struct readcache_token *t)
 {
@@ -636,6 +646,7 @@ readcache_acquire_iobuf(struct readcache *c, uint64_t offset, uint64_t length,
 	bool allocation_failed;
 
 	t->entry = NULL;
+	memset(&t->fill_trace, 0, sizeof(t->fill_trace));
 	t->next = NULL;
 	t->success = false;
 	t->shared = false;
@@ -675,6 +686,7 @@ readcache_acquire_iobuf(struct readcache *c, uint64_t offset, uint64_t length,
 				e->refs++;
 				e->hits++;
 				t->entry = e;
+				t->fill_trace = e->fill_trace;
 				t->data_offset = offset - e->offset;
 				touch(c, e);
 				if (e->loading) {
@@ -711,7 +723,14 @@ readcache_acquire_iobuf(struct readcache *c, uint64_t offset, uint64_t length,
 		goto bypass;
 	}
 	e->refs = 1;
+	if (c->trace_enabled) {
+		e->fill_trace = (struct readcache_fill_trace){
+			.id = ++c->next_fill_id, .offset = offset, .length = length,
+			.created_ns = readcache_profile_now_ns(),
+		};
+	}
 	t->entry = e;
+	t->fill_trace = e->fill_trace;
 	c->stats.miss_leaders++;
 	c->stats.miss_bytes += length;
 	cache_unlock(c);
@@ -802,6 +821,10 @@ readcache_fill_iobuf(struct readcache *c, struct readcache_token *leader, const 
 	cache_lock(c);
 	assert(e->loading);
 	e->loading = false;
+	if (e->fill_trace.id) {
+		e->fill_trace.ready_ns = readcache_profile_now_ns();
+	}
+	e->fill_trace.waiters = e->waiter_count;
 	e->waiter_count = 0;
 	if (success) {
 		c->stats.read_fills++;
@@ -816,8 +839,10 @@ readcache_fill_iobuf(struct readcache *c, struct readcache_token *leader, const 
 		next = t->next;
 		t->next = NULL;
 		t->success = success;
+		t->fill_trace = e->fill_trace;
 		atomic_store_explicit(&t->ready, true, memory_order_release);
 	}
+	leader->fill_trace = e->fill_trace;
 	leader->success = success;
 	atomic_store_explicit(&leader->ready, true, memory_order_release);
 	cache_unlock(c);

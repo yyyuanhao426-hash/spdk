@@ -215,6 +215,7 @@ struct nvmf_urma_cqe_ctx {
 	void *owner;
 };
 struct nvmf_urma_rsp_tx_slot {
+	uint64_t post_tick;
 	struct nvmf_urma_cqe_ctx cqe;
 	struct nvmf_urma_qpair *qpair;
 	bool busy;
@@ -286,6 +287,7 @@ nvmf_urma_import_cache_enabled(void)
 	return use_cache;
 }
 struct nvmf_urma_cmd_rx_slot {
+	uint64_t polled_tick;
 	struct nvmf_urma_cqe_ctx cqe;
 	struct nvmf_urma_qpair *qpair;
 	struct spdk_urma_capsule_cmd_frame frame;
@@ -356,11 +358,14 @@ struct nvme_urma_cmd_tx_slot {
 	struct spdk_urma_capsule_cmd_frame frame;
 };
 struct nvme_urma_rsp_rx_slot {
+	struct spdk_urma_rx_ref rx_ref;
 	struct nvme_urma_cqe_ctx cqe;
 	struct nvme_urma_qpair *qpair;
 	struct spdk_urma_capsule_rsp_frame frame;
 };
 struct nvme_urma_qpair {
+	struct nvme_urma_rsp_rx_slot *capsule_rx_slots;
+	uint32_t capsule_rx_count;
 	struct {
 		uint32_t id, queue_depth;
 	} qpair;

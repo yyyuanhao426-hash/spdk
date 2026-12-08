@@ -13,10 +13,18 @@
 struct readcache;
 struct readcache_entry;
 
+/* IDs are monotonic within a cache lifetime. Published with token.ready;
+ * a waiter reads these fields only after an acquire load observes ready. */
+struct readcache_fill_trace {
+	uint64_t id, offset, length, created_ns, ready_ns;
+	unsigned int waiters;
+};
+
 /* Tokens belong to the caller until release. A WAIT token may only be consumed
  * after ready is observed with acquire ordering. No callbacks run under a lock. */
 struct readcache_token {
 	struct readcache_entry *entry;
+	struct readcache_fill_trace fill_trace;
 	struct readcache_token *next;
 	uint64_t data_offset, length;
 	atomic_bool ready;
@@ -145,6 +153,8 @@ struct readcache_options {
  * base device's split boundary before calling. */
 struct readcache *readcache_create(uint64_t capacity_bytes, uint64_t max_io_bytes);
 int readcache_destroy(struct readcache *cache);
+/* Set before submitting any I/O; independent of parent/client sampling. */
+void readcache_trace_enable(struct readcache *cache, bool enabled);
 enum readcache_result readcache_acquire(struct readcache *cache, uint64_t offset, uint64_t length,
 					struct readcache_token *token);
 bool readcache_token_ready(struct readcache_token *token);

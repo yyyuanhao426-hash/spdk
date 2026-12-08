@@ -16,6 +16,7 @@ struct readcache_bdev {
 	struct readcache *cache;
 	struct writeback *writeback;
 	atomic_bool populate_on_write;
+	bool inline_waiters;
 	bool destructing;
 	atomic_bool channels_gone;
 	struct spdk_poller *cleanup_poller;
@@ -35,6 +36,8 @@ struct readcache_io {
 	uint64_t start_ns;
 	uint64_t base_start_ns;
 	uint64_t base_elapsed_ns;
+	uint64_t fill_first_attempt_ns, fill_attempt_ns, fill_accepted_ns, fill_backend_done_ns;
+	unsigned int fill_attempts, fill_retries;
 	struct writeback_node gate;
 	TAILQ_ENTRY(readcache_io) link;
 };
@@ -153,6 +156,7 @@ readcache_finish_local(struct readcache_io *io)
 	struct spdk_bdev_io *bio = io->bio;
 	struct readcache_bdev *dev = readcache_device(bio);
 	bool success;
+	struct spdk_iobuf_exchange *x = bio->iobuf_exchange;
 	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
 
 	readcache_profile_begin(&ch->profile);
@@ -173,8 +177,41 @@ readcache_finish_local(struct readcache_io *io)
 		readcache_profile_elapsed(&ch->profile, io->joined ? READCACHE_P_READ_JOIN : READCACHE_P_READ_HIT,
 					  readcache_profile_now_ns() - io->start_ns, 0);
 	}
+	if (x && x->trace_read && io->token.fill_trace.id) {
+		x->read_fill_id = io->token.fill_trace.id;
+		x->read_fill_created_ns = io->token.fill_trace.created_ns;
+		x->read_fill_ready_ns = io->token.fill_trace.ready_ns;
+		x->read_copy_done_ns = readcache_profile_now_ns();
+	}
 	spdk_bdev_io_complete(bio,
 			      success ? SPDK_BDEV_IO_STATUS_SUCCESS : SPDK_BDEV_IO_STATUS_FAILED);
+}
+
+/* Only drain the current channel: completing another reactor's bdev_io here
+ * violates SPDK ownership. Run immediately after publication and before BG work. */
+static int
+readcache_complete_waiters(struct readcache_channel *ch)
+{
+	struct readcache_io *io, *next;
+	int count = 0;
+
+	/* Each waiter is completed on its own channel's SPDK thread. The core only
+	 * publishes ready flags, so cross-reactor reads require no message allocation. */
+	for (io = TAILQ_FIRST(&ch->pending); io != NULL; io = next) {
+		next = TAILQ_NEXT(io, link);
+		if (readcache_token_ready(&io->token)) {
+			struct spdk_iobuf_exchange *x = io->bio->iobuf_exchange;
+
+			if (x && x->trace_read) {
+				x->read_wait_observed_ns = readcache_profile_now_ns();
+				x->read_elapsed_ticks = spdk_get_ticks() - x->read_start_tick;
+			}
+			TAILQ_REMOVE(&ch->pending, io, link);
+			readcache_finish_local(io);
+			count++;
+		}
+	}
+	return count;
 }
 
 static int
@@ -183,7 +220,7 @@ readcache_poll(void *arg)
 	struct readcache_channel *ch = arg;
 	struct readcache_io *io, *next;
 	struct readcache_background *bg, *bg_next;
-	int count = 0;
+	int count = readcache_complete_waiters(ch);
 	int rc;
 
 	for (bg = TAILQ_FIRST(&ch->background); bg != NULL; bg = bg_next) {
@@ -205,22 +242,6 @@ readcache_poll(void *arg)
 			count++;
 		}
 	}
-
-	/* Each waiter is completed on its own channel's SPDK thread. The core only
-	 * publishes ready flags, so cross-reactor reads require no message allocation. */
-	for (io = TAILQ_FIRST(&ch->pending); io != NULL; io = next) {
-		next = TAILQ_NEXT(io, link);
-		if (readcache_token_ready(&io->token)) {
-			struct spdk_iobuf_exchange *x = io->bio->iobuf_exchange;
-
-			if (x && x->trace_read) {
-				x->read_elapsed_ticks = spdk_get_ticks() - x->read_start_tick;
-			}
-			TAILQ_REMOVE(&ch->pending, io, link);
-			readcache_finish_local(io);
-			count++;
-		}
-	}
 	return count ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
 
@@ -230,6 +251,7 @@ readcache_end_io(struct spdk_bdev_io *bio, bool success)
 	struct readcache_io *io = (void *)bio->driver_ctx;
 	struct readcache_bdev *dev = readcache_device(bio);
 	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
+	bool filled = io->token.entry != NULL;
 
 	if (!success) {
 		readcache_record_io_error(dev->cache);
@@ -254,6 +276,33 @@ readcache_end_io(struct spdk_bdev_io *bio, bool success)
 	}
 	readcache_profile_end();
 	readcache_gate_done(io, success);
+	if (filled) {
+		/* READY is already published. Do not wait another reactor iteration. */
+		if (dev->inline_waiters && io->token.fill_trace.waiters) {
+			readcache_complete_waiters(ch);
+		}
+		if (io->token.fill_trace.id) {
+			const struct readcache_fill_trace *f = &io->token.fill_trace;
+			struct spdk_iobuf_exchange *x = bio->iobuf_exchange;
+
+			if (x && x->trace_read) {
+				x->read_fill_id = f->id;
+				x->read_fill_created_ns = f->created_ns;
+				x->read_fill_ready_ns = f->ready_ns;
+			}
+			/* One record per fill, including untraced leaders and failures.
+			 * Never print while holding the cache mutex or before READY. */
+			fprintf(stderr, "READCACHE_FILL cache=%s base=%s fill_id=%" PRIu64
+				" offset=%" PRIu64 " length=%" PRIu64 " created_ns=%" PRIu64
+				" first_attempt_ns=%" PRIu64 " accepted_ns=%" PRIu64
+				" backend_done_ns=%" PRIu64 " ready_ns=%" PRIu64
+				" waiters=%u attempts=%u enomem_retries=%u backend_success=%u success=%u\n",
+				dev->bdev.name, dev->base->name, f->id, f->offset, f->length,
+				f->created_ns, io->fill_first_attempt_ns, io->fill_accepted_ns,
+				io->fill_backend_done_ns, f->ready_ns, f->waiters,
+				io->fill_attempts, io->fill_retries, (unsigned)success, (unsigned)io->token.success);
+		}
+	}
 }
 
 static void
@@ -447,6 +496,9 @@ readcache_base_done(struct spdk_bdev_io *base_io, bool success, void *arg)
 	struct readcache_bdev *dev = readcache_device(bio);
 	struct readcache_channel *ch = spdk_io_channel_get_ctx(io->ch);
 
+	if (io->token.fill_trace.id) {
+		io->fill_backend_done_ns = readcache_profile_now_ns();
+	}
 	if (bio->type == SPDK_BDEV_IO_TYPE_READ && bio->iobuf_exchange && bio->iobuf_exchange->trace_read) {
 		bio->iobuf_exchange->read_elapsed_ticks = spdk_get_ticks() - bio->iobuf_exchange->read_start_tick;
 	}
@@ -539,6 +591,13 @@ readcache_submit_base(struct spdk_bdev_io *bio)
 	}
 	switch (bio->type) {
 	case SPDK_BDEV_IO_TYPE_READ:
+		if (io->token.fill_trace.id) {
+			io->fill_attempt_ns = readcache_profile_now_ns();
+			if (!io->fill_first_attempt_ns) {
+				io->fill_first_attempt_ns = io->fill_attempt_ns;
+			}
+			io->fill_attempts++;
+		}
 		if (bio->iobuf_exchange && bio->iobuf_exchange->trace_read) {
 			bio->iobuf_exchange->read_start_tick = spdk_get_ticks();
 		}
@@ -572,9 +631,15 @@ readcache_submit_base(struct spdk_bdev_io *bio)
 	}
 submitted:
 	if (rc == 0) {
+		if (io->token.fill_trace.id) {
+			io->fill_accepted_ns = io->fill_attempt_ns;
+		}
 		return;
 	}
 	if (rc == -ENOMEM) {
+		if (io->token.fill_trace.id) {
+			io->fill_retries++;
+		}
 		io->wait.bdev = dev->base;
 		io->wait.cb_fn = readcache_resubmit;
 		io->wait.cb_arg = bio;
@@ -632,6 +697,7 @@ readcache_read_ready(struct spdk_io_channel *channel, struct spdk_bdev_io *bio, 
 			[READCACHE_MISS] = "miss_leader", [READCACHE_BYPASS] = "bypass",
 		};
 		bio->iobuf_exchange->read_path = paths[result];
+		bio->iobuf_exchange->read_cache_name = dev->bdev.name;
 		if (result == READCACHE_WAIT) {
 			bio->iobuf_exchange->read_start_tick = spdk_get_ticks();
 		}
@@ -987,6 +1053,10 @@ bdev_readcache_create_ext(const char *base_name, const char *name, uint64_t capa
 		rc = -EINVAL;
 		goto close_dev;
 	}
+	dev->inline_waiters = getenv("SPDK_READCACHE_INLINE_WAITERS") == NULL ||
+			      strcmp(getenv("SPDK_READCACHE_INLINE_WAITERS"), "0") != 0;
+	readcache_trace_enable(dev->cache, getenv("SPDK_READCACHE_FILL_TRACE") &&
+			       strcmp(getenv("SPDK_READCACHE_FILL_TRACE"), "1") == 0);
 	if (writeback && (dev->base->required_alignment > 20 ||
 			  !spdk_bdev_io_type_supported(dev->base, SPDK_BDEV_IO_TYPE_FLUSH))) {
 		rc = -ENOTSUP;

@@ -664,6 +664,7 @@ int
 main(void)
 {
 	struct readcache_bdev dev = {};
+	struct spdk_bdev trace_base = {.name = "base"};
 	struct spdk_io_channel *channels[10];
 	struct spdk_bdev_io *bio[10], *write_io, *old, *fresh;
 	struct readcache_channel *ch;
@@ -672,6 +673,10 @@ main(void)
 
 	dev.cache = readcache_create(128 * 1024, BLOCK);
 	dev.bdev.ctxt = &dev;
+	dev.bdev.name = "cache";
+	dev.inline_waiters = true;
+	dev.base = &trace_base;
+	readcache_trace_enable(dev.cache, true);
 	dev.bdev.blocklen = BLOCK;
 	dev.populate_on_write = true;
 	assert(dev.cache);
@@ -691,12 +696,15 @@ main(void)
 	}
 	assert(reads == 1 && pending_count == 1 && completed == 0);
 	finish(0, true);
+	assert(((struct readcache_io *)bio[1]->driver_ctx)->token.fill_trace.waiters == 9);
+	assert(((struct readcache_io *)bio[1]->driver_ctx)->token.fill_trace.ready_ns);
 	for (i = 0; i < 10; i++) {
 		current_channel = (uintptr_t)channels[i];
 		readcache_poll(spdk_io_channel_get_ctx(channels[i]));
 		check_done(bio[i], 0x11, true);
 	}
 	assert(completed == 10);
+
 	/* The synthetic channels have a zero PRNG seed, selecting every I/O. */
 	ch = spdk_io_channel_get_ctx(channels[0]);
 	assert(ch->profile.stages[READCACHE_P_BASE_READ].samples == 1);
@@ -836,6 +844,17 @@ main(void)
 		puts("PASS real NVMf read: NLB/stale CDW12 neither bypasses nor reaches the "
 		     "backend; duplicate readers coalesce");
 	}
+	/* Same-channel waiter must complete in the leader callback, without a poll. */
+	bio[0] = request(&dev, channels[0], SPDK_BDEV_IO_TYPE_READ, 7, 0);
+	bio[1] = request(&dev, channels[0], SPDK_BDEV_IO_TYPE_READ, 7, 0);
+	submit(bio[0]);
+	submit(bio[1]);
+	finish(0, true);
+	assert(bio[1]->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	check_done(bio[0], 0x11, true);
+	check_done(bio[1], 0x11, true);
+	puts("PASS same-channel waiter completes inside leader callback without another poll");
+
 	for (i = 0; i < 10; i++) {
 		ch = spdk_io_channel_get_ctx(channels[i]);
 		assert(TAILQ_EMPTY(&ch->pending));
