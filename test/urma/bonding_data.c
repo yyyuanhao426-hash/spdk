@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /* This fixture runs the real target data path and initiator SEND lifetime code. */
 #include "nvme_urma_internal.h"
+#include "spdk_internal/diag_async.h"
 #include "spdk/config.h"
 #include "spdk/likely.h"
 #include "spdk/nvmf_spec.h"
@@ -779,6 +780,8 @@ diagnostics_test(void)
 		.type = SPDK_URMA_MSG_CAPSULE_RSP, .length = sizeof(local.frame.capsule),
 	};
 	remote.frame.hdr = local.frame.hdr;
+	local.frame.capsule.stage.flags = SPDK_URMA_STAGE_TRACE_PARENT;
+	local.frame.capsule.stage.trace_seq = 424243;
 	urma_cr_t batch[2] = {cr, cr};
 	batch[0].user_ctx = (uintptr_t)&local.cqe;
 	batch[1].user_ctx = (uintptr_t)&remote.cqe;
@@ -842,6 +845,10 @@ response_test(void)
 	assert(nvmf_urma_capsule_resources_init(&q) == 0);
 	struct nvmf_urma_req request, second, waiting;
 	init_response_request(&request, &q, 17);
+	request.stage_trace.flags = SPDK_URMA_STAGE_TRACE_PARENT | SPDK_URMA_STAGE_TRACE_REQUESTED;
+	request.stage_trace.trace_seq = 424242;
+	request.stage_trace.rx_tick = 11;
+	request.stage_trace.target_ticks_hz = 1000000;
 	strict_registered_send = true;
 	diagnostics[0] = 0;
 	unsigned released = response_releases;
@@ -1049,6 +1056,12 @@ push_timing_test(void)
 int
 main(void)
 {
+	FILE *journal = tmpfile();
+	char recorded[32768] = {0};
+
+	assert(journal);
+	g_spdk_diag_output = journal;
+	spdk_diag_async_init();
 	target_data_test();
 	decode_test();
 	send_test();
@@ -1056,6 +1069,15 @@ main(void)
 	diagnostics_test();
 	response_test();
 	push_timing_test();
+	spdk_diag_async_shutdown();
+	rewind(journal);
+	assert(fread(recorded, 1, sizeof(recorded) - 1, journal) > 0);
+	assert(strstr(recorded, "URMA_CHILD_TARGET cache_path=unknown cache=unknown trace_seq=424242 qid=0 cid=17"));
+	assert(strstr(recorded, "URMA_CHILD_TX trace_seq=424242 qid=0 cid=17"));
+	assert(strstr(recorded, "URMA_CHILD_RXBUF trace_seq=424243"));
+	assert(atomic_load(&g_spdk_diag.enqueued) == atomic_load(&g_spdk_diag.written));
+	fclose(journal);
+	puts("PASS async transport records preserve identity after request reuse and RX repost");
 	puts("PASS full segment export/import lifetime, whole-pool cache identity, real "
 	     "optical/electrical WRs, raw inline and non-inline SEND ownership");
 	return 0;

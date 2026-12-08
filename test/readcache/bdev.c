@@ -671,6 +671,7 @@ main(void)
 	struct readcache_stats s;
 	unsigned int i;
 
+	spdk_diag_async_init();
 	dev.cache = readcache_create(128 * 1024, BLOCK);
 	dev.bdev.ctxt = &dev;
 	dev.bdev.name = "cache";

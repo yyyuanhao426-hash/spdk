@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
+#define SPDK_DIAG_SCOPE "readcache"
+#include "spdk_internal/diag_async.h"
+
 #include "spdk/stdinc.h"
 #include "spdk/bdev_module.h"
 #include "spdk/thread.h"
@@ -93,6 +96,10 @@ readcache_gate_done(struct readcache_io *io, bool success)
 static int
 readcache_module_init(void)
 {
+	if (getenv("SPDK_READCACHE_FILL_TRACE") &&
+	    strcmp(getenv("SPDK_READCACHE_FILL_TRACE"), "1") == 0) {
+		spdk_diag_async_init();
+	}
 	return 0;
 }
 
@@ -290,17 +297,30 @@ readcache_end_io(struct spdk_bdev_io *bio, bool success)
 				x->read_fill_created_ns = f->created_ns;
 				x->read_fill_ready_ns = f->ready_ns;
 			}
-			/* One record per fill, including untraced leaders and failures.
-			 * Never print while holding the cache mutex or before READY. */
-			fprintf(stderr, "READCACHE_FILL cache=%s base=%s fill_id=%" PRIu64
-				" offset=%" PRIu64 " length=%" PRIu64 " created_ns=%" PRIu64
-				" first_attempt_ns=%" PRIu64 " accepted_ns=%" PRIu64
-				" backend_done_ns=%" PRIu64 " ready_ns=%" PRIu64
-				" waiters=%u attempts=%u enomem_retries=%u backend_success=%u success=%u\n",
-				dev->bdev.name, dev->base->name, f->id, f->offset, f->length,
-				f->created_ns, io->fill_first_attempt_ns, io->fill_accepted_ns,
-				io->fill_backend_done_ns, f->ready_ns, f->waiters,
-				io->fill_attempts, io->fill_retries, (unsigned)success, (unsigned)io->token.success);
+			/* Capture every fill after READY. The journal copies identities;
+			 * formatting and output belong to its worker, never this reactor. */
+			do {
+				const struct spdk_diag_field fields[] = {
+				    {"fill_id", (uint64_t)(f->id), false},
+				    {"offset", (uint64_t)(f->offset), false},
+				    {"length", (uint64_t)(f->length), false},
+				    {"created_ns", (uint64_t)(f->created_ns), false},
+				    {"first_attempt_ns", (uint64_t)(io->fill_first_attempt_ns),
+				     false},
+				    {"accepted_ns", (uint64_t)(io->fill_accepted_ns), false},
+				    {"backend_done_ns", (uint64_t)(io->fill_backend_done_ns),
+				     false},
+				    {"ready_ns", (uint64_t)(f->ready_ns), false},
+				    {"waiters", (uint64_t)(f->waiters), false},
+				    {"attempts", (uint64_t)(io->fill_attempts), false},
+				    {"enomem_retries", (uint64_t)(io->fill_retries), false},
+				    {"backend_success", (uint64_t)((unsigned)success), false},
+				    {"success", (uint64_t)((unsigned)io->token.success), false},
+				};
+				spdk_diag_record("READCACHE_FILL", fields,
+						 sizeof(fields) / sizeof(fields[0]), "cache",
+						 dev->bdev.name, "base", dev->base->name);
+			} while (0);
 		}
 	}
 }

@@ -6,6 +6,9 @@
  * descriptors and, when configured, NVMe capsules. The alternate capsule path
  * uses URMA SEND/RECV; payload bytes always use URMA READ/WRITE. */
 
+#define SPDK_DIAG_SCOPE "urma_target"
+#include "spdk_internal/diag_async.h"
+
 #include "spdk/stdinc.h"
 #include "spdk/log.h"
 #include "spdk/thread.h"
@@ -1472,6 +1475,7 @@ nvmf_urma_create(struct spdk_nvmf_transport_opts *opts)
 
 	spdk_iobuf_get_opts(&iobuf, sizeof(iobuf));
 	max_io_size = nvmf_urma_iobuf_max_io_size(opts->max_io_size, &iobuf);
+	spdk_diag_async_init();
 	if (max_io_size == 0) {
 		SPDK_ERRLOG("URMA requires max_io_size and an iobuf slot of at least 8192 bytes\n");
 		return NULL;
@@ -2030,20 +2034,36 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 	}
 	if (rsp.stage.flags & SPDK_URMA_STAGE_TRACE_PARENT) {
 		uint64_t post_done = spdk_get_ticks();
-		fprintf(stderr, "URMA_CHILD_TARGET trace_seq=%" PRIu64 " qid=%u cid=%u nsid=%u"
-			" target_rx_tick=%" PRIu64 " target_hz=%" PRIu64 " data_cpl_tick=%" PRIu64
-			" rsp_post_done_tick=%" PRIu64 " slot_wait_ticks=%" PRIu64
-			" cache_path=%s cache_wait_ticks=%" PRIu64 " cache=%s fill_id=%" PRIu64
-			" fill_created_ns=%" PRIu64 " fill_ready_ns=%" PRIu64
-			" wait_observed_ns=%" PRIu64 " copy_done_ns=%" PRIu64 " rc=%d\n",
-			rsp.stage.trace_seq, uqpair->qpair.qid, rsp.cpl.cid, ureq->cmd.nvme_cmd.nsid,
-			rsp.stage.rx_tick, rsp.stage.target_ticks_hz, rsp.stage.data_cpl_tick,
-			post_done, slot_wait_ticks, ureq->exchange.read_path ? ureq->exchange.read_path : "unknown",
-			ureq->exchange.read_elapsed_ticks,
-			ureq->exchange.read_cache_name ? ureq->exchange.read_cache_name : "unknown",
-			ureq->exchange.read_fill_id, ureq->exchange.read_fill_created_ns,
-			ureq->exchange.read_fill_ready_ns, ureq->exchange.read_wait_observed_ns,
-			ureq->exchange.read_copy_done_ns, rc);
+		do {
+			const struct spdk_diag_field fields[] = {
+			    {"trace_seq", (uint64_t)(rsp.stage.trace_seq), false},
+			    {"qid", (uint64_t)(uqpair->qpair.qid), false},
+			    {"cid", (uint64_t)(rsp.cpl.cid), false},
+			    {"nsid", (uint64_t)(ureq->cmd.nvme_cmd.nsid), false},
+			    {"target_rx_tick", (uint64_t)(rsp.stage.rx_tick), false},
+			    {"target_hz", (uint64_t)(rsp.stage.target_ticks_hz), false},
+			    {"data_cpl_tick", (uint64_t)(rsp.stage.data_cpl_tick), false},
+			    {"rsp_post_done_tick", (uint64_t)(post_done), false},
+			    {"slot_wait_ticks", (uint64_t)(slot_wait_ticks), false},
+			    {"cache_wait_ticks", (uint64_t)(ureq->exchange.read_elapsed_ticks),
+			     false},
+			    {"fill_id", (uint64_t)(ureq->exchange.read_fill_id), false},
+			    {"fill_created_ns", (uint64_t)(ureq->exchange.read_fill_created_ns),
+			     false},
+			    {"fill_ready_ns", (uint64_t)(ureq->exchange.read_fill_ready_ns), false},
+			    {"wait_observed_ns", (uint64_t)(ureq->exchange.read_wait_observed_ns),
+			     false},
+			    {"copy_done_ns", (uint64_t)(ureq->exchange.read_copy_done_ns), false},
+			    {"rc", (uint64_t)(rc), true},
+			};
+			spdk_diag_record(
+			    "URMA_CHILD_TARGET", fields, sizeof(fields) / sizeof(fields[0]),
+			    "cache_path",
+			    ureq->exchange.read_path ? ureq->exchange.read_path : "unknown",
+			    "cache",
+			    ureq->exchange.read_cache_name ? ureq->exchange.read_cache_name
+							   : "unknown");
+		} while (0);
 	}
 	/* Review doc32: rc=0 on a TCP write proves only that bytes entered the
 	 * socket, not that master received/parsed/matched the response.  Log the
@@ -2619,11 +2639,20 @@ nvmf_urma_process_cmd_receive(struct nvmf_urma_cmd_rx_slot *slot,
 		return -EPROTO;
 	}
 	if (frame.capsule.trace_flags & SPDK_URMA_STAGE_TRACE_PARENT) {
-		fprintf(stderr, "URMA_CHILD_RX trace_seq=%" PRIu64 " qid=%u cid=%u"
-			" target_rx_tick=%" PRIu64 " cr_polled_tick=%" PRIu64
-			" repost_done_tick=%" PRIu64 " target_hz=%" PRIu64 "\n",
-			frame.capsule.trace_seq, uqpair->qpair.qid, frame.capsule.cmd.cid,
-			t_parse0, polled_tick, spdk_get_ticks(), spdk_get_ticks_hz());
+		do {
+			const struct spdk_diag_field fields[] = {
+			    {"trace_seq", (uint64_t)(frame.capsule.trace_seq), false},
+			    {"qid", (uint64_t)(uqpair->qpair.qid), false},
+			    {"cid", (uint64_t)(frame.capsule.cmd.cid), false},
+			    {"target_rx_tick", (uint64_t)(t_parse0), false},
+			    {"cr_polled_tick", (uint64_t)(polled_tick), false},
+			    {"repost_done_tick", (uint64_t)(spdk_get_ticks()), false},
+			    {"target_hz", (uint64_t)(spdk_get_ticks_hz()), false},
+			};
+			spdk_diag_record("URMA_CHILD_RX", fields,
+					 sizeof(fields) / sizeof(fields[0]), NULL, NULL, NULL,
+					 NULL);
+		} while (0);
 	}
 	NVMF_URMA_TGT_STAGE(capsule, spdk_get_ticks() - t_parse0);
 	return nvmf_urma_handle_capsule(uqpair, &frame.hdr, &frame.capsule,
@@ -2706,12 +2735,23 @@ nvmf_urma_handle_completion_inner(const urma_cr_t *completion,
 
 		/* Read the slot's immutable identity before allowing its reuse. */
 		if (slot->frame.capsule.stage.flags & SPDK_URMA_STAGE_TRACE_PARENT) {
-			fprintf(stderr, "URMA_CHILD_TX trace_seq=%" PRIu64 " qid=%u cid=%u"
-				" target_rx_tick=%" PRIu64 " rsp_post_tick=%" PRIu64
-				" rsp_cpl_tick=%" PRIu64 " target_hz=%" PRIu64 " status=%u\n",
-				slot->frame.capsule.stage.trace_seq, uqpair->qpair.qid,
-				slot->frame.capsule.cpl.cid, slot->frame.capsule.stage.rx_tick,
-				slot->post_tick, spdk_get_ticks(), spdk_get_ticks_hz(), completion->status);
+			do {
+				const struct spdk_diag_field fields[] = {
+				    {"trace_seq", (uint64_t)(slot->frame.capsule.stage.trace_seq),
+				     false},
+				    {"qid", (uint64_t)(uqpair->qpair.qid), false},
+				    {"cid", (uint64_t)(slot->frame.capsule.cpl.cid), false},
+				    {"target_rx_tick",
+				     (uint64_t)(slot->frame.capsule.stage.rx_tick), false},
+				    {"rsp_post_tick", (uint64_t)(slot->post_tick), false},
+				    {"rsp_cpl_tick", (uint64_t)(spdk_get_ticks()), false},
+				    {"target_hz", (uint64_t)(spdk_get_ticks_hz()), false},
+				    {"status", (uint64_t)(completion->status), false},
+				};
+				spdk_diag_record("URMA_CHILD_TX", fields,
+						 sizeof(fields) / sizeof(fields[0]), NULL, NULL,
+						 NULL, NULL);
+			} while (0);
 		}
 		__atomic_store_n(&slot->busy, false, __ATOMIC_RELEASE);
 	}
@@ -2808,19 +2848,37 @@ nvmf_urma_handle_completion_inner(const urma_cr_t *completion,
 		NVMF_URMA_TGT_STAGE(push, now - ureq->post_tick);
 		nvmf_urma_record_push(ureq, timing, owner_tick, now);
 		if (ureq->stage_trace.flags & SPDK_URMA_STAGE_TRACE_PARENT) {
-			fprintf(stderr, "URMA_CHILD_DATA trace_seq=%" PRIu64 " qid=%u cid=%u"
-				" target_rx_tick=%" PRIu64 " post_tick=%" PRIu64
-				" cr_polled_tick=%" PRIu64 " owner_tick=%" PRIu64
-				" done_tick=%" PRIu64 " target_hz=%" PRIu64
-				" jfc=%u batch=%u forwarded=%u timing_valid=%u\n",
-				ureq->stage_trace.trace_seq, uqpair->qpair.qid, ureq->cmd.nvme_cmd.cid,
-				ureq->stage_trace.rx_tick, ureq->stage_trace.data_post_tick,
-				timing ? timing->poll.end_tick : 0, owner_tick, now, spdk_get_ticks_hz(),
-				timing ? timing->jfc_index : UINT32_MAX, timing ? timing->batch_count : 0,
-				(unsigned)(timing && timing->forwarded),
-				(unsigned)(timing && timing->poll.end_tick &&
-				ureq->stage_trace.data_post_tick <= timing->poll.end_tick &&
-				timing->poll.end_tick <= owner_tick && owner_tick <= now));
+			do {
+				const struct spdk_diag_field fields[] = {
+				    {"trace_seq", (uint64_t)(ureq->stage_trace.trace_seq), false},
+				    {"qid", (uint64_t)(uqpair->qpair.qid), false},
+				    {"cid", (uint64_t)(ureq->cmd.nvme_cmd.cid), false},
+				    {"target_rx_tick", (uint64_t)(ureq->stage_trace.rx_tick),
+				     false},
+				    {"post_tick", (uint64_t)(ureq->stage_trace.data_post_tick),
+				     false},
+				    {"cr_polled_tick",
+				     (uint64_t)(timing ? timing->poll.end_tick : 0), false},
+				    {"owner_tick", (uint64_t)(owner_tick), false},
+				    {"done_tick", (uint64_t)(now), false},
+				    {"target_hz", (uint64_t)(spdk_get_ticks_hz()), false},
+				    {"jfc", (uint64_t)(timing ? timing->jfc_index : UINT32_MAX),
+				     false},
+				    {"batch", (uint64_t)(timing ? timing->batch_count : 0), false},
+				    {"forwarded",
+				     (uint64_t)((unsigned)(timing && timing->forwarded)), false},
+				    {"timing_valid",
+				     (uint64_t)((unsigned)(timing && timing->poll.end_tick &&
+							   ureq->stage_trace.data_post_tick <=
+							       timing->poll.end_tick &&
+							   timing->poll.end_tick <= owner_tick &&
+							   owner_tick <= now)),
+				     false},
+				};
+				spdk_diag_record("URMA_CHILD_DATA", fields,
+						 sizeof(fields) / sizeof(fields[0]), NULL, NULL,
+						 NULL, NULL);
+			} while (0);
 		}
 		if (ureq->stage_trace.flags & SPDK_URMA_STAGE_TRACE_REQUESTED) {
 			ureq->stage_trace.data_cpl_tick = now;
@@ -3149,20 +3207,47 @@ nvmf_urma_release_req(struct nvmf_urma_req *ureq)
 	     (urma_stage_mode() == URMA_STAGE_LEGACY &&
 	      (stage->bdev_cpl_tick - stage->exec_tick) >= (hz / 2500)))) {
 		if (urma_stage_mode() == URMA_STAGE_LEGACY) {
-			fprintf(stderr, "URMA_BDEV_DETAIL trace_seq=%" PRIu64 " qid=%u cid=%u "
-			       "bdev_us=%" PRIu64 " exec_to_read_us=%" PRIu64 " "
-			       "read_to_submit_us=%" PRIu64 " submit_call_us=%" PRIu64 " "
-			       "submit_to_callback_us=%" PRIu64 " callback_to_complete_us=%" PRIu64 " "
-			       "enomem_wait_us=%" PRIu64 " enomem_count=%u\n",
-			       stage->trace_seq, uqpair->qpair.qid, req->cmd->nvme_cmd.cid,
-			       (stage->bdev_cpl_tick - stage->exec_tick) * 1000000 / hz,
-			       (req->p99_read_enter_tick - stage->exec_tick) * 1000000 / hz,
-			       (req->p99_read_submit_tick - req->p99_read_enter_tick) * 1000000 / hz,
-			       (req->p99_read_submit_return_tick - req->p99_read_submit_tick) * 1000000 / hz,
-			       (req->p99_read_callback_tick - req->p99_read_submit_tick) * 1000000 / hz,
-			       (stage->bdev_cpl_tick - req->p99_read_callback_tick) * 1000000 / hz,
-			       req->p99_read_wait_ticks * 1000000 / hz,
-			       req->p99_read_enomem_count);
+			do {
+				const struct spdk_diag_field fields[] = {
+				    {"trace_seq", (uint64_t)(stage->trace_seq), false},
+				    {"qid", (uint64_t)(uqpair->qpair.qid), false},
+				    {"cid", (uint64_t)(req->cmd->nvme_cmd.cid), false},
+				    {"bdev_us",
+				     (uint64_t)((stage->bdev_cpl_tick - stage->exec_tick) *
+						1000000 / hz),
+				     false},
+				    {"exec_to_read_us",
+				     (uint64_t)((req->p99_read_enter_tick - stage->exec_tick) *
+						1000000 / hz),
+				     false},
+				    {"read_to_submit_us",
+				     (uint64_t)((req->p99_read_submit_tick -
+						 req->p99_read_enter_tick) *
+						1000000 / hz),
+				     false},
+				    {"submit_call_us",
+				     (uint64_t)((req->p99_read_submit_return_tick -
+						 req->p99_read_submit_tick) *
+						1000000 / hz),
+				     false},
+				    {"submit_to_callback_us",
+				     (uint64_t)((req->p99_read_callback_tick -
+						 req->p99_read_submit_tick) *
+						1000000 / hz),
+				     false},
+				    {"callback_to_complete_us",
+				     (uint64_t)((stage->bdev_cpl_tick -
+						 req->p99_read_callback_tick) *
+						1000000 / hz),
+				     false},
+				    {"enomem_wait_us",
+				     (uint64_t)(req->p99_read_wait_ticks * 1000000 / hz), false},
+				    {"enomem_count", (uint64_t)(req->p99_read_enomem_count), false},
+				};
+				spdk_diag_record("URMA_BDEV_DETAIL", fields,
+						 sizeof(fields) / sizeof(fields[0]), NULL, NULL,
+						 NULL, NULL);
+			} while (0);
 		} else {
 			const struct spdk_nvme_cmd *cmd = &req->cmd->nvme_cmd;
 			const struct urma_stage_record record = { .v = {
