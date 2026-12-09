@@ -57,6 +57,11 @@ LIST_HEAD(nvmf_urma_import_bucket, nvmf_urma_import_entry);
 /* Modified By Yida(v4): max capsules parsed per poll round. Bounded so JFC
  * completions for in-flight data still get polled promptly on bursts. */
 #define NVMF_URMA_CAPSULE_BATCH 64
+/* Keep connection health and response backpressure out of the JFC hot loop. */
+#define NVMF_URMA_CONTROL_POLL_US 1000
+#define NVMF_URMA_CONTROL_QPAIR_BUDGET 64
+#define NVMF_URMA_RETRY_QPAIR_BUDGET 8
+#define NVMF_URMA_RETRY_REQ_BUDGET 8
 
 struct nvmf_urma_reg_entry {
 	void *va;
@@ -447,6 +452,9 @@ struct nvmf_urma_qpair {
 	TAILQ_HEAD(, nvmf_urma_req) free_reqs;
 	TAILQ_HEAD(, nvmf_urma_req) working_reqs;
 	TAILQ_ENTRY(nvmf_urma_qpair) link;
+	TAILQ_ENTRY(nvmf_urma_qpair) retry_link;
+	bool group_linked;
+	bool retry_queued;
 };
 
 struct nvmf_urma_port {
@@ -458,9 +466,15 @@ struct nvmf_urma_port {
 struct nvmf_urma_poll_group {
 	struct spdk_nvmf_transport_poll_group group;
 	TAILQ_HEAD(, nvmf_urma_qpair) qpairs;
+	TAILQ_HEAD(, nvmf_urma_qpair) retry_qpairs;
+	struct spdk_poller *control_poller;
+	uint32_t qpair_count;
+	uint32_t retry_qpair_count;
 	uint32_t worker_index;
 	TAILQ_ENTRY(nvmf_urma_poll_group) link;
 };
+
+static int nvmf_urma_control_poll(void *arg);
 
 struct nvmf_urma_pool_region {
 	struct spdk_nvme_urma_memory_region *region;
@@ -1493,6 +1507,10 @@ nvmf_urma_create(struct spdk_nvmf_transport_opts *opts)
 		free(transport);
 		return NULL;
 	}
+	SPDK_NOTICELOG("URMA_FAST_POLL_V1 control_period_us=%u control_qpairs=%u "
+		       "retry_qpairs=%u retry_requests=%u\n",
+		       NVMF_URMA_CONTROL_POLL_US, NVMF_URMA_CONTROL_QPAIR_BUDGET,
+		       NVMF_URMA_RETRY_QPAIR_BUDGET, NVMF_URMA_RETRY_REQ_BUDGET);
 	spdk_urma_opts_init(&transport->urma_opts);
 	json_opts.active_port = transport->urma_opts.active_port;
 	json_opts.eid_index = transport->urma_opts.eid_index;
@@ -1766,6 +1784,15 @@ nvmf_urma_poll_group_create(struct spdk_nvmf_transport *base, struct spdk_nvmf_p
 	ugroup->group.transport = base;
 	ugroup->group.group = group;
 	TAILQ_INIT(&ugroup->qpairs);
+	TAILQ_INIT(&ugroup->retry_qpairs);
+	if (transport->urma_opts.capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
+		ugroup->control_poller = SPDK_POLLER_REGISTER(nvmf_urma_control_poll, ugroup,
+							    NVMF_URMA_CONTROL_POLL_US);
+		if (ugroup->control_poller == NULL) {
+			free(ugroup);
+			return NULL;
+		}
+	}
 	ugroup->worker_index = transport->next_worker_index++;
 	transport->worker_count++;
 	TAILQ_INSERT_TAIL(&transport->poll_groups, ugroup, link);
@@ -1780,6 +1807,9 @@ nvmf_urma_poll_group_destroy(struct spdk_nvmf_transport_poll_group *base)
 							 struct nvmf_urma_transport, transport);
 	struct nvmf_urma_poll_group *it;
 
+	assert(TAILQ_EMPTY(&group->qpairs));
+	assert(TAILQ_EMPTY(&group->retry_qpairs));
+	spdk_poller_unregister(&group->control_poller);
 	TAILQ_REMOVE(&transport->poll_groups, group, link);
 	assert(transport->worker_count > 0);
 	transport->worker_count--;
@@ -1826,6 +1856,8 @@ nvmf_urma_poll_group_add(struct spdk_nvmf_transport_poll_group *base, struct spd
 		return rc;
 	}
 	TAILQ_INSERT_TAIL(&group->qpairs, uqpair, link);
+	uqpair->group_linked = true;
+	group->qpair_count++;
 	if (spdk_urma_diag_enabled()) {
 		SPDK_NOTICELOG("URMA_DIAG role=target stage=rx_ready owner=%p peer=%s service=%s "
 			       "qid=%u recv_count=%u tx_count=%u\n", uqpair, uqpair->peer_addr,
@@ -1835,12 +1867,61 @@ nvmf_urma_poll_group_add(struct spdk_nvmf_transport_poll_group *base, struct spd
 	return 0;
 }
 
+/* A detached/draining qpair retains group for buffer release, but must not
+ * enqueue work on that group's live scheduling lists. All updates are owner-local. */
+static void
+nvmf_urma_response_retry_update(struct nvmf_urma_qpair *uqpair)
+{
+	struct nvmf_urma_poll_group *group = uqpair->group;
+	bool pending = uqpair->group_linked && uqpair->pending_responses != 0;
+
+	if (pending && !uqpair->retry_queued) {
+		TAILQ_INSERT_TAIL(&group->retry_qpairs, uqpair, retry_link);
+		uqpair->retry_queued = true;
+		group->retry_qpair_count++;
+	} else if (!pending && uqpair->retry_queued) {
+		TAILQ_REMOVE(&group->retry_qpairs, uqpair, retry_link);
+		uqpair->retry_queued = false;
+		assert(group->retry_qpair_count > 0);
+		group->retry_qpair_count--;
+	}
+}
+
+static void
+nvmf_urma_response_wait_begin(struct nvmf_urma_req *ureq)
+{
+	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(ureq->req.qpair);
+
+	if (ureq->state != NVMF_URMA_REQ_WAIT_TX) {
+		ureq->state = NVMF_URMA_REQ_WAIT_TX;
+		uqpair->pending_responses++;
+		nvmf_urma_response_retry_update(uqpair);
+	}
+}
+
+static void
+nvmf_urma_response_wait_end(struct nvmf_urma_req *ureq)
+{
+	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(ureq->req.qpair);
+
+	if (ureq->state == NVMF_URMA_REQ_WAIT_TX) {
+		assert(uqpair->pending_responses > 0);
+		uqpair->pending_responses--;
+		ureq->state = NVMF_URMA_REQ_EXECUTING;
+		nvmf_urma_response_retry_update(uqpair);
+	}
+}
+
 static int
 nvmf_urma_poll_group_remove(struct spdk_nvmf_transport_poll_group *base, struct spdk_nvmf_qpair *qpair)
 {
 	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(qpair);
-	if (uqpair->group != NULL) {
+	if (uqpair->group_linked) {
 		TAILQ_REMOVE(&uqpair->group->qpairs, uqpair, link);
+		uqpair->group_linked = false;
+		assert(uqpair->group->qpair_count > 0);
+		uqpair->group->qpair_count--;
+		nvmf_urma_response_retry_update(uqpair);
 	}
 	return 0;
 }
@@ -1897,8 +1978,7 @@ nvmf_urma_unimport_transient(struct nvmf_urma_req *ureq)
 		if (ureq->state != NVMF_URMA_REQ_WAIT_TX) {
 			SPDK_ERRLOG("URMA transient segment unimport failed; retrying: "
 				    "qid=%u cid=%u\n", uqpair->qpair.qid, ureq->cmd.nvme_cmd.cid);
-			ureq->state = NVMF_URMA_REQ_WAIT_TX;
-			uqpair->pending_responses++;
+			nvmf_urma_response_wait_begin(ureq);
 		}
 		return false;
 	}
@@ -1977,8 +2057,7 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 				/* A response may reach the peer before our SEND CR is
 				 * polled. Hold this request and retry after TX completions. */
 				if (ureq->state != NVMF_URMA_REQ_WAIT_TX) {
-					ureq->state = NVMF_URMA_REQ_WAIT_TX;
-					uqpair->pending_responses++;
+					nvmf_urma_response_wait_begin(ureq);
 				}
 				return 0;
 			}
@@ -1990,11 +2069,7 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 			sge.addr = (uint64_t)&slot->frame;
 			sge.tseg = spdk_urma_memory_region_get_tseg(uqpair->capsule_tx_region);
 		}
-		if (ureq->state == NVMF_URMA_REQ_WAIT_TX) {
-			assert(uqpair->pending_responses > 0);
-			uqpair->pending_responses--;
-			ureq->state = NVMF_URMA_REQ_EXECUTING;
-		}
+		nvmf_urma_response_wait_end(ureq);
 		wr.opcode = URMA_OPC_SEND;
 		wr.flag.bs.complete_enable = 1;
 		wr.flag.bs.inline_flag = slot == NULL;
@@ -2023,11 +2098,7 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 	} else {
 		uint8_t msg[sizeof(hdr) + sizeof(rsp)];
 
-		if (ureq->state == NVMF_URMA_REQ_WAIT_TX) {
-			assert(uqpair->pending_responses > 0);
-			uqpair->pending_responses--;
-			ureq->state = NVMF_URMA_REQ_EXECUTING;
-		}
+		nvmf_urma_response_wait_end(ureq);
 		memcpy(msg, &hdr, sizeof(hdr));
 		memcpy(msg + sizeof(hdr), &rsp, sizeof(rsp));
 		rc = nvmf_urma_write_full(uqpair->fd, msg, sizeof(msg));
@@ -2101,7 +2172,7 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 }
 
 static int
-nvmf_urma_retry_responses(struct nvmf_urma_qpair *uqpair)
+nvmf_urma_retry_responses_limit(struct nvmf_urma_qpair *uqpair, uint32_t budget)
 {
 	struct nvmf_urma_req *ureq, *tmp;
 	uint32_t before = uqpair->pending_responses;
@@ -2115,6 +2186,10 @@ nvmf_urma_retry_responses(struct nvmf_urma_qpair *uqpair)
 		if (ureq->state != NVMF_URMA_REQ_WAIT_TX) {
 			continue;
 		}
+		if (budget == 0) {
+			break;
+		}
+		budget--;
 		if (spdk_urma_lifetime_is_closing(&uqpair->lifetime)) {
 			nvmf_urma_release_req(ureq);
 			continue;
@@ -2128,6 +2203,37 @@ nvmf_urma_retry_responses(struct nvmf_urma_qpair *uqpair)
 		}
 	}
 	return (int)(before - uqpair->pending_responses);
+}
+
+static int
+nvmf_urma_retry_responses(struct nvmf_urma_qpair *uqpair)
+{
+	/* Teardown must drain every pending response, independent of live budgets. */
+	return nvmf_urma_retry_responses_limit(uqpair, UINT32_MAX);
+}
+
+static int
+nvmf_urma_poll_retry_responses(struct nvmf_urma_poll_group *group)
+{
+	uint32_t count = spdk_min(group->retry_qpair_count, NVMF_URMA_RETRY_QPAIR_BUDGET);
+	int total = 0;
+
+	while (count-- && !TAILQ_EMPTY(&group->retry_qpairs)) {
+		struct nvmf_urma_qpair *uqpair = TAILQ_FIRST(&group->retry_qpairs);
+		int rc;
+
+		/* Rotate before callbacks: a retry can remove this entry or disconnect. */
+		TAILQ_REMOVE(&group->retry_qpairs, uqpair, retry_link);
+		TAILQ_INSERT_TAIL(&group->retry_qpairs, uqpair, retry_link);
+		rc = nvmf_urma_retry_responses_limit(uqpair, NVMF_URMA_RETRY_REQ_BUDGET);
+		if (rc < 0) {
+			nvmf_urma_disconnect_qpair(uqpair);
+			total++;
+			continue;
+		}
+		total += rc;
+	}
+	return total;
 }
 
 /* Modified By Yida(v7): 远端段 import 缓存默认开启；SPDK_URMA_IMPORT_CACHE=0
@@ -2603,6 +2709,50 @@ nvmf_urma_check_lifetime_socket(struct nvmf_urma_qpair *uqpair)
 		return 0;
 	}
 	return -errno;
+}
+
+/* Connection health is control work. A bounded rotating scan prevents idle
+ * connections from adding one recv syscall each to every DATA/CQ poll. */
+static int
+nvmf_urma_control_poll(void *arg)
+{
+	struct nvmf_urma_poll_group *group = arg;
+	uint32_t count = spdk_min(group->qpair_count, NVMF_URMA_CONTROL_QPAIR_BUDGET);
+	int total = 0;
+
+	while (count-- && !TAILQ_EMPTY(&group->qpairs)) {
+		struct nvmf_urma_qpair *uqpair = TAILQ_FIRST(&group->qpairs);
+		int rc;
+
+		TAILQ_REMOVE(&group->qpairs, uqpair, link);
+		TAILQ_INSERT_TAIL(&group->qpairs, uqpair, link);
+		if (uqpair->capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
+			continue;
+		}
+		if (uqpair->hs_state == NVMF_URMA_HS_SEND_RSP) {
+			rc = nvmf_urma_handshake_progress(uqpair);
+			if (rc == -EAGAIN && spdk_get_ticks() < uqpair->hs_deadline_tsc) {
+				continue;
+			}
+			free(uqpair->hs_local_data);
+			uqpair->hs_local_data = NULL;
+			if (rc != 0) {
+				nvmf_urma_disconnect_qpair(uqpair);
+				total++;
+				continue;
+			}
+			total++;
+		}
+		rc = nvmf_urma_check_lifetime_socket(uqpair);
+		if (rc < 0) {
+			SPDK_ERRLOG("URMA_DIAG role=target stage=socket_close qid=%u rc=%d\n",
+				    uqpair->qpair.qid, rc);
+			/* Disconnect may synchronously unlink and free uqpair. */
+			nvmf_urma_disconnect_qpair(uqpair);
+			total++;
+		}
+	}
+	return total ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
 
 static int
@@ -3110,44 +3260,12 @@ nvmf_urma_poll_group_poll(struct spdk_nvmf_transport_poll_group *base)
 		}
 	}
 
+	total += nvmf_urma_poll_retry_responses(group);
+	if (transport->urma_opts.capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
+		return hard_err != 0 ? hard_err : total;
+	}
+
 	TAILQ_FOREACH_SAFE(uqpair, &group->qpairs, link, tmp) {
-		int retried = nvmf_urma_retry_responses(uqpair);
-
-		if (retried < 0) {
-			nvmf_urma_disconnect_qpair(uqpair);
-			total++;
-			continue;
-		}
-		total += retried;
-		if (uqpair->capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
-			int rc;
-
-			if (uqpair->hs_state == NVMF_URMA_HS_SEND_RSP) {
-				rc = nvmf_urma_handshake_progress(uqpair);
-				if (rc == -EAGAIN && spdk_get_ticks() < uqpair->hs_deadline_tsc) {
-					continue;
-				}
-				free(uqpair->hs_local_data);
-				uqpair->hs_local_data = NULL;
-				if (rc != 0) {
-					nvmf_urma_disconnect_qpair(uqpair);
-					total++;
-					continue;
-				}
-				total++;
-			}
-			rc = nvmf_urma_check_lifetime_socket(uqpair);
-
-			if (rc < 0) {
-				SPDK_ERRLOG("URMA_DIAG role=target stage=socket_close qid=%u rc=%d\n",
-					      uqpair->qpair.qid, rc);
-				/* spdk_nvmf_qpair_disconnect() may synchronously remove and free
-				 * this qpair, so do not access uqpair after this call. */
-				nvmf_urma_disconnect_qpair(uqpair);
-				total++;
-			}
-			continue;
-		}
 		/* Modified By Yida(v4): drain every fully-arrived capsule instead of
 		 * one per poll round — bursty submitters used to back up one capsule
 		 * per round in the rcvbuf. Capped at NVMF_URMA_CAPSULE_BATCH so JFC
@@ -3188,10 +3306,7 @@ nvmf_urma_release_req(struct nvmf_urma_req *ureq)
 				  (uintptr_t)req, stage->trace_seq, stage->flags);
 	}
 
-	if (ureq->state == NVMF_URMA_REQ_WAIT_TX) {
-		assert(uqpair->pending_responses > 0);
-		uqpair->pending_responses--;
-	}
+	nvmf_urma_response_wait_end(ureq);
 
 	/* Log after data completion, outside this request's measured bdev/data path.
 	 * These durations include SPDK scheduling; they are not pure SSD service time. */
@@ -3290,10 +3405,6 @@ nvmf_urma_release_req(struct nvmf_urma_req *ureq)
 					       &uqpair->transport->transport);
 	}
 	ureq->req.iovcnt = 0;
-	if (ureq->state == NVMF_URMA_REQ_WAIT_TX) {
-		assert(uqpair->pending_responses > 0);
-		uqpair->pending_responses--;
-	}
 	ureq->state = NVMF_URMA_REQ_FREE;
 	TAILQ_REMOVE(&uqpair->working_reqs, ureq, link);
 	TAILQ_INSERT_TAIL(&uqpair->free_reqs, ureq, link);

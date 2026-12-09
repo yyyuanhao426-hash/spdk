@@ -222,8 +222,15 @@ struct nvmf_urma_rsp_tx_slot {
 	bool busy;
 	struct spdk_urma_capsule_rsp_frame frame;
 };
+struct nvmf_urma_qpair;
+struct nvmf_urma_poll_group {
+	uint32_t worker_index, retry_qpair_count;
+	TAILQ_HEAD(, nvmf_urma_qpair) retry_qpairs;
+};
 struct nvmf_urma_qpair {
-	struct { uint32_t worker_index; } *group;
+	struct nvmf_urma_poll_group *group;
+	bool group_linked, retry_queued;
+	TAILQ_ENTRY(nvmf_urma_qpair) retry_link;
 	struct spdk_thread *thread;
 	char peer_addr[64], service[16];
 	int fd;
@@ -317,16 +324,13 @@ nvmf_urma_handle_capsule(struct nvmf_urma_qpair *q, const struct spdk_urma_msg_h
 static void nvmf_urma_disconnect_qpair(struct nvmf_urma_qpair *q) { disconnect_count++; }
 static int nvmf_urma_send_response(struct nvmf_urma_req *r);
 static bool nvmf_urma_unimport_transient(struct nvmf_urma_req *r);
+static void nvmf_urma_response_wait_end(struct nvmf_urma_req *r);
 static void nvmf_urma_release_req(struct nvmf_urma_req *r) {
 	if (!nvmf_urma_unimport_transient(r)) {
 		return;
 	}
 	response_releases++;
-	if (r->state == NVMF_URMA_REQ_WAIT_TX) {
-		struct nvmf_urma_qpair *q = r->req.qpair;
-		assert(q->pending_responses > 0);
-		q->pending_responses--;
-	}
+	nvmf_urma_response_wait_end(r);
 	if (r->link.tqe_prev != NULL) {
 		TAILQ_REMOVE(&((struct nvmf_urma_qpair *)r->req.qpair)->working_reqs, r, link);
 		r->link.tqe_prev = NULL;
@@ -837,6 +841,10 @@ response_test(void)
 	struct nvmf_urma_qpair q = {.device = &device, .jfrs = jfrs,
 		.jettys = jettys, .target_jettys = peers, .jetty_count = 1,
 		.capsule_transport = SPDK_URMA_CAPSULE_TRANSPORT_URMA, .resource_count = 2};
+	struct nvmf_urma_poll_group group = {};
+	TAILQ_INIT(&group.retry_qpairs);
+	q.group = &group;
+	q.group_linked = true;
 	q.qpair.sq_head_max = 1;
 	q.capsule_rx_width = 1;
 	q.capsule_tx_cqe = (struct nvmf_urma_cqe_ctx){NVMF_URMA_CQE_CAPSULE_TX, &q};
@@ -860,6 +868,7 @@ response_test(void)
 	assert(request.remote_seg != NULL && response_releases == released);
 	assert(send_posts == before_send && unimports == before_unimport);
 	assert(request.state == NVMF_URMA_REQ_WAIT_TX && q.pending_responses == 1);
+	assert(q.retry_queued && group.retry_qpair_count == 1);
 	fail_unimport = false;
 	check_unimport_before_send = true;
 	expected_unimports = before_unimport + 1;
@@ -901,6 +910,7 @@ response_test(void)
 	fn(pending_msg_arg);
 	assert(spdk_urma_lifetime_refs(&q.lifetime) == 1);
 	assert(nvmf_urma_retry_responses(&q) == 1 && q.pending_responses == 0);
+	assert(!q.retry_queued && group.retry_qpair_count == 0);
 	assert(response_releases == released + 3 && last_user_ctx == second_ctx);
 	assert(((struct spdk_urma_capsule_rsp_frame *)first_addr)->capsule.cpl.cid == 17);
 	assert(((struct spdk_urma_capsule_rsp_frame *)last_send_addr)->capsule.cpl.cid == 19);
@@ -926,6 +936,7 @@ response_test(void)
 	assert(!nvmf_urma_qpair_drained(&q));
 	fail_unimport = false;
 	assert(nvmf_urma_retry_responses(&q) == 1 && q.pending_responses == 0);
+	assert(!q.retry_queued && group.retry_qpair_count == 0);
 	assert(TAILQ_EMPTY(&q.working_reqs) && !nvmf_urma_qpair_drained(&q));
 	cr.status = URMA_CR_WR_FLUSH_ERR;
 	cr.user_ctx = second_ctx;
@@ -973,6 +984,7 @@ response_test(void)
 	fail_unimport = false;
 	before_unimport = unimports;
 	assert(nvmf_urma_retry_responses(&q) == 1 && q.pending_responses == 0);
+	assert(!q.retry_queued && group.retry_qpair_count == 0);
 	assert(request.remote_seg == NULL && unimports == before_unimport + 1);
 	assert(recv(fds[1], &frame, sizeof(frame), MSG_WAITALL) == sizeof(frame));
 	assert(frame.hdr.magic == SPDK_URMA_WIRE_MAGIC && frame.hdr.qid == 3);
