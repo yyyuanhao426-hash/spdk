@@ -60,6 +60,7 @@
 #                （上次运行失败/中断后的补救）
 #   -y           跳过交互确认（配合 -d 用于自动化）
 # 环境变量：
+#   NOF_NVME_DELAY_CMD_SUBMIT=1 保留 NVMe 提交批处理；0 立即敲 SQ doorbell
 #   NOF_HUGEPAGES_MODE=verify 只校验 2 MiB 池（Kubernetes 使用，默认 allocate）
 #   NOF_SKIP_VFIO_RESTORE=1 跳过自动恢复其他实例的 VFIO NVMe 盘；-r 仍可手动恢复
 #   NOF_TARGET_NQN / NOF_TARGET_PORT / NOF_TARGET_SUBSYS_SN 定义导出身份
@@ -152,6 +153,14 @@ info() { echo "[INFO] $*"; }
 ok()   { echo "[ OK ] $*"; }
 warn() { echo "[WARN] $*"; }
 abort() { echo "[ABORT] $*" >&2; exit 1; }
+validate_nvme_submission() {
+    case "${NOF_NVME_DELAY_CMD_SUBMIT:-1}" in
+        0|1) return 0 ;;
+        *) echo 'NOF_NVME_DELAY_CMD_SUBMIT must be 0 or 1' >&2; return 1 ;;
+    esac
+}
+validate_nvme_submission || exit 1
+
 confirm() {
     [ "$ASSUME_YES" = 1 ] && return 0
     local a
@@ -780,6 +789,22 @@ run_rpc() {
     fi
 }
 
+configure_nvme_submission() {
+    validate_nvme_submission || return 1
+    info "NVMe delay_cmd_submit=${NOF_NVME_DELAY_CMD_SUBMIT:-1} (before controller attachment)"
+    # Send only this field. The general CLI supplies defaults for unrelated
+    # boolean options, which must not reset an independent Flush/cache policy.
+    PYTHONPATH="$SPDK_DIR/python${PYTHONPATH:+:$PYTHONPATH}" python3 - \
+        "$RPC_SOCKET" "${NOF_NVME_DELAY_CMD_SUBMIT:-1}" <<'PY_NVME_OPTIONS'
+import sys
+from spdk.rpc.client import JSONRPCClient
+with JSONRPCClient(sys.argv[1]) as client:
+    result = client.call("bdev_nvme_set_options", {"delay_cmd_submit": sys.argv[2] == "1"})
+    if result is not True:
+        raise SystemExit("NVMe submission option was not accepted")
+PY_NVME_OPTIONS
+}
+
 add_nof_namespace() {
     local base_bdev="$1" nsid="$2" export_bdev="$1"
     local cache_args=()
@@ -817,6 +842,9 @@ add_nof_namespace() {
     fi
     run_rpc nvmf_subsystem_add_ns "$NQN" "$export_bdev" -n "$nsid"
 }
+
+# Select submission policy before any NVMe controller/qpair is created.
+configure_nvme_submission || abort "NVMe submission policy configuration failed"
 
 if [ -n "$IOBUF_SPEC" ]; then
     echo "=== 6) 配置 iobuf 池（startup 窗口） ==="
