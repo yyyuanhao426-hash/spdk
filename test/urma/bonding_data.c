@@ -296,6 +296,7 @@ nvmf_urma_import_cache_enabled(void)
 }
 struct nvmf_urma_cmd_rx_slot {
 	uint64_t polled_tick;
+	uint32_t polled_jfc;
 	struct nvmf_urma_cqe_ctx cqe;
 	struct nvmf_urma_qpair *qpair;
 	struct spdk_urma_capsule_cmd_frame frame;
@@ -357,6 +358,7 @@ struct nvme_urma_cqe_ctx {
 };
 struct nvme_urma_qpair;
 struct nvme_urma_cmd_tx_slot {
+	uint64_t post_start_tick;
 	struct nvme_urma_cqe_ctx cqe;
 	struct nvme_urma_qpair *qpair;
 	bool busy;
@@ -681,6 +683,8 @@ bond_command_test(void)
 		.ofst = offsetof(struct spdk_nvme_registers, vs),
 	};
 	memcpy(&frame.capsule.cmd, &cmd, sizeof(cmd));
+	frame.capsule.trace_flags = SPDK_URMA_STAGE_TRACE_PARENT;
+	frame.capsule.trace_seq = UINT64_C(180000000000000001);
 	strict_registered_send = true;
 	diagnostics[0] = 0;
 	int rc = nvme_urma_send_cmd_capsule(&q, &frame);
@@ -694,6 +698,7 @@ bond_command_test(void)
 	assert(memcmp(last_bytes, (void *)last_send_addr, last_length) == 0);
 	uint64_t tx = last_user_ctx;
 	frame.capsule.cmd.cid = 2;
+	frame.capsule.trace_seq = UINT64_C(180000000000000002);
 	assert(((struct spdk_urma_capsule_cmd_frame *)last_send_addr)->capsule.cmd.cid == 1);
 	assert(nvme_urma_send_cmd_capsule(&q, &frame) == -EAGAIN);
 	struct nvme_urma_qpair poller = {0};
@@ -1087,6 +1092,9 @@ main(void)
 	assert(strstr(recorded, "URMA_CHILD_TARGET cache_path=unknown cache=unknown trace_seq=424242 qid=0 cid=17"));
 	assert(strstr(recorded, "URMA_CHILD_TX trace_seq=424242 qid=0 cid=17"));
 	assert(strstr(recorded, "URMA_CHILD_RXBUF trace_seq=424243"));
+	assert(strstr(recorded, "URMA_CHILD_CMD_POST trace_seq=180000000000000001 qid=0 cid=1"));
+	assert(strstr(recorded, "URMA_CHILD_CMD_TX trace_seq=180000000000000001 qid=0 cid=1"));
+	assert(strstr(recorded, "URMA_CHILD_CMD_TX trace_seq=180000000000000002 qid=0 cid=2"));
 	assert(atomic_load(&g_spdk_diag.enqueued) == atomic_load(&g_spdk_diag.written));
 	fclose(journal);
 	puts("PASS async transport records preserve identity after request reuse and RX repost");

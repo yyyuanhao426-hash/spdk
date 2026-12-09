@@ -1635,6 +1635,31 @@ spdk_urma_device_poll_recv_jfc(struct spdk_urma_device *device, uint32_t index,
 	return rc;
 }
 
+int
+spdk_urma_device_poll_recv_jfc_timed(struct spdk_urma_device *device, uint32_t index,
+		int max_cr, urma_cr_t *cr, spdk_urma_recv_cr_prepare_cb prepare_cb,
+		void *prepare_ctx, struct spdk_urma_jfc_poll_timing *timing)
+{
+	int rc;
+
+	memset(timing, 0, sizeof(*timing));
+	timing->start_tick = spdk_get_ticks();
+	if (index >= device->recv_jfc_count) {
+		timing->end_tick = spdk_get_ticks();
+		return 0;
+	}
+	if (pthread_mutex_trylock(&device->recv_jfc_poll_locks[index]) != 0) {
+		timing->busy = true;
+		timing->end_tick = spdk_get_ticks();
+		return 0;
+	}
+	rc = spdk_urma_device_poll_recv_jfc_locked(device, index, max_cr, cr,
+			prepare_cb, prepare_ctx);
+	timing->end_tick = spdk_get_ticks();
+	pthread_mutex_unlock(&device->recv_jfc_poll_locks[index]);
+	return rc;
+}
+
 void
 spdk_urma_device_lock_recv_jfcs(struct spdk_urma_device *device)
 {

@@ -323,6 +323,7 @@ struct nvmf_urma_cqe_ctx {
 
 struct nvmf_urma_cmd_rx_slot {
 	uint64_t polled_tick;
+	uint32_t polled_jfc;
 	struct nvmf_urma_cqe_ctx cqe;
 	struct nvmf_urma_qpair *qpair;
 	struct spdk_urma_rx_ref rx_ref;
@@ -463,11 +464,18 @@ struct nvmf_urma_port {
 	TAILQ_ENTRY(nvmf_urma_port) link;
 };
 
+struct nvmf_urma_recv_probe {
+	uint64_t previous_end_tick;
+	uint64_t busy_start_tick;
+	uint64_t busy_attempts;
+};
+
 struct nvmf_urma_poll_group {
 	struct spdk_nvmf_transport_poll_group group;
 	TAILQ_HEAD(, nvmf_urma_qpair) qpairs;
 	TAILQ_HEAD(, nvmf_urma_qpair) retry_qpairs;
 	struct spdk_poller *control_poller;
+	struct nvmf_urma_recv_probe *recv_probes;
 	uint32_t qpair_count;
 	uint32_t retry_qpair_count;
 	uint32_t worker_index;
@@ -1511,6 +1519,8 @@ nvmf_urma_create(struct spdk_nvmf_transport_opts *opts)
 		       "retry_qpairs=%u retry_requests=%u\n",
 		       NVMF_URMA_CONTROL_POLL_US, NVMF_URMA_CONTROL_QPAIR_BUDGET,
 		       NVMF_URMA_RETRY_QPAIR_BUDGET, NVMF_URMA_RETRY_REQ_BUDGET);
+	SPDK_NOTICELOG("URMA_TAIL_PROBE_V1 enabled=%u threshold_us=500\n",
+		       spdk_urma_tail_probe_enabled());
 	spdk_urma_opts_init(&transport->urma_opts);
 	json_opts.active_port = transport->urma_opts.active_port;
 	json_opts.eid_index = transport->urma_opts.eid_index;
@@ -1781,6 +1791,14 @@ nvmf_urma_poll_group_create(struct spdk_nvmf_transport *base, struct spdk_nvmf_p
 	if (ugroup == NULL) {
 		return NULL;
 	}
+	if (spdk_urma_tail_probe_enabled()) {
+		ugroup->recv_probes = calloc(transport->device->recv_jfc_count,
+					    sizeof(*ugroup->recv_probes));
+		if (ugroup->recv_probes == NULL) {
+			free(ugroup);
+			return NULL;
+		}
+	}
 	ugroup->group.transport = base;
 	ugroup->group.group = group;
 	TAILQ_INIT(&ugroup->qpairs);
@@ -1789,6 +1807,7 @@ nvmf_urma_poll_group_create(struct spdk_nvmf_transport *base, struct spdk_nvmf_p
 		ugroup->control_poller = SPDK_POLLER_REGISTER(nvmf_urma_control_poll, ugroup,
 							    NVMF_URMA_CONTROL_POLL_US);
 		if (ugroup->control_poller == NULL) {
+			free(ugroup->recv_probes);
 			free(ugroup);
 			return NULL;
 		}
@@ -1817,6 +1836,7 @@ nvmf_urma_poll_group_destroy(struct spdk_nvmf_transport_poll_group *base)
 	TAILQ_FOREACH(it, &transport->poll_groups, link) {
 		it->worker_index = transport->next_worker_index++;
 	}
+	free(group->recv_probes);
 	free(group);
 }
 
@@ -2763,6 +2783,7 @@ nvmf_urma_process_cmd_receive(struct nvmf_urma_cmd_rx_slot *slot,
 	struct spdk_urma_capsule_cmd_frame frame;
 	uint64_t t_parse0 = spdk_get_ticks();
 	uint64_t polled_tick = slot->polled_tick;
+	uint32_t polled_jfc = slot->polled_jfc;
 	int rc;
 
 	if (spdk_unlikely(spdk_urma_lifetime_is_closing(&uqpair->lifetime))) {
@@ -2796,6 +2817,7 @@ nvmf_urma_process_cmd_receive(struct nvmf_urma_cmd_rx_slot *slot,
 			    {"cid", (uint64_t)(frame.capsule.cmd.cid), false},
 			    {"target_rx_tick", (uint64_t)(t_parse0), false},
 			    {"cr_polled_tick", (uint64_t)(polled_tick), false},
+			    {"recv_jfc", (uint64_t)(polled_jfc), false},
 			    {"repost_done_tick", (uint64_t)(spdk_get_ticks()), false},
 			    {"target_hz", (uint64_t)(spdk_get_ticks_hz()), false},
 			};
@@ -3103,7 +3125,6 @@ nvmf_urma_prepare_recv_cr(urma_cr_t *completion, void *ctx_arg)
 	struct nvmf_urma_cqe_ctx *ctx;
 	struct nvmf_urma_cmd_rx_slot *slot;
 
-	(void)ctx_arg;
 	if (spdk_urma_cr_is_fake(completion)) {
 		return true;
 	}
@@ -3118,6 +3139,7 @@ nvmf_urma_prepare_recv_cr(urma_cr_t *completion, void *ctx_arg)
 		return false;
 	}
 	slot->polled_tick = spdk_get_ticks();
+	slot->polled_jfc = ctx_arg ? *(const uint32_t *)ctx_arg : UINT32_MAX;
 	return true;
 }
 
@@ -3175,6 +3197,56 @@ static int
 nvmf_urma_process_completion(const urma_cr_t *completion)
 {
 	return nvmf_urma_process_completion_timed(completion, NULL);
+}
+
+/* Only anomalous intervals are enqueued. This records local software service,
+ * not the time a CR became visible to hardware. The first poll has no gap. */
+static void
+nvmf_urma_record_recv_poll(struct nvmf_urma_poll_group *group, uint32_t jfc,
+		const struct spdk_urma_jfc_poll_timing *timing, int count)
+{
+	struct nvmf_urma_recv_probe *probe = &group->recv_probes[jfc];
+	uint64_t hz = spdk_get_ticks_hz();
+	uint64_t threshold = spdk_max(hz / 2000, 1u);
+	uint64_t previous = probe->previous_end_tick;
+	uint64_t busy_start = probe->busy_start_tick;
+	uint64_t busy_attempts = probe->busy_attempts;
+	bool gap = previous != 0 && timing->start_tick >= previous &&
+		   timing->start_tick - previous >= threshold;
+	bool slow = timing->end_tick >= timing->start_tick &&
+		    timing->end_tick - timing->start_tick >= threshold;
+	bool busy_end = !timing->busy && busy_start != 0 &&
+			timing->end_tick >= busy_start && timing->end_tick - busy_start >= threshold;
+
+	if (timing->busy) {
+		if (probe->busy_start_tick == 0) {
+			probe->busy_start_tick = timing->start_tick;
+		}
+		probe->busy_attempts++;
+	} else {
+		probe->busy_start_tick = 0;
+		probe->busy_attempts = 0;
+	}
+	probe->previous_end_tick = timing->end_tick;
+	if (gap || slow || busy_end) {
+		const struct spdk_diag_field fields[] = {
+			{"pg", group->worker_index, false},
+			{"recv_jfc", jfc, false},
+			{"previous_end_tick", previous, false},
+			{"start_tick", timing->start_tick, false},
+			{"end_tick", timing->end_tick, false},
+			{"busy_start_tick", busy_start, false},
+			{"busy_attempts", busy_attempts, false},
+			{"busy", timing->busy, false},
+			{"gap", gap, false},
+			{"slow", slow, false},
+			{"busy_end", busy_end, false},
+			{"count", (uint64_t)(int64_t)count, true},
+			{"target_hz", hz, false},
+			{"core", spdk_env_get_current_core(), false},
+		};
+		spdk_diag_record("URMA_RECV_POLL", fields, SPDK_COUNTOF(fields), NULL, NULL, NULL, NULL);
+	}
 }
 
 static int
@@ -3243,9 +3315,19 @@ nvmf_urma_poll_group_poll(struct spdk_nvmf_transport_poll_group *base)
 		}
 	}
 	for (uint32_t j = group->worker_index; j < transport->device->recv_jfc_count && hard_err == 0; j += stride) {
-		int count = spdk_urma_device_poll_recv_jfc(transport->device, j,
-				SPDK_COUNTOF(completions), completions,
-				nvmf_urma_prepare_recv_cr, NULL);
+		int count;
+
+		if (group->recv_probes != NULL) {
+			struct spdk_urma_jfc_poll_timing timing;
+			count = spdk_urma_device_poll_recv_jfc_timed(transport->device, j,
+					SPDK_COUNTOF(completions), completions,
+					nvmf_urma_prepare_recv_cr, &j, &timing);
+			nvmf_urma_record_recv_poll(group, j, &timing, count);
+		} else {
+			count = spdk_urma_device_poll_recv_jfc(transport->device, j,
+					SPDK_COUNTOF(completions), completions,
+					nvmf_urma_prepare_recv_cr, &j);
+		}
 		if (count < 0) {
 			hard_err = hard_err != 0 ? hard_err : -EIO;
 			break;
@@ -3520,12 +3602,44 @@ nvmf_urma_qpair_flush(struct nvmf_urma_qpair *uqpair)
 	}
 }
 
+static void
+nvmf_urma_recv_drain_unlock(struct nvmf_urma_qpair *uqpair, uint64_t begin,
+		uint64_t acquired, uint64_t destroy_begin, uint64_t destroy_end)
+{
+	uint64_t end = begin ? spdk_get_ticks() : 0;
+
+	spdk_urma_device_unlock_recv_jfcs(uqpair->device);
+	uint64_t unlock_end = begin ? spdk_get_ticks() : 0;
+	if (begin != 0) {
+		uint64_t hz = spdk_get_ticks_hz();
+		if (unlock_end >= begin && unlock_end - begin >= spdk_max(hz / 2000, 1u)) {
+			const struct spdk_diag_field fields[] = {
+				{"qid", uqpair->qpair.qid, false},
+				{"qpair", (uintptr_t)uqpair, false},
+				{"begin_tick", begin, false},
+				{"acquired_tick", acquired, false},
+				{"destroy_begin_tick", destroy_begin, false},
+				{"destroy_end_tick", destroy_end, false},
+				{"unlock_begin_tick", end, false},
+				{"unlock_end_tick", unlock_end, false},
+				{"recv_jfc_count", uqpair->device->recv_jfc_count, false},
+				{"target_hz", hz, false},
+				{"core", spdk_env_get_current_core(), false},
+			};
+			spdk_diag_record("URMA_RECV_DRAIN", fields, SPDK_COUNTOF(fields), NULL, NULL, NULL, NULL);
+		}
+	}
+}
+
 static bool
 nvmf_urma_qpair_quiesce_receives(struct nvmf_urma_qpair *uqpair)
 {
 	urma_cr_t completions[64];
 	uint32_t polled = 0;
 	uint64_t posted = 0;
+	bool probe = spdk_urma_tail_probe_enabled();
+	bool destroyed;
+	uint64_t begin = 0, acquired = 0, destroy_begin = 0, destroy_end = 0;
 
 	if (uqpair->capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_URMA ||
 	    uqpair->device == NULL || uqpair->capsule_rx_slots == NULL) {
@@ -3535,16 +3649,18 @@ nvmf_urma_qpair_quiesce_receives(struct nvmf_urma_qpair *uqpair)
 	for (;;) {
 		int count = 0;
 
+		begin = probe ? spdk_get_ticks() : 0;
 		spdk_urma_device_lock_recv_jfcs(uqpair->device);
+		acquired = probe ? spdk_get_ticks() : 0;
 		for (uint32_t i = 0; i < uqpair->device->recv_jfc_count && count == 0; i++) {
 			count = spdk_urma_device_poll_recv_jfc_locked(uqpair->device, i,
 					SPDK_COUNTOF(completions), completions,
-					nvmf_urma_prepare_recv_cr, NULL);
+					nvmf_urma_prepare_recv_cr, &i);
 		}
 		if (count == 0) {
 			break;
 		}
-		spdk_urma_device_unlock_recv_jfcs(uqpair->device);
+		nvmf_urma_recv_drain_unlock(uqpair, begin, acquired, destroy_begin, destroy_end);
 		for (int i = 0; i < count; i++) {
 			(void)nvmf_urma_process_completion(&completions[i]);
 		}
@@ -3559,19 +3675,22 @@ nvmf_urma_qpair_quiesce_receives(struct nvmf_urma_qpair *uqpair)
 	}
 	if (!TAILQ_EMPTY(&uqpair->working_reqs) ||
 	    spdk_urma_lifetime_refs(&uqpair->lifetime) != posted) {
-		spdk_urma_device_unlock_recv_jfcs(uqpair->device);
+		nvmf_urma_recv_drain_unlock(uqpair, begin, acquired, destroy_begin, destroy_end);
 		return false;
 	}
 
-	if (!nvmf_urma_qpair_destroy_endpoints(uqpair)) {
-		spdk_urma_device_unlock_recv_jfcs(uqpair->device);
+	destroy_begin = probe ? spdk_get_ticks() : 0;
+	destroyed = nvmf_urma_qpair_destroy_endpoints(uqpair);
+	destroy_end = probe ? spdk_get_ticks() : 0;
+	if (!destroyed) {
+		nvmf_urma_recv_drain_unlock(uqpair, begin, acquired, destroy_begin, destroy_end);
 		return false;
 	}
 	for (uint32_t i = 0; i < uqpair->capsule_rx_count; i++) {
 		(void)spdk_urma_rx_ref_retire(&uqpair->capsule_rx_slots[i].rx_ref,
 					      &uqpair->lifetime);
 	}
-	spdk_urma_device_unlock_recv_jfcs(uqpair->device);
+	nvmf_urma_recv_drain_unlock(uqpair, begin, acquired, destroy_begin, destroy_end);
 	return nvmf_urma_qpair_drained(uqpair);
 }
 

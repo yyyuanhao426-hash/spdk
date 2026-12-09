@@ -60,6 +60,7 @@ struct nvmf_urma_qpair {
 	void *hs_local_data;
 };
 struct nvmf_urma_poll_group {
+	void *recv_probes;
 	struct spdk_nvmf_transport_poll_group group;
 	TAILQ_HEAD(, nvmf_urma_qpair) qpairs;
 	TAILQ_HEAD(, nvmf_urma_qpair) retry_qpairs;
@@ -150,6 +151,13 @@ static int spdk_urma_device_poll_recv_jfc(struct spdk_urma_device *d, unsigned j
 	recv_calls++;
 	return poll_crs(&recv_batch, cr);
 }
+#define nvmf_urma_record_recv_poll(...) ((void)0)
+static int spdk_urma_device_poll_recv_jfc_timed(struct spdk_urma_device *d, unsigned j,
+	int n, urma_cr_t *cr, void *cb, void *ctx, void *timing)
+{
+	return spdk_urma_device_poll_recv_jfc(d, j, n, cr, cb, ctx);
+}
+struct spdk_urma_jfc_poll_timing { uint64_t start_tick, end_tick; bool busy; };
 static int nvmf_urma_process_completion_timed(const urma_cr_t *cr,
 					      const struct spdk_urma_completion_timing *t)
 {

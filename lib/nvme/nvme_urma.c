@@ -271,6 +271,7 @@ struct nvme_urma_rsp_rx_slot {
 /* A non-inline command owns its slot until the SEND completion, which can
  * arrive after the NVMe response. Never tie this lifetime to CID reuse. */
 struct nvme_urma_cmd_tx_slot {
+	uint64_t post_start_tick;
 	struct nvme_urma_cqe_ctx cqe;
 	struct nvme_urma_qpair *qpair;
 	bool busy;
@@ -960,6 +961,8 @@ nvme_urma_send_cmd_capsule(struct nvme_urma_qpair *uqpair,
 	urma_jfs_wr_t wr = {}, *bad_wr = NULL;
 	urma_status_t status;
 	uint32_t jetty_index = nvme_urma_next_jetty(uqpair);
+	uint64_t post_start_tick = 0;
+	bool trace = (frame->capsule.trace_flags & SPDK_URMA_STAGE_TRACE_PARENT) != 0;
 
 	if (spdk_urma_validate_cmd(&frame->hdr, &frame->capsule) != 0) {
 		return -EPROTO;
@@ -1005,7 +1008,30 @@ nvme_urma_send_cmd_capsule(struct nvme_urma_qpair *uqpair,
 		}
 		return -ESHUTDOWN;
 	}
+	if (trace) {
+		post_start_tick = spdk_get_ticks();
+	}
+	if (slot != NULL) {
+		slot->post_start_tick = post_start_tick;
+	}
 	status = urma_post_jetty_send_wr(uqpair->jettys[jetty_index], &wr, &bad_wr);
+	if (trace) {
+		/* A SEND CR can release/reuse slot before post returns. Use the caller's
+		 * frame here and do not write slot after publishing the WR. */
+		const struct spdk_diag_field fields[] = {
+			{"trace_seq", frame->capsule.trace_seq, false},
+			{"qid", uqpair->qpair.id, false},
+			{"cid", frame->capsule.cmd.cid, false},
+			{"post_start_tick", post_start_tick, false},
+			{"post_end_tick", spdk_get_ticks(), false},
+			{"initiator_hz", spdk_get_ticks_hz(), false},
+			{"jetty", jetty_index, false},
+			{"send_jfc", uqpair->send_jfc_index, false},
+			{"registered", slot != NULL, false},
+			{"status", status, false},
+		};
+		spdk_diag_record("URMA_CHILD_CMD_POST", fields, SPDK_COUNTOF(fields), NULL, NULL, NULL, NULL);
+	}
 	if (status != URMA_SUCCESS) {
 		spdk_urma_lifetime_put(&uqpair->lifetime);
 		if (slot != NULL) {
@@ -1653,6 +1679,23 @@ nvme_urma_process_capsule_cr_inner(struct nvme_urma_qpair *poller, const urma_cr
 	if (ctx->type == NVME_URMA_CQE_BUFFERED_TX) {
 		struct nvme_urma_cmd_tx_slot *slot = ctx->owner;
 
+		if (slot->post_start_tick != 0) {
+			const struct spdk_diag_field fields[] = {
+				{"trace_seq", slot->frame.capsule.trace_seq, false},
+				{"qid", owner->qpair.id, false},
+				{"cid", slot->frame.capsule.cmd.cid, false},
+				{"post_start_tick", slot->post_start_tick, false},
+				{"cr_polled_tick", batch_tick, false},
+				{"handler_tick", t_compl0, false},
+				{"initiator_hz", spdk_get_ticks_hz(), false},
+				{"send_jfc", owner->send_jfc_index, false},
+				{"status", cr->status, false},
+				{"s_r", cr->flag.bs.s_r, false},
+			};
+			/* Snapshot before releasing storage: response/CID reuse is unrelated
+			 * to this SEND's lifetime. Error/flush CRs retain their status. */
+			spdk_diag_record("URMA_CHILD_CMD_TX", fields, SPDK_COUNTOF(fields), NULL, NULL, NULL, NULL);
+		}
 		__atomic_store_n(&slot->busy, false, __ATOMIC_RELEASE);
 	}
 	if (cr->status != URMA_CR_SUCCESS) {

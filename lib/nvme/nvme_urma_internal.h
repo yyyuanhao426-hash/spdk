@@ -56,6 +56,18 @@ spdk_urma_diag_enabled(void)
 	((opc) == SPDK_NVME_OPC_FABRIC ? \
 	 ((const struct spdk_nvmf_capsule_cmd *)(cmd))->fctype : 0)
 
+/* Process-start diagnostic switch. No synchronous output in the hot path. */
+static inline bool
+spdk_urma_tail_probe_enabled(void)
+{
+	static _Thread_local int enabled = -1;
+	if (enabled < 0) {
+		const char *v = getenv("SPDK_URMA_TAIL_PROBE");
+		enabled = v != NULL && strcmp(v, "1") == 0;
+	}
+	return enabled;
+}
+
 enum spdk_urma_capsule_transport {
 	SPDK_URMA_CAPSULE_TRANSPORT_TCP = 0,
 	SPDK_URMA_CAPSULE_TRANSPORT_URMA = 1,
@@ -316,6 +328,10 @@ int spdk_urma_device_poll_send_jfc_timed(struct spdk_urma_device *device, uint32
 int spdk_urma_device_poll_recv_jfc(struct spdk_urma_device *device, uint32_t index,
 				   int max_cr, urma_cr_t *cr,
 				   spdk_urma_recv_cr_prepare_cb prepare_cb, void *prepare_ctx);
+/* start_tick precedes trylock; busy distinguishes an unpolled CQ from an empty CQ. */
+int spdk_urma_device_poll_recv_jfc_timed(struct spdk_urma_device *device, uint32_t index,
+		int max_cr, urma_cr_t *cr, spdk_urma_recv_cr_prepare_cb prepare_cb,
+		void *prepare_ctx, struct spdk_urma_jfc_poll_timing *timing);
 int spdk_urma_device_poll_recv_jfc_locked(struct spdk_urma_device *device, uint32_t index,
 					  int max_cr, urma_cr_t *cr,
 					  spdk_urma_recv_cr_prepare_cb prepare_cb, void *prepare_ctx);
