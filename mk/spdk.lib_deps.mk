@@ -37,6 +37,7 @@ endif
 DEPDIRS-conf := log util
 DEPDIRS-json := log util
 DEPDIRS-rdma_cm :=
+DEPDIRS-urma_rel := log util
 DEPDIRS-rdma_utils := dma log util rdma_cm
 DEPDIRS-rdma_provider := log util rdma_utils rdma_cm
 ifeq ($(CONFIG_RDMA_PROV),mlx5_dv)
@@ -51,6 +52,9 @@ DEPDIRS-nvme += vfio_user
 endif
 ifeq ($(CONFIG_RDMA),y)
 DEPDIRS-nvme += rdma_provider rdma_utils rdma_cm
+endif
+ifeq ($(CONFIG_URMA_RELIABILITY),y)
+DEPDIRS-nvme += urma_rel
 endif
 
 DEPDIRS-blob := log util thread dma trace
@@ -79,6 +83,9 @@ endif
 DEPDIRS-nvmf := accel log sock util nvme thread $(JSON_LIBS) trace bdev keyring
 ifeq ($(CONFIG_RDMA),y)
 DEPDIRS-nvmf += rdma_provider rdma_utils rdma_cm
+endif
+ifeq ($(CONFIG_URMA_RELIABILITY),y)
+DEPDIRS-nvmf += urma_rel
 endif
 ifeq ($(CONFIG_RDMA_PROV),mlx5_dv)
 DEPDIRS-mlx5 = log rdma_utils util rdma_cm

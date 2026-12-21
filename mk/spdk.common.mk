@@ -279,6 +279,12 @@ SYS_LIBS += -L$(CONFIG_URMA_DIR)/lib64 -L$(CONFIG_URMA_DIR)/lib \
 	-L$(CONFIG_URMA_DIR)/build/lib
 endif
 SYS_LIBS += -lurma
+ifeq ($(CONFIG_URMA_RELIABILITY),y)
+ifneq ($(strip $(CONFIG_URMA_RELIABILITY_DIR)),)
+SYS_LIBS += -L$(CONFIG_URMA_RELIABILITY_DIR)/lib -L$(CONFIG_URMA_RELIABILITY_DIR)/lib64
+endif
+SYS_LIBS += -lub_reliability_device -lub_reliability_portable -lstdc++ -lpthread
+endif
 endif
 
 ifeq ($(CONFIG_VTUNE),y)

@@ -157,6 +157,134 @@ spdk_urma_hello_data_length(const struct spdk_urma_endpoint_desc *desc, uint32_t
 }
 
 int
+spdk_urma_hello_reliable_length(const struct spdk_urma_endpoint_desc *desc,
+				uint32_t frame_length, size_t *rjetty_length,
+				size_t *rel_length)
+{
+	size_t total = 0;
+
+	if (desc->jetty_count == 0 || desc->jetty_count > SPDK_URMA_MAX_JETTY_PER_EP ||
+	    rjetty_length == NULL || rel_length == NULL) {
+		return -EPROTO;
+	}
+	for (uint32_t i = 0; i < desc->jetty_count; i++) {
+		if (desc->rjetty_lengths[i] < sizeof(urma_rjetty_t) ||
+		    desc->rjetty_lengths[i] > SPDK_URMA_MAX_RJETTY_SIZE) {
+			return -EPROTO;
+		}
+		total += desc->rjetty_lengths[i];
+	}
+	if (frame_length < sizeof(*desc) + total) {
+		return -EPROTO;
+	}
+	*rjetty_length = total;
+	*rel_length = frame_length - sizeof(*desc) - total;
+	return 0;
+}
+
+int
+spdk_urma_rel_parse_ep(const uint8_t *rel_data, size_t rel_length,
+		       const struct spdk_urma_rel_ep_desc **ep,
+		       const struct spdk_urma_rel_path_desc **paths,
+		       const uint8_t **rjetty_data, const uint8_t **probe_data,
+		       size_t *rjetty_length, size_t *probe_length)
+{
+	const struct spdk_urma_rel_ep_desc *hdr;
+	const struct spdk_urma_rel_path_desc *p;
+	const uint8_t *cursor;
+	size_t fixed, rj = 0, pr = 0;
+
+	if (rel_data == NULL || ep == NULL || paths == NULL || rjetty_data == NULL ||
+	    probe_data == NULL || rjetty_length == NULL || probe_length == NULL ||
+	    rel_length < sizeof(*hdr)) {
+		return -EPROTO;
+	}
+	hdr = (const struct spdk_urma_rel_ep_desc *)rel_data;
+	if (hdr->path_count == 0 || hdr->path_count > SPDK_URMA_MAX_REL_PATHS) {
+		return -EPROTO;
+	}
+	fixed = sizeof(*hdr) + (size_t)hdr->path_count * sizeof(*p);
+	if (rel_length < fixed) {
+		return -EPROTO;
+	}
+	p = (const struct spdk_urma_rel_path_desc *)(rel_data + sizeof(*hdr));
+	for (uint32_t i = 0; i < hdr->path_count; i++) {
+		if (p[i].path_id == 0 || p[i].rjetty_length < sizeof(urma_rjetty_t) ||
+		    p[i].rjetty_length > SPDK_URMA_MAX_RJETTY_SIZE ||
+		    p[i].probe_length > SPDK_URMA_MAX_SEG_CTX_SIZE) {
+			return -EPROTO;
+		}
+		rj += p[i].rjetty_length;
+		pr += p[i].probe_length;
+	}
+	if (fixed + rj + pr != rel_length) {
+		return -EPROTO;
+	}
+	cursor = rel_data + fixed;
+	*ep = hdr;
+	*paths = p;
+	*rjetty_data = cursor;
+	*probe_data = cursor + rj;
+	*rjetty_length = rj;
+	*probe_length = pr;
+	return 0;
+}
+
+int
+spdk_urma_rel_build_ep(uint64_t incarnation, uint32_t path_count,
+		       const struct spdk_urma_rel_path_desc *paths,
+		       const uint8_t *const *rjetty,
+		       const uint8_t *const *probe,
+		       uint8_t **out, size_t *out_length)
+{
+	size_t total, offset;
+	uint8_t *buffer;
+	struct spdk_urma_rel_ep_desc hdr = {};
+
+	if (out == NULL || out_length == NULL || path_count == 0 ||
+	    path_count > SPDK_URMA_MAX_REL_PATHS || paths == NULL || rjetty == NULL ||
+	    probe == NULL || incarnation == 0) {
+		return -EINVAL;
+	}
+	total = sizeof(hdr) + (size_t)path_count * sizeof(*paths);
+	for (uint32_t i = 0; i < path_count; i++) {
+		if (paths[i].path_id == 0 || paths[i].rjetty_length < sizeof(urma_rjetty_t) ||
+		    paths[i].rjetty_length > SPDK_URMA_MAX_RJETTY_SIZE ||
+		    paths[i].probe_length > SPDK_URMA_MAX_SEG_CTX_SIZE ||
+		    (paths[i].rjetty_length && rjetty[i] == NULL) ||
+		    (paths[i].probe_length && probe[i] == NULL)) {
+			return -EINVAL;
+		}
+		total += paths[i].rjetty_length + paths[i].probe_length;
+	}
+	buffer = malloc(total);
+	if (buffer == NULL) {
+		return -ENOMEM;
+	}
+	hdr.incarnation = incarnation;
+	hdr.path_count = path_count;
+	memcpy(buffer, &hdr, sizeof(hdr));
+	offset = sizeof(hdr);
+	memcpy(buffer + offset, paths, (size_t)path_count * sizeof(*paths));
+	offset += (size_t)path_count * sizeof(*paths);
+	for (uint32_t i = 0; i < path_count; i++) {
+		if (paths[i].rjetty_length) {
+			memcpy(buffer + offset, rjetty[i], paths[i].rjetty_length);
+			offset += paths[i].rjetty_length;
+		}
+	}
+	for (uint32_t i = 0; i < path_count; i++) {
+		if (paths[i].probe_length) {
+			memcpy(buffer + offset, probe[i], paths[i].probe_length);
+			offset += paths[i].probe_length;
+		}
+	}
+	*out = buffer;
+	*out_length = total;
+	return 0;
+}
+
+int
 spdk_urma_export_rjettys(struct spdk_urma_device *device, urma_jetty_t **jettys,
 			 struct spdk_urma_endpoint_desc *desc, uint8_t **data)
 {
@@ -337,7 +465,9 @@ spdk_urma_qpair_depth_limit(struct spdk_urma_device *device, urma_jetty_t **jett
 int
 spdk_urma_validate_cmd(const struct spdk_urma_msg_hdr *hdr, const struct spdk_urma_capsule_cmd *cmd)
 {
-	if (hdr->magic != SPDK_URMA_WIRE_MAGIC || hdr->version != SPDK_URMA_WIRE_VERSION ||
+	if (hdr->magic != SPDK_URMA_WIRE_MAGIC ||
+	    (hdr->version != SPDK_URMA_WIRE_VERSION &&
+	     hdr->version != SPDK_URMA_WIRE_VERSION_RELIABLE) ||
 	    hdr->type != SPDK_URMA_MSG_CAPSULE_CMD ||
 	    (cmd->data.flags & ~SPDK_URMA_DATA_TRANSIENT) != 0 ||
 	    cmd->seg_ctx_length > SPDK_URMA_MAX_SEG_CTX_SIZE ||
@@ -677,6 +807,46 @@ spdk_urma_opts_init(struct spdk_urma_transport_opts *opts)
 	value = getenv("SPDK_URMA_DEV_NAME");
 	if (value != NULL) {
 		snprintf(opts->dev_name, sizeof(opts->dev_name), "%s", value);
+	}
+	opts->reliability_enable = spdk_urma_env_bool("SPDK_URMA_RELIABILITY_ENABLE", false);
+	opts->reliability_send_jettys = spdk_urma_env_u32("SPDK_URMA_RELIABILITY_SEND_JETTYS",
+				      SPDK_URMA_REL_DEFAULT_SEND_JETTYS);
+	opts->reliability_probe = spdk_urma_env_bool("SPDK_URMA_RELIABILITY_PROBE", true);
+	opts->reliability_send_timeout_ms = spdk_urma_env_u32(
+					   "SPDK_URMA_RELIABILITY_SEND_TIMEOUT_MS", 5000);
+	opts->reliability_path_count = 1;
+	value = getenv("SPDK_URMA_RELIABILITY_DEVS");
+	if (value != NULL && value[0] != '\0') {
+		const char *start = value;
+		uint32_t count = 0;
+
+		while (*start != '\0' && count < SPDK_URMA_MAX_REL_PATHS) {
+			const char *end = strchr(start, ',');
+			size_t len = end ? (size_t)(end - start) : strlen(start);
+
+			if (len > 0 && len < URMA_MAX_NAME) {
+				memcpy(opts->reliability_dev_names[count], start, len);
+				opts->reliability_dev_names[count][len] = '\0';
+				count++;
+			}
+			if (end == NULL) {
+				break;
+			}
+			start = end + 1;
+		}
+		if (count > 0) {
+			opts->reliability_path_count = count;
+		}
+	}
+	if (opts->reliability_enable) {
+		if (opts->transport_mode != URMA_TM_RM ||
+		    opts->capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_TCP ||
+		    opts->numa_affinity || opts->reliability_path_count != 1 ||
+		    opts->reliability_send_jettys == 0) {
+			SPDK_ERRLOG("URMA reliability requires RM, TCP capsule, no NUMA affinity, "
+				    "one rail and a non-zero send pool in v5\n");
+			opts->reliability_enable = false;
+		}
 	}
 }
 
@@ -1842,7 +2012,12 @@ spdk_urma_device_open(const struct spdk_urma_transport_opts *opts,
 	    opts->num_jetty_per_ep > SPDK_URMA_MAX_JETTY_PER_EP ||
 	    opts->priority < -1 || opts->priority > URMA_MAX_PRIORITY ||
 	    (opts->tp_type != URMA_CTP && opts->tp_type != URMA_RTP) ||
-	    opts->capsule_transport > SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
+	    opts->capsule_transport > SPDK_URMA_CAPSULE_TRANSPORT_URMA ||
+	    (opts->reliability_enable &&
+	     (opts->transport_mode != URMA_TM_RM ||
+	      opts->capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_TCP ||
+	      opts->numa_affinity || opts->reliability_path_count != 1 ||
+	      opts->reliability_send_jettys == 0))) {
 		SPDK_ERRLOG("Invalid URMA transport options\n");
 		return -EINVAL;
 	}

@@ -16,6 +16,9 @@
 #include "spdk/env.h"
 #include "spdk/nvmf.h"
 #include "spdk_internal/urma_lifetime.h"
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+#include "spdk_internal/urma_rel.h"
+#endif
 
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -310,6 +313,10 @@ struct nvme_urma_qpair {
 	uint32_t jetty_count;
 	uint32_t next_jetty;
 	uint32_t send_jfc_index;
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	struct urma_rel_device *rel_dev;
+	bool rel_closed;
+#endif
 	int fd;
 	uint32_t num_entries;
 	uint32_t max_io_size;
@@ -594,10 +601,78 @@ nvme_urma_connect_socket(const struct spdk_nvme_transport_id *trid)
 	return fd < 0 ? -errno : fd;
 }
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+static int
+nvme_urma_create_rel_device(struct nvme_urma_qpair *uqpair)
+{
+	struct spdk_urma_device *device = uqpair->device;
+	struct urma_rel_rail_cfg rail = {};
+	struct urma_rel_opts opts = {};
+	urma_jfr_cfg_t jfr = {};
+	urma_jfs_cfg_t jfs = {};
+	int rc;
+
+	if (!device->opts.reliability_enable) {
+		return -EINVAL;
+	}
+	if (device->opts.transport_mode != URMA_TM_RM ||
+	    device->opts.capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_TCP ||
+	    device->opts.numa_affinity) {
+		return -ENOTSUP;
+	}
+	jfr.depth = device->jfrs != NULL ? device->jfrs[0]->jfr_cfg.depth :
+		    device->opts.jetty_depth;
+	jfr.trans_mode = URMA_TM_RM;
+	jfr.max_sge = SPDK_URMA_DEFAULT_MAX_SGE;
+	jfr.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
+	jfr.token_value.token = SPDK_URMA_DEFAULT_TOKEN;
+	jfs.depth = device->opts.jetty_depth;
+	jfs.trans_mode = URMA_TM_RM;
+	jfs.priority = (uint8_t)device->priority;
+	jfs.max_sge = SPDK_URMA_DEFAULT_MAX_SGE;
+	jfs.rnr_retry = SPDK_URMA_DEFAULT_RNR_RETRY;
+	jfs.err_timeout = SPDK_URMA_DEFAULT_ERR_TIMEOUT;
+	rail.path_id = 1;
+	rail.context = device->context;
+	rail.jfc.depth = device->opts.jfc_depth;
+	rail.jfr = jfr;
+	rail.jetty.jfs_cfg = jfs;
+	rail.topology_rank = 0;
+	rail.probe_enabled = device->opts.reliability_probe;
+	opts.logical_id = uqpair->qpair.id + 1;
+	opts.send_jettys_per_rail = device->opts.reliability_send_jettys;
+	opts.send_timeout_ms = device->opts.reliability_send_timeout_ms;
+	opts.pool_enabled = false;
+	opts.native_probe = device->opts.reliability_probe;
+	opts.unordered_pool_completions = true;
+	opts.jfc_reserve = 0;
+	rc = urma_rel_device_create(&rail, 1, &opts, uqpair, NULL, &uqpair->rel_dev);
+	if (rc != 0) {
+		SPDK_ERRLOG("URMA initiator reliability device create failed qid=%u rc=%d\n",
+			    uqpair->qpair.id, rc);
+		return rc;
+	}
+	uqpair->jetty_count = 0;
+	uqpair->jettys = NULL;
+	uqpair->target_jettys = NULL;
+	uqpair->jfrs = NULL;
+	return 0;
+}
+#endif
+
 static int
 nvme_urma_create_jetty(struct nvme_urma_qpair *uqpair)
 {
 	urma_jfs_cfg_t jfs = {};
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->device->opts.reliability_enable) {
+		return nvme_urma_create_rel_device(uqpair);
+	}
+#else
+	if (uqpair->device->opts.reliability_enable) {
+		return -ENOTSUP;
+	}
+#endif
 	const char *failed_stage = NULL;
 	uint32_t capsule_inline_size =
 	    spdk_max((uint32_t)SPDK_URMA_CMD_BASE_FRAME_SIZE,
@@ -683,6 +758,158 @@ error:
 	return -EIO;
 }
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+static int
+nvme_urma_exchange_hello_rel(struct nvme_urma_qpair *uqpair)
+{
+	struct spdk_urma_msg_hdr hdr = {};
+	struct spdk_urma_endpoint_desc local = {}, remote = {};
+	struct urma_rel_blob local_rj = {}, local_probe = {};
+	struct spdk_urma_rel_path_desc lpath = {};
+	urma_jetty_id_t jid = {};
+	urma_seg_t probe_seg = {};
+	uint8_t *rel_block = NULL, *local_data = NULL, *remote_data = NULL;
+	size_t rel_len = 0, local_data_len, remote_rjetty_len = 0, remote_rel_len = 0;
+	const uint8_t *rjetty_ptrs[1] = { NULL };
+	const uint8_t *probe_ptrs[1] = { NULL };
+	uint64_t local_epoch = 0;
+	uint16_t version = SPDK_URMA_WIRE_VERSION_RELIABLE;
+	int rc;
+
+	if (uqpair->rel_dev == NULL) {
+		return -EINVAL;
+	}
+	rc = urma_rel_jetty_id(uqpair->rel_dev, 0, &jid);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = urma_rel_export_jetty(uqpair->rel_dev, 0, &local_rj, &local_epoch);
+	if (rc != 0) {
+		return rc;
+	}
+	if (uqpair->device->opts.reliability_probe) {
+		rc = urma_rel_export_probe(uqpair->rel_dev, 0, &local_probe, &probe_seg);
+		if (rc != 0) {
+			free(local_rj.data);
+			return rc;
+		}
+	}
+	lpath.path_id = 1;
+	lpath.rjetty_length = local_rj.length;
+	lpath.probe_length = local_probe.length;
+	lpath.topology_epoch = 1;
+	lpath.target_epoch = local_epoch ? local_epoch : 1;
+	rjetty_ptrs[0] = local_rj.data;
+	probe_ptrs[0] = local_probe.data;
+	rc = spdk_urma_rel_build_ep(urma_rel_incarnation(uqpair->rel_dev), 1, &lpath,
+				    rjetty_ptrs, probe_ptrs, &rel_block, &rel_len);
+	free(local_probe.data);
+	if (rc != 0) {
+		free(local_rj.data);
+		return rc;
+	}
+	local_data_len = local_rj.length + rel_len;
+	local_data = malloc(local_data_len);
+	if (local_data == NULL) {
+		free(local_rj.data);
+		free(rel_block);
+		return -ENOMEM;
+	}
+	memcpy(local_data, local_rj.data, local_rj.length);
+	memcpy(local_data + local_rj.length, rel_block, rel_len);
+	free(local_rj.data);
+	free(rel_block);
+
+	memset(&local, 0, sizeof(local));
+	local.eid = uqpair->device->eid;
+	local.jetty_count = 1;
+	local.jetty_ids[0] = jid.id;
+	local.rjetty_lengths[0] = lpath.rjetty_length;
+	local.transport_mode = uqpair->device->opts.transport_mode;
+	local.tp_type = uqpair->device->opts.tp_type;
+	local.max_queue_depth = uqpair->num_entries + 1;
+	local.max_io_size = uqpair->max_io_size;
+	local.capsule_transport = SPDK_URMA_CAPSULE_TRANSPORT_TCP;
+	hdr.magic = SPDK_URMA_WIRE_MAGIC;
+	hdr.version = version;
+	hdr.type = SPDK_URMA_MSG_HELLO;
+	hdr.qid = uqpair->qpair.id;
+	hdr.length = sizeof(local) + local_data_len;
+	rc = nvme_urma_write_full(uqpair->fd, &hdr, sizeof(hdr));
+	if (rc == 0) {
+		rc = nvme_urma_write_full(uqpair->fd, &local, sizeof(local));
+	}
+	if (rc == 0) {
+		rc = nvme_urma_write_full(uqpair->fd, local_data, local_data_len);
+	}
+	if (rc == 0) {
+		rc = nvme_urma_read_full(uqpair->fd, &hdr, sizeof(hdr));
+	}
+	if (rc == 0 && (hdr.magic != SPDK_URMA_WIRE_MAGIC || hdr.version != version ||
+			 hdr.type != SPDK_URMA_MSG_HELLO_RSP || hdr.qid != uqpair->qpair.id ||
+			 hdr.length < sizeof(remote) ||
+			 hdr.length > sizeof(remote) +
+			 SPDK_URMA_MAX_JETTY_PER_EP * SPDK_URMA_MAX_RJETTY_SIZE +
+			 sizeof(struct spdk_urma_rel_ep_desc) +
+			 SPDK_URMA_MAX_REL_PATHS * sizeof(struct spdk_urma_rel_path_desc) +
+			 SPDK_URMA_MAX_REL_PATHS * SPDK_URMA_MAX_SEG_CTX_SIZE)) {
+		rc = -EPROTO;
+	}
+	if (rc == 0) {
+		rc = nvme_urma_read_full(uqpair->fd, &remote, sizeof(remote));
+	}
+	if (rc == 0) {
+		rc = spdk_urma_hello_reliable_length(&remote, hdr.length,
+						     &remote_rjetty_len, &remote_rel_len);
+	}
+	if (rc == 0 && (remote_rel_len == 0 || remote_rjetty_len + remote_rel_len > SIZE_MAX)) {
+		rc = -EPROTO;
+	}
+	if (rc == 0) {
+		remote_data = malloc(remote_rjetty_len + remote_rel_len);
+		if (remote_data == NULL) {
+			rc = -ENOMEM;
+		} else {
+			rc = nvme_urma_read_full(uqpair->fd, remote_data,
+						 remote_rjetty_len + remote_rel_len);
+		}
+	}
+	if (rc != 0) {
+		goto out;
+	}
+	if (remote.transport_mode != uqpair->device->opts.transport_mode ||
+	    remote.tp_type != uqpair->device->opts.tp_type ||
+	    remote.capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_TCP ||
+	    remote.max_queue_depth < 2 || remote.max_io_size == 0 ||
+	    remote.jetty_count != 1) {
+		rc = -EPROTO;
+		goto out;
+	}
+	{
+		const struct spdk_urma_rel_ep_desc *rep;
+		const struct spdk_urma_rel_path_desc *rpaths;
+		const uint8_t *rrj = NULL, *rprobe = NULL;
+		size_t rrjl = 0, rprobel = 0;
+
+		rc = spdk_urma_rel_parse_ep(remote_data + remote_rjetty_len, remote_rel_len,
+					    &rep, &rpaths, &rrj, &rprobe, &rrjl, &rprobel);
+		if (rc != 0 || rep->path_count != 1 || rpaths[0].path_id != 1 ||
+		    rpaths[0].rjetty_length != remote.rjetty_lengths[0] ||
+		    rpaths[0].rjetty_length != rrjl || rep->incarnation == 0) {
+			rc = -EPROTO;
+			goto out;
+		}
+	}
+	uqpair->num_entries = spdk_min(uqpair->num_entries, remote.max_queue_depth - 1);
+	uqpair->capsule_transport = SPDK_URMA_CAPSULE_TRANSPORT_TCP;
+	uqpair->max_io_size = spdk_min(uqpair->max_io_size, remote.max_io_size);
+out:
+	free(local_data);
+	free(remote_data);
+	return rc;
+}
+#endif
+
 static int
 nvme_urma_exchange_hello(struct nvme_urma_qpair *uqpair)
 {
@@ -691,6 +918,12 @@ nvme_urma_exchange_hello(struct nvme_urma_qpair *uqpair)
 	uint8_t *local_data = NULL, *remote_data = NULL;
 	size_t local_length, remote_length, offset = 0;
 	int rc;
+
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->device->opts.reliability_enable) {
+		return nvme_urma_exchange_hello_rel(uqpair);
+	}
+#endif
 
 	hdr.magic = SPDK_URMA_WIRE_MAGIC;
 	hdr.version = SPDK_URMA_WIRE_VERSION;
@@ -1275,7 +1508,7 @@ nvme_urma_qpair_submit_request(struct spdk_nvme_qpair *qpair, struct nvme_reques
 	}
 	submit_stage = "capsule_send";
 	hdr.magic = SPDK_URMA_WIRE_MAGIC;
-	hdr.version = SPDK_URMA_WIRE_VERSION;
+	hdr.version = spdk_urma_wire_version_for(&uqpair->device->opts);
 	hdr.type = SPDK_URMA_MSG_CAPSULE_CMD;
 	hdr.length = SPDK_URMA_CMD_BASE_SIZE + capsule.seg_ctx_length;
 	hdr.qid = qpair->id;
@@ -2043,7 +2276,8 @@ nvme_urma_qpair_process_completions(struct spdk_nvme_qpair *qpair, uint32_t max_
 				}
 			}
 			if (nvme_urma_read_full(uqpair->fd, &hdr, sizeof(hdr)) != 0 ||
-			    hdr.magic != SPDK_URMA_WIRE_MAGIC || hdr.version != SPDK_URMA_WIRE_VERSION ||
+			    hdr.magic != SPDK_URMA_WIRE_MAGIC ||
+			    hdr.version != spdk_urma_wire_version_for(&uqpair->device->opts) ||
 			    hdr.type != SPDK_URMA_MSG_CAPSULE_RSP || hdr.qid != qpair->id ||
 			    hdr.length != sizeof(rsp) ||
 			    nvme_urma_read_full(uqpair->fd, &rsp, sizeof(rsp)) != 0) {
@@ -2165,6 +2399,19 @@ nvme_urma_qpair_destroy_endpoints(struct nvme_urma_qpair *uqpair)
 {
 	bool destroyed = true;
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->rel_dev != NULL && !uqpair->rel_closed) {
+		int rel_rc;
+
+		(void)urma_rel_device_begin_stop(uqpair->rel_dev);
+		rel_rc = urma_rel_device_close(uqpair->rel_dev);
+		if (rel_rc != 0) {
+			destroyed = false;
+		} else {
+			uqpair->rel_closed = true;
+		}
+	}
+#endif
 	for (uint32_t i = 0; i < uqpair->jetty_count; i++) {
 		if (uqpair->target_jettys != NULL && uqpair->target_jettys[i] != NULL) {
 			if (uqpair->device != NULL && uqpair->device->opts.transport_mode == URMA_TM_RC &&
@@ -2196,6 +2443,13 @@ static void
 nvme_urma_qpair_release_transport(struct nvme_urma_qpair *uqpair)
 {
 	(void)nvme_urma_qpair_destroy_endpoints(uqpair);
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->rel_dev != NULL) {
+		urma_rel_device_destroy(uqpair->rel_dev);
+		uqpair->rel_dev = NULL;
+		uqpair->rel_closed = false;
+	}
+#endif
 	free(uqpair->target_jettys);
 	free(uqpair->jettys);
 	free(uqpair->jfrs);

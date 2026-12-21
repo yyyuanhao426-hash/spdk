@@ -8,6 +8,7 @@ SPDK_ROOT_DIR := $(abspath $(CURDIR)/..)
 include $(SPDK_ROOT_DIR)/mk/spdk.common.mk
 include $(SPDK_ROOT_DIR)/mk/spdk.lib_deps.mk
 
+DIRS-$(CONFIG_URMA_RELIABILITY) += urma_rel
 DIRS-y += bdev blob conf dma accel event json jsonrpc \
           log lvol rpc sock thread trace util nvme nvmf scsi \
           ioat ut_mock iscsi notify init trace_parser keyring ae4dma

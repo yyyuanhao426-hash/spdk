@@ -101,6 +101,9 @@ function usage() {
 	echo " --with-urma-dmabuf        Enable URMA DMA-BUF registration (default: disabled)."
 	echo "                           Requires --with-urma and liburma with urma_register_seg_dmabuf."
 	echo " --without-urma-dmabuf     Disable URMA DMA-BUF registration."
+	echo " --with-urma-reliability[=DIR]  Enable ub_reliability Device data-plane integration."
+	echo "                                DIR contains include/ub_reliability and libs (default: disabled)."
+	echo " --without-urma-reliability     Disable ub_reliability integration."
 	echo " --with-fc[=DIR]           Build FC transport for NVMf target."
 	echo " --without-fc              If an argument is provided, it is considered a directory containing"
 	echo "                           libufc.a and fc_lld.h. Otherwise the regular system paths will"
@@ -526,6 +529,19 @@ for i in "$@"; do
 		--without-urma-dmabuf)
 			CONFIG[URMA_DMABUF]=n
 			;;
+		--with-urma-reliability=*)
+			CONFIG[URMA_RELIABILITY]=y
+			check_dir "$i"
+			CONFIG[URMA_RELIABILITY_DIR]=$(readlink -f ${i#*=})
+			;;
+		--with-urma-reliability)
+			CONFIG[URMA_RELIABILITY]=y
+			CONFIG[URMA_RELIABILITY_DIR]=
+			;;
+		--without-urma-reliability)
+			CONFIG[URMA_RELIABILITY]=n
+			CONFIG[URMA_RELIABILITY_DIR]=
+			;;
 		--with-fc=*)
 			CONFIG[FC]=y
 			CONFIG[FC_PATH]=$(readlink -f ${i#*=})
@@ -799,8 +815,9 @@ for i in "$@"; do
 done
 
 if [[ "${CONFIG[URMA]}" != "y" &&
-	("${CONFIG[URMA_PEERMEM]}" == "y" || "${CONFIG[URMA_DMABUF]}" == "y") ]]; then
-	echo "--with-urma-peermem and --with-urma-dmabuf require --with-urma."
+	("${CONFIG[URMA_PEERMEM]}" == "y" || "${CONFIG[URMA_DMABUF]}" == "y" ||
+	 "${CONFIG[URMA_RELIABILITY]}" == "y") ]]; then
+	echo "--with-urma-peermem, --with-urma-dmabuf and --with-urma-reliability require --with-urma."
 	exit 1
 fi
 

@@ -13,6 +13,9 @@
 #include "spdk/log.h"
 #include "spdk/thread.h"
 #include "spdk/nvmf_transport.h"
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+#include "spdk_internal/urma_rel.h"
+#endif
 #include "spdk/string.h"
 #include "spdk/json.h"
 #include "spdk/trace.h"
@@ -340,6 +343,29 @@ struct nvmf_urma_rsp_tx_slot {
 	struct spdk_urma_capsule_rsp_frame frame;
 };
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+#define NVMF_URMA_REL_CACHE_SIZE 8
+
+struct nvmf_urma_rel_local_cache {
+	void *addr;
+	size_t length;
+	urma_target_seg_t *handle;
+	bool used;
+};
+
+struct nvmf_urma_rel_remote_cache {
+	urma_seg_t seg;
+	urma_target_seg_t *handle;
+	bool used;
+};
+
+struct nvmf_urma_rel_deferred {
+	urma_target_seg_t *local;
+	urma_target_seg_t *remote;
+	TAILQ_ENTRY(nvmf_urma_rel_deferred) link;
+};
+#endif
+
 struct nvmf_urma_req {
 	struct nvmf_urma_cqe_ctx cqe;
 	struct spdk_nvmf_request req;
@@ -367,6 +393,16 @@ struct nvmf_urma_req {
 	uint64_t first_slot_wait_tick;
 	/* Modified By Yida(v4): index into g_rx_trace for this I/O's per-I/O record */
 	uint32_t trace_idx;
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	/* Logical handles owned by this request in reliability mode. */
+	urma_target_seg_t *rel_local_seg;
+	urma_target_seg_t *rel_remote_seg;
+	bool rel_local_cached;
+	bool rel_remote_cached;
+	bool rel_waiting;
+	bool rel_push;
+	TAILQ_ENTRY(nvmf_urma_req) rel_link;
+#endif
 	TAILQ_ENTRY(nvmf_urma_req) link;
 };
 
@@ -399,6 +435,15 @@ struct nvmf_urma_qpair {
 	uint32_t jetty_count;
 	uint32_t next_jetty;
 	uint32_t send_jfc_index;
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	struct urma_rel_device *rel_dev;
+	urma_target_jetty_t *rel_target;
+	bool rel_closed;
+	TAILQ_HEAD(, nvmf_urma_req) rel_wait;
+	TAILQ_HEAD(, nvmf_urma_rel_deferred) rel_deferred;
+	struct nvmf_urma_rel_local_cache rel_local_cache[NVMF_URMA_REL_CACHE_SIZE];
+	struct nvmf_urma_rel_remote_cache rel_remote_cache[NVMF_URMA_REL_CACHE_SIZE];
+#endif
 	int fd;
 	char peer_addr[SPDK_NVMF_TRADDR_MAX_LEN + 1];
 	char local_addr[SPDK_NVMF_TRADDR_MAX_LEN + 1];
@@ -422,6 +467,10 @@ struct nvmf_urma_qpair {
 	size_t hs_off2;
 	size_t hs_remote_length;
 	size_t hs_local_length;
+	size_t hs_remote_rjetty_length;
+	size_t hs_remote_rel_length;
+	size_t hs_local_rjetty_length;
+	size_t hs_local_rel_length;
 	uint8_t *hs_remote_data;
 	uint8_t *hs_local_data;
 	uint64_t hs_deadline_tsc;
@@ -505,6 +554,9 @@ struct nvmf_urma_transport {
 	pthread_rwlock_t import_cache_lock;
 	uint32_t next_worker_index;
 	uint32_t worker_count;
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	bool rel_enabled;
+#endif
 };
 
 struct nvmf_urma_json_opts {
@@ -525,6 +577,10 @@ struct nvmf_urma_json_opts {
 	bool bonding_balance;
 	bool bonding_multipath;
 	bool numa_affinity;
+	bool reliability_enable;
+	uint32_t reliability_send_jettys;
+	bool reliability_probe;
+	uint32_t reliability_send_timeout_ms;
 };
 
 /* Defined with the qpair drain state machine near the end of this file; used
@@ -551,6 +607,10 @@ static const struct spdk_json_object_decoder g_urma_opts_decoder[] = {
 	{"bonding_balance", offsetof(struct nvmf_urma_json_opts, bonding_balance), spdk_json_decode_bool, true},
 	{"bonding_multipath", offsetof(struct nvmf_urma_json_opts, bonding_multipath), spdk_json_decode_bool, true},
 	{"numa_affinity", offsetof(struct nvmf_urma_json_opts, numa_affinity), spdk_json_decode_bool, true},
+	{"reliability_enable", offsetof(struct nvmf_urma_json_opts, reliability_enable), spdk_json_decode_bool, true},
+	{"reliability_send_jettys", offsetof(struct nvmf_urma_json_opts, reliability_send_jettys), spdk_json_decode_uint32, true},
+	{"reliability_probe", offsetof(struct nvmf_urma_json_opts, reliability_probe), spdk_json_decode_bool, true},
+	{"reliability_send_timeout_ms", offsetof(struct nvmf_urma_json_opts, reliability_send_timeout_ms), spdk_json_decode_uint32, true},
 };
 
 static inline struct nvmf_urma_qpair *
@@ -635,6 +695,62 @@ nvmf_urma_read_full(int fd, void *buf, size_t length)
 	}
 	return 0;
 }
+
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+static int
+nvmf_urma_create_rel_device(struct nvmf_urma_qpair *uqpair)
+{
+	struct nvmf_urma_transport *transport = uqpair->transport;
+	struct spdk_urma_device *device = uqpair->device;
+	struct urma_rel_rail_cfg rail = {};
+	struct urma_rel_opts opts = {};
+	urma_jfr_cfg_t jfr = {};
+	urma_jfs_cfg_t jfs = {};
+	int rc;
+
+	if (device->opts.transport_mode != URMA_TM_RM ||
+	    device->opts.capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_TCP ||
+	    uqpair->device->opts.numa_affinity) {
+		return -ENOTSUP;
+	}
+	jfr.depth = device->jfrs != NULL ? device->jfrs[0]->jfr_cfg.depth :
+		    device->opts.jetty_depth;
+	jfr.trans_mode = URMA_TM_RM;
+	jfr.max_sge = SPDK_URMA_DEFAULT_MAX_SGE;
+	jfr.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
+	jfr.token_value.token = SPDK_URMA_DEFAULT_TOKEN;
+	jfs.depth = device->opts.jetty_depth;
+	jfs.trans_mode = URMA_TM_RM;
+	jfs.priority = (uint8_t)device->priority;
+	jfs.max_sge = SPDK_URMA_DEFAULT_MAX_SGE;
+	jfs.rnr_retry = SPDK_URMA_DEFAULT_RNR_RETRY;
+	jfs.err_timeout = SPDK_URMA_DEFAULT_ERR_TIMEOUT;
+	rail.path_id = 1;
+	rail.context = device->context;
+	rail.jfc.depth = device->opts.jfc_depth;
+	rail.jfr = jfr;
+	rail.jetty.jfs_cfg = jfs;
+	rail.topology_rank = 0;
+	rail.probe_enabled = transport->urma_opts.reliability_probe;
+	opts.logical_id = uqpair->qpair.qid + 1;
+	opts.send_jettys_per_rail = transport->urma_opts.reliability_send_jettys;
+	opts.send_timeout_ms = transport->urma_opts.reliability_send_timeout_ms;
+	opts.pool_enabled = true;
+	opts.native_probe = transport->urma_opts.reliability_probe;
+	opts.unordered_pool_completions = true;
+	opts.jfc_reserve = 0;
+	rc = urma_rel_device_create(&rail, 1, &opts, uqpair, NULL, &uqpair->rel_dev);
+	if (rc != 0) {
+		SPDK_ERRLOG("URMA reliability device create failed qid=%u rc=%d\n",
+			    uqpair->qpair.qid, rc);
+		return rc;
+	}
+	uqpair->jetty_count = 0;
+	TAILQ_INIT(&uqpair->rel_wait);
+	TAILQ_INIT(&uqpair->rel_deferred);
+	return 0;
+}
+#endif
 
 static int
 nvmf_urma_create_jetty(struct nvmf_urma_qpair *uqpair)
@@ -976,7 +1092,7 @@ nvmf_urma_hs_flush(int fd, const void *buf, size_t length, size_t *off)
 	return 0;
 }
 
-/* 收满 HELLO 帧（hdr + endpoint desc）后的校验与 jetty import/bind，
+/* 收满 HELLO 帧（hdr + endpoint desc + 可选可靠性块）后的校验与导入。
  * 纯设备操作，无 socket I/O。 */
 static int
 nvmf_urma_handshake_apply(struct nvmf_urma_qpair *uqpair)
@@ -986,13 +1102,31 @@ nvmf_urma_handshake_apply(struct nvmf_urma_qpair *uqpair)
 	struct spdk_urma_endpoint_desc *remote = &uqpair->hs_remote;
 	struct spdk_urma_msg_hdr *rsp_hdr = &uqpair->hs_rsp.hdr;
 	struct spdk_urma_endpoint_desc *local = &uqpair->hs_rsp.local;
+	uint16_t expected_version = spdk_urma_wire_version_for(&uqpair->transport->urma_opts);
 	uint32_t max_queue_depth;
 	size_t offset = 0;
+	bool rel = false;
 	int rc;
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	rel = uqpair->transport->rel_enabled;
+#else
+	if (uqpair->transport->urma_opts.reliability_enable) {
+		return -ENOTSUP;
+	}
+#endif
 	if (hdr->magic != SPDK_URMA_WIRE_MAGIC ||
-	    hdr->version != SPDK_URMA_WIRE_VERSION || hdr->type != SPDK_URMA_MSG_HELLO ||
-	    spdk_urma_hello_data_length(remote, hdr->length, &uqpair->hs_remote_length) != 0) {
+	    hdr->version != expected_version || hdr->type != SPDK_URMA_MSG_HELLO) {
+		return -EPROTO;
+	}
+	if (rel) {
+		if (uqpair->hs_remote_rel_length == 0 ||
+		    uqpair->hs_remote_rjetty_length + uqpair->hs_remote_rel_length !=
+		    uqpair->hs_remote_length) {
+			return -EPROTO;
+		}
+	} else if (spdk_urma_hello_data_length(remote, hdr->length,
+					       &uqpair->hs_remote_length) != 0) {
 		return -EPROTO;
 	}
 	if (remote->transport_mode != device->opts.transport_mode ||
@@ -1004,31 +1138,164 @@ nvmf_urma_handshake_apply(struct nvmf_urma_qpair *uqpair)
 		return -EPROTONOSUPPORT;
 	}
 	if (remote->max_queue_depth < 2 || remote->max_io_size == 0 ||
-	    remote->jetty_count == 0 || remote->jetty_count != uqpair->jetty_count ||
-	    remote->jetty_count > SPDK_URMA_MAX_JETTY_PER_EP) {
+	    remote->jetty_count == 0 || remote->jetty_count > SPDK_URMA_MAX_JETTY_PER_EP ||
+	    (!rel && remote->jetty_count != uqpair->jetty_count) ||
+	    (rel && remote->jetty_count != 1)) {
 		return -EPROTO;
 	}
-	max_queue_depth = spdk_urma_qpair_depth_limit(device, uqpair->jettys,
-				uqpair->jetty_count, uqpair->jfrs[0]->jfr_cfg.depth,
-				&uqpair->capsule_rx_width);
-	max_queue_depth = spdk_min(max_queue_depth, remote->max_queue_depth);
-	max_queue_depth = spdk_min(max_queue_depth, uqpair->transport->transport.opts.max_queue_depth);
-	if (max_queue_depth < 2) {
-		SPDK_ERRLOG("Insufficient capsule receive capacity on %s: depth=%u width=%u\n",
-			    device->dev_name, uqpair->jfrs[0]->jfr_cfg.depth, uqpair->capsule_rx_width);
-		return -ENOSPC;
-	}
-	uqpair->qpair.qid = hdr->qid;
-	uqpair->qpair.sq_head_max = max_queue_depth - 1;
-	uqpair->max_io_size = spdk_min(uqpair->transport->urma_opts.max_io_size,
-				       remote->max_io_size);
 	if (remote->capsule_transport != device->opts.capsule_transport) {
 		SPDK_ERRLOG("URMA handshake capsule mode mismatch: local=%s remote=%s\n",
 			    spdk_urma_capsule_transport_name(device->opts.capsule_transport),
 			    spdk_urma_capsule_transport_name(remote->capsule_transport));
 		return -EPROTONOSUPPORT;
 	}
+	if (rel) {
+		max_queue_depth = spdk_min(remote->max_queue_depth,
+					   uqpair->transport->transport.opts.max_queue_depth);
+		uqpair->capsule_rx_width = 0;
+	} else {
+		max_queue_depth = spdk_urma_qpair_depth_limit(device, uqpair->jettys,
+					uqpair->jetty_count, uqpair->jfrs[0]->jfr_cfg.depth,
+					&uqpair->capsule_rx_width);
+		max_queue_depth = spdk_min(max_queue_depth, remote->max_queue_depth);
+		max_queue_depth = spdk_min(max_queue_depth,
+					   uqpair->transport->transport.opts.max_queue_depth);
+	}
+	if (max_queue_depth < 2) {
+		SPDK_ERRLOG("Insufficient capsule receive capacity on %s: depth=%u\n",
+			    device->dev_name, max_queue_depth);
+		return -ENOSPC;
+	}
+	uqpair->qpair.qid = hdr->qid;
+	uqpair->qpair.sq_head_max = max_queue_depth - 1;
+	uqpair->max_io_size = spdk_min(uqpair->transport->urma_opts.max_io_size,
+				       remote->max_io_size);
 	uqpair->capsule_transport = device->opts.capsule_transport;
+
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (rel) {
+		const struct spdk_urma_rel_ep_desc *rep;
+		const struct spdk_urma_rel_path_desc *rpaths;
+		const uint8_t *rrj = NULL, *rprobe = NULL;
+		size_t rrjl = 0, rprobel = 0;
+		struct urma_rel_peer peer = {};
+		struct urma_rel_blob local_rj = {}, local_probe = {};
+		struct spdk_urma_rel_path_desc lpath = {};
+		uint64_t local_epoch = 0;
+		urma_jetty_id_t jid = {};
+		urma_seg_t local_probe_seg = {};
+		uint8_t *rel_block = NULL;
+		size_t rel_len = 0;
+		const uint8_t *rjetty_ptrs[1] = { NULL };
+		const uint8_t *probe_ptrs[1] = { NULL };
+
+		rc = spdk_urma_rel_parse_ep(
+			     uqpair->hs_remote_data + uqpair->hs_remote_rjetty_length,
+			     uqpair->hs_remote_rel_length, &rep, &rpaths, &rrj, &rprobe,
+			     &rrjl, &rprobel);
+		if (rc != 0 || rep->path_count != 1 || rpaths[0].path_id != 1 ||
+		    rpaths[0].rjetty_length != remote->rjetty_lengths[0] ||
+		    rpaths[0].rjetty_length != rrjl) {
+			return -EPROTO;
+		}
+		if (uqpair->transport->urma_opts.reliability_probe &&
+		    rpaths[0].probe_length == 0) {
+			SPDK_ERRLOG("URMA reliability peer did not publish a probe area\n");
+			return -EPROTO;
+		}
+		peer.jetty_ctx = rrj;
+		peer.jetty_ctx_len = (uint32_t)rrjl;
+		peer.probe_ctx = rprobe;
+		peer.probe_ctx_len = rpaths[0].probe_length;
+		if (rpaths[0].probe_length >= sizeof(peer.probe_segment)) {
+			memcpy(&peer.probe_segment, rprobe, sizeof(peer.probe_segment));
+		}
+		peer.incarnation = rep->incarnation;
+		peer.topology_epoch = rpaths[0].topology_epoch;
+		peer.target_epoch = rpaths[0].target_epoch;
+		peer.local_index = 0;
+		if (peer.incarnation == 0 || peer.topology_epoch == 0 ||
+		    peer.target_epoch == 0) {
+			return -EPROTO;
+		}
+		uqpair->rel_target = urma_rel_import_jetty(uqpair->rel_dev, &peer, 1);
+		if (uqpair->rel_target == NULL) {
+			SPDK_ERRLOG("URMA reliability import target failed qid=%u\n",
+				    uqpair->qpair.qid);
+			return -EIO;
+		}
+		rc = urma_rel_jetty_id(uqpair->rel_dev, 0, &jid);
+		if (rc != 0) {
+			return rc;
+		}
+		rc = urma_rel_export_jetty(uqpair->rel_dev, 0, &local_rj, &local_epoch);
+		if (rc != 0 || local_rj.length < sizeof(urma_rjetty_t)) {
+			free(local_rj.data);
+			return rc != 0 ? rc : -EPROTO;
+		}
+		if (uqpair->transport->urma_opts.reliability_probe) {
+			rc = urma_rel_export_probe(uqpair->rel_dev, 0, &local_probe,
+						   &local_probe_seg);
+			if (rc != 0 || local_probe.length == 0) {
+				free(local_rj.data);
+				free(local_probe.data);
+				return rc != 0 ? rc : -EPROTO;
+			}
+		}
+		lpath.path_id = 1;
+		lpath.rjetty_length = local_rj.length;
+		lpath.probe_length = local_probe.length;
+		lpath.topology_epoch = 1;
+		lpath.target_epoch = local_epoch ? local_epoch : 1;
+		rjetty_ptrs[0] = local_rj.data;
+		probe_ptrs[0] = local_probe.data;
+		rc = spdk_urma_rel_build_ep(urma_rel_incarnation(uqpair->rel_dev), 1,
+					    &lpath, rjetty_ptrs, probe_ptrs,
+					    &rel_block, &rel_len);
+		free(local_rj.data);
+		free(local_probe.data);
+		if (rc != 0) {
+			return rc;
+		}
+		memset(local, 0, sizeof(*local));
+		local->eid = device->eid;
+		local->jetty_count = 1;
+		local->jetty_ids[0] = jid.id;
+		local->rjetty_lengths[0] = lpath.rjetty_length;
+		local->transport_mode = device->opts.transport_mode;
+		local->tp_type = device->opts.tp_type;
+		local->max_queue_depth = max_queue_depth;
+		local->max_io_size = uqpair->max_io_size;
+		local->capsule_transport = uqpair->capsule_transport;
+		uqpair->hs_local_rjetty_length = lpath.rjetty_length;
+		uqpair->hs_local_rel_length = rel_len;
+		uqpair->hs_local_length = lpath.rjetty_length + rel_len;
+		uqpair->hs_local_data = malloc(uqpair->hs_local_length);
+		if (uqpair->hs_local_data == NULL) {
+			free(rel_block);
+			return -ENOMEM;
+		}
+		rc = urma_rel_export_jetty(uqpair->rel_dev, 0, &local_rj, NULL);
+		if (rc != 0 || local_rj.length != lpath.rjetty_length) {
+			free(local_rj.data);
+			free(rel_block);
+			free(uqpair->hs_local_data);
+			uqpair->hs_local_data = NULL;
+			return rc != 0 ? rc : -EIO;
+		}
+		memcpy(uqpair->hs_local_data, local_rj.data, local_rj.length);
+		memcpy(uqpair->hs_local_data + local_rj.length, rel_block, rel_len);
+		free(local_rj.data);
+		free(rel_block);
+		memset(rsp_hdr, 0, sizeof(*rsp_hdr));
+		rsp_hdr->magic = SPDK_URMA_WIRE_MAGIC;
+		rsp_hdr->version = expected_version;
+		rsp_hdr->type = SPDK_URMA_MSG_HELLO_RSP;
+		rsp_hdr->qid = hdr->qid;
+		rsp_hdr->length = sizeof(*local) + uqpair->hs_local_length;
+		return 0;
+	}
+#endif
 	for (uint32_t i = 0; i < uqpair->jetty_count; i++) {
 		urma_status_t status;
 
@@ -1048,7 +1315,7 @@ nvmf_urma_handshake_apply(struct nvmf_urma_qpair *uqpair)
 	}
 	memset(rsp_hdr, 0, sizeof(*rsp_hdr));
 	rsp_hdr->magic = SPDK_URMA_WIRE_MAGIC;
-	rsp_hdr->version = SPDK_URMA_WIRE_VERSION;
+	rsp_hdr->version = expected_version;
 	rsp_hdr->type = SPDK_URMA_MSG_HELLO_RSP;
 	rsp_hdr->qid = hdr->qid;
 	memset(local, 0, sizeof(*local));
@@ -1060,8 +1327,6 @@ nvmf_urma_handshake_apply(struct nvmf_urma_qpair *uqpair)
 	local->transport_mode = device->opts.transport_mode;
 	local->tp_type = device->opts.tp_type;
 	local->max_queue_depth = max_queue_depth;
-	/* Advertise the limit already bounded by the actual iobuf slot and peer.
-	 * The configured max_io_size may deliberately be larger than a slot. */
 	local->max_io_size = uqpair->max_io_size;
 	local->capsule_transport = uqpair->capsule_transport;
 	rc = spdk_urma_export_rjettys(device, uqpair->jettys, local, &uqpair->hs_local_data);
@@ -1092,11 +1357,15 @@ nvmf_urma_handshake_progress(struct nvmf_urma_qpair *uqpair)
 			}
 		}
 		if (uqpair->hs_hdr.magic != SPDK_URMA_WIRE_MAGIC ||
-		    uqpair->hs_hdr.version != SPDK_URMA_WIRE_VERSION ||
+		    uqpair->hs_hdr.version !=
+		    spdk_urma_wire_version_for(&uqpair->transport->urma_opts) ||
 		    uqpair->hs_hdr.type != SPDK_URMA_MSG_HELLO ||
 		    uqpair->hs_hdr.length < sizeof(uqpair->hs_remote) ||
 		    uqpair->hs_hdr.length > sizeof(uqpair->hs_remote) +
-		    SPDK_URMA_MAX_JETTY_PER_EP * SPDK_URMA_MAX_RJETTY_SIZE) {
+		    SPDK_URMA_MAX_JETTY_PER_EP * SPDK_URMA_MAX_RJETTY_SIZE +
+		    sizeof(struct spdk_urma_rel_ep_desc) +
+		    SPDK_URMA_MAX_REL_PATHS * sizeof(struct spdk_urma_rel_path_desc) +
+		    SPDK_URMA_MAX_REL_PATHS * SPDK_URMA_MAX_SEG_CTX_SIZE) {
 			return -EPROTO;
 		}
 		rc = nvmf_urma_hs_fill(uqpair->fd, &uqpair->hs_remote,
@@ -1105,11 +1374,30 @@ nvmf_urma_handshake_progress(struct nvmf_urma_qpair *uqpair)
 			return rc;
 		}
 		if (uqpair->hs_remote_data == NULL) {
-			rc = spdk_urma_hello_data_length(&uqpair->hs_remote, uqpair->hs_hdr.length,
-							 &uqpair->hs_remote_length);
+			size_t rjetty_len = 0, rel_len = 0;
+
+			rc = spdk_urma_hello_reliable_length(&uqpair->hs_remote,
+							     uqpair->hs_hdr.length,
+							     &rjetty_len, &rel_len);
 			if (rc != 0) {
 				return rc;
 			}
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+			if (uqpair->transport->rel_enabled) {
+				if (rel_len == 0) {
+					return -EPROTO;
+				}
+			} else if (rel_len != 0) {
+				return -EPROTO;
+			}
+#else
+			if (rel_len != 0) {
+				return -EPROTO;
+			}
+#endif
+			uqpair->hs_remote_rjetty_length = rjetty_len;
+			uqpair->hs_remote_rel_length = rel_len;
+			uqpair->hs_remote_length = rjetty_len + rel_len;
 			uqpair->hs_remote_data = malloc(uqpair->hs_remote_length);
 			if (uqpair->hs_remote_data == NULL) {
 				return -ENOMEM;
@@ -1361,7 +1649,14 @@ nvmf_urma_accept(void *arg)
 			TAILQ_INSERT_TAIL(&transport->pending_handshakes, uqpair, handshake_link);
 			uqpair->handshake_linked = true;
 			int rc_addr = nvmf_urma_get_socket_addresses(fd, uqpair);
-			int rc_jetty = rc_addr ? -1 : nvmf_urma_create_jetty(uqpair);
+			int rc_jetty = rc_addr ? -1 :
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+				(transport->rel_enabled ?
+				 nvmf_urma_create_rel_device(uqpair) :
+				 nvmf_urma_create_jetty(uqpair));
+#else
+				nvmf_urma_create_jetty(uqpair);
+#endif
 			int rc_hs = 0;
 
 			if (rc_addr != 0) {
@@ -1533,6 +1828,10 @@ nvmf_urma_create(struct spdk_nvmf_transport_opts *opts)
 	json_opts.bonding_balance = transport->urma_opts.bonding_balance;
 	json_opts.bonding_multipath = transport->urma_opts.bonding_multipath;
 	json_opts.numa_affinity = transport->urma_opts.numa_affinity;
+	json_opts.reliability_enable = transport->urma_opts.reliability_enable;
+	json_opts.reliability_send_jettys = transport->urma_opts.reliability_send_jettys;
+	json_opts.reliability_probe = transport->urma_opts.reliability_probe;
+	json_opts.reliability_send_timeout_ms = transport->urma_opts.reliability_send_timeout_ms;
 	if (opts->transport_specific != NULL &&
 	    spdk_json_decode_object_relaxed(opts->transport_specific, g_urma_opts_decoder,
 					    SPDK_COUNTOF(g_urma_opts_decoder), &json_opts) != 0) {
@@ -1612,6 +1911,48 @@ nvmf_urma_create(struct spdk_nvmf_transport_opts *opts)
 	transport->urma_opts.bonding_balance = json_opts.bonding_balance;
 	transport->urma_opts.bonding_multipath = json_opts.bonding_multipath;
 	transport->urma_opts.numa_affinity = json_opts.numa_affinity;
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (json_opts.reliability_enable) {
+		transport->urma_opts.reliability_enable = true;
+	}
+	if (json_opts.reliability_send_jettys != 0) {
+		transport->urma_opts.reliability_send_jettys = json_opts.reliability_send_jettys;
+	}
+	if (json_opts.reliability_send_timeout_ms != 0) {
+		transport->urma_opts.reliability_send_timeout_ms = json_opts.reliability_send_timeout_ms;
+	}
+	if (opts->transport_specific != NULL) {
+		transport->urma_opts.reliability_probe = json_opts.reliability_probe;
+	}
+	transport->rel_enabled = transport->urma_opts.reliability_enable;
+	if (transport->rel_enabled) {
+		if (transport->urma_opts.transport_mode != URMA_TM_RM ||
+		    transport->urma_opts.capsule_transport != SPDK_URMA_CAPSULE_TRANSPORT_TCP ||
+		    transport->urma_opts.numa_affinity ||
+		    transport->urma_opts.reliability_path_count != 1) {
+			SPDK_ERRLOG("URMA reliability requires RM, TCP capsule, no NUMA affinity "
+				    "and one configured rail (v5)\n");
+			free(json_opts.dev_name);
+			free(json_opts.trans_mode);
+			free(json_opts.capsule_transport);
+			free(json_opts.tp_type);
+			pthread_rwlock_destroy(&transport->import_cache_lock);
+			free(transport);
+			return NULL;
+		}
+	}
+#else
+	if (json_opts.reliability_enable) {
+		SPDK_ERRLOG("reliability requested but CONFIG_URMA_RELIABILITY is disabled\n");
+		free(json_opts.dev_name);
+		free(json_opts.trans_mode);
+		free(json_opts.capsule_transport);
+		free(json_opts.tp_type);
+		pthread_rwlock_destroy(&transport->import_cache_lock);
+		free(transport);
+		return NULL;
+	}
+#endif
 	free(json_opts.dev_name);
 	free(json_opts.trans_mode);
 	free(json_opts.capsule_transport);
@@ -1682,6 +2023,14 @@ nvmf_urma_dump_opts(struct spdk_nvmf_transport *base, struct spdk_json_write_ctx
 	spdk_json_write_named_bool(w, "bonding_balance", transport->urma_opts.bonding_balance);
 	spdk_json_write_named_bool(w, "bonding_multipath", transport->urma_opts.bonding_multipath);
 	spdk_json_write_named_bool(w, "numa_affinity", transport->urma_opts.numa_affinity);
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	spdk_json_write_named_bool(w, "reliability_enable", transport->urma_opts.reliability_enable);
+	spdk_json_write_named_uint32(w, "reliability_send_jettys",
+				     transport->urma_opts.reliability_send_jettys);
+	spdk_json_write_named_bool(w, "reliability_probe", transport->urma_opts.reliability_probe);
+	spdk_json_write_named_uint32(w, "reliability_send_timeout_ms",
+				     transport->urma_opts.reliability_send_timeout_ms);
+#endif
 	spdk_json_write_named_uint32(w, "effective_max_io_size", transport->urma_opts.max_io_size);
 	spdk_iobuf_get_opts(&iobuf, sizeof(iobuf));
 	spdk_json_write_named_uint32(w, "iobuf_small_bufsize", iobuf.small_bufsize);
@@ -1972,6 +2321,10 @@ nvmf_urma_disconnect_qpair_at(struct nvmf_urma_qpair *uqpair, const char *caller
 #define nvmf_urma_disconnect_qpair(qpair) \
 	nvmf_urma_disconnect_qpair_at((qpair), __func__, __LINE__)
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+static void nvmf_urma_rel_reap_deferred(struct nvmf_urma_qpair *uqpair);
+#endif
+
 /* Every completion-enabled WR owns a lifetime reference before it becomes
  * visible to the device.  A polled CR keeps that same reference while it is in
  * a stack batch or queued to the qpair thread, so neither window is invisible
@@ -1979,8 +2332,49 @@ nvmf_urma_disconnect_qpair_at(struct nvmf_urma_qpair *uqpair, const char *caller
 static bool
 nvmf_urma_qpair_drained(struct nvmf_urma_qpair *uqpair)
 {
-	return TAILQ_EMPTY(&uqpair->working_reqs) &&
-	       spdk_urma_lifetime_refs(&uqpair->lifetime) == 0;
+	if (!TAILQ_EMPTY(&uqpair->working_reqs) ||
+	    spdk_urma_lifetime_refs(&uqpair->lifetime) != 0) {
+		return false;
+	}
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->rel_dev != NULL) {
+		nvmf_urma_rel_reap_deferred(uqpair);
+		if (!TAILQ_EMPTY(&uqpair->rel_deferred)) {
+			return false;
+		}
+		for (int i = 0; i < NVMF_URMA_REL_CACHE_SIZE; i++) {
+			struct nvmf_urma_rel_local_cache *lc = &uqpair->rel_local_cache[i];
+			struct nvmf_urma_rel_remote_cache *rc = &uqpair->rel_remote_cache[i];
+
+			if (lc->used) {
+				int rc = urma_rel_release_segment(uqpair->rel_dev, lc->handle);
+
+				if (rc == -EBUSY) {
+					return false;
+				}
+				lc->used = false;
+				lc->handle = NULL;
+			}
+			if (rc->used) {
+				int rc2 = urma_rel_release_segment(uqpair->rel_dev, rc->handle);
+
+				if (rc2 == -EBUSY) {
+					return false;
+				}
+				rc->used = false;
+				rc->handle = NULL;
+			}
+		}
+		if (!uqpair->rel_closed) {
+			(void)urma_rel_device_begin_stop(uqpair->rel_dev);
+			if (urma_rel_device_close(uqpair->rel_dev) != 0) {
+				return false;
+			}
+			uqpair->rel_closed = true;
+		}
+	}
+#endif
+	return true;
 }
 
 static bool
@@ -2008,6 +2402,309 @@ nvmf_urma_unimport_transient(struct nvmf_urma_req *ureq)
 	return true;
 }
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+static int nvmf_urma_process_completion(const urma_cr_t *completion);
+static int nvmf_urma_send_response(struct nvmf_urma_req *ureq);
+
+static void
+nvmf_urma_rel_defer(struct nvmf_urma_qpair *uqpair, urma_target_seg_t *local,
+		    urma_target_seg_t *remote)
+{
+	struct nvmf_urma_rel_deferred *d;
+
+	if (local == NULL && remote == NULL) {
+		return;
+	}
+	d = calloc(1, sizeof(*d));
+	if (d == NULL) {
+		SPDK_ERRLOG("URMA reliability deferred segment allocation failed\n");
+		return;
+	}
+	d->local = local;
+	d->remote = remote;
+	TAILQ_INSERT_TAIL(&uqpair->rel_deferred, d, link);
+}
+
+static void
+nvmf_urma_rel_reap_deferred(struct nvmf_urma_qpair *uqpair)
+{
+	struct nvmf_urma_rel_deferred *d, *tmp;
+
+	TAILQ_FOREACH_SAFE(d, &uqpair->rel_deferred, link, tmp) {
+		bool done = true;
+
+		if (d->local != NULL) {
+			int rc = urma_rel_release_segment(uqpair->rel_dev, d->local);
+
+			if (rc == 0) {
+				d->local = NULL;
+			} else if (rc == -EBUSY) {
+				done = false;
+			} else {
+				SPDK_ERRLOG("URMA reliability local segment release rc=%d\n", rc);
+				d->local = NULL;
+			}
+		}
+		if (d->remote != NULL) {
+			int rc = urma_rel_release_segment(uqpair->rel_dev, d->remote);
+
+			if (rc == 0) {
+				d->remote = NULL;
+			} else if (rc == -EBUSY) {
+				done = false;
+			} else {
+				SPDK_ERRLOG("URMA reliability remote segment release rc=%d\n", rc);
+				d->remote = NULL;
+			}
+		}
+		if (done) {
+			TAILQ_REMOVE(&uqpair->rel_deferred, d, link);
+			free(d);
+		}
+	}
+}
+
+static void
+nvmf_urma_rel_release_req_segments(struct nvmf_urma_req *ureq)
+{
+	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(ureq->req.qpair);
+	urma_target_seg_t *local = ureq->rel_local_seg;
+	urma_target_seg_t *remote = ureq->rel_remote_seg;
+
+	if (ureq->rel_local_cached) {
+		local = NULL;
+	}
+	if (ureq->rel_remote_cached) {
+		remote = NULL;
+	}
+	ureq->rel_local_seg = NULL;
+	ureq->rel_remote_seg = NULL;
+	ureq->rel_local_cached = false;
+	ureq->rel_remote_cached = false;
+	if (local == NULL && remote == NULL) {
+		return;
+	}
+	nvmf_urma_rel_defer(uqpair, local, remote);
+	nvmf_urma_rel_reap_deferred(uqpair);
+}
+
+static void
+nvmf_urma_rel_wait_remove(struct nvmf_urma_req *ureq)
+{
+	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(ureq->req.qpair);
+
+	if (ureq->rel_waiting) {
+		TAILQ_REMOVE(&uqpair->rel_wait, ureq, rel_link);
+		ureq->rel_waiting = false;
+	}
+}
+
+static void
+nvmf_urma_rel_wait_enqueue(struct nvmf_urma_req *ureq, bool push)
+{
+	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(ureq->req.qpair);
+
+	if (!ureq->rel_waiting) {
+		ureq->rel_push = push;
+		ureq->rel_waiting = true;
+		TAILQ_INSERT_TAIL(&uqpair->rel_wait, ureq, rel_link);
+	}
+}
+
+static int
+nvmf_urma_rel_post_data(struct nvmf_urma_req *ureq, bool push)
+{
+	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(ureq->req.qpair);
+	uint32_t length = ureq->req.length;
+	void *local_addr = push && ureq->exchange.dma_source ?
+			   ureq->exchange.dma_source : ureq->req.iov[0].iov_base;
+	uint32_t lane = 0;
+	uint64_t cookie = (uint64_t)(uintptr_t)&ureq->cqe;
+	int rc;
+
+	if (uqpair->rel_dev == NULL || uqpair->rel_target == NULL) {
+		return -ESHUTDOWN;
+	}
+	if (ureq->req.iovcnt != 1 || local_addr == NULL || length == 0) {
+		return -ENOTSUP;
+	}
+	if (ureq->rel_local_seg == NULL) {
+		urma_target_seg_t *handle = NULL;
+		bool cached = false;
+
+		for (int i = 0; i < NVMF_URMA_REL_CACHE_SIZE; i++) {
+			struct nvmf_urma_rel_local_cache *e = &uqpair->rel_local_cache[i];
+
+			if (e->used && e->addr == local_addr && e->length == length) {
+				handle = e->handle;
+				cached = true;
+				break;
+			}
+		}
+		if (handle == NULL) {
+			handle = urma_rel_register_local(
+					 uqpair->rel_dev, local_addr, length,
+					 URMA_ACCESS_READ | URMA_ACCESS_WRITE);
+			if (handle == NULL) {
+				SPDK_ERRLOG("URMA reliability local register failed qid=%u len=%u\n",
+					    uqpair->qpair.qid, length);
+				return -ENOMEM;
+			}
+			for (int i = 0; i < NVMF_URMA_REL_CACHE_SIZE; i++) {
+				struct nvmf_urma_rel_local_cache *e = &uqpair->rel_local_cache[i];
+
+				if (!e->used) {
+					e->used = true;
+					e->addr = local_addr;
+					e->length = length;
+					e->handle = handle;
+					cached = true;
+					break;
+				}
+			}
+		}
+		ureq->rel_local_seg = handle;
+		ureq->rel_local_cached = cached;
+	}
+	if (ureq->rel_remote_seg == NULL) {
+		urma_target_seg_t *handle = NULL;
+		bool cached = false;
+
+		for (int i = 0; i < NVMF_URMA_REL_CACHE_SIZE; i++) {
+			struct nvmf_urma_rel_remote_cache *e = &uqpair->rel_remote_cache[i];
+
+			if (e->used &&
+			    memcmp(&e->seg, &ureq->remote_data.seg, sizeof(e->seg)) == 0) {
+				handle = e->handle;
+				cached = true;
+				break;
+			}
+		}
+		if (handle == NULL) {
+			handle = urma_rel_import_remote(
+					 uqpair->rel_dev, &ureq->remote_data.seg, 1,
+					 &lane, URMA_ACCESS_READ | URMA_ACCESS_WRITE);
+			if (handle == NULL) {
+				SPDK_ERRLOG("URMA reliability remote import failed qid=%u cid=%u\n",
+					    uqpair->qpair.qid, ureq->cmd.nvme_cmd.cid);
+				nvmf_urma_rel_release_req_segments(ureq);
+				return -EIO;
+			}
+			for (int i = 0; i < NVMF_URMA_REL_CACHE_SIZE; i++) {
+				struct nvmf_urma_rel_remote_cache *e = &uqpair->rel_remote_cache[i];
+
+				if (!e->used) {
+					e->used = true;
+					e->seg = ureq->remote_data.seg;
+					e->handle = handle;
+					cached = true;
+					break;
+				}
+			}
+		}
+		ureq->rel_remote_seg = handle;
+		ureq->rel_remote_cached = cached;
+	}
+	if (!spdk_urma_lifetime_try_get(&uqpair->lifetime)) {
+		return -ESHUTDOWN;
+	}
+	ureq->post_tick = spdk_get_ticks();
+	rc = urma_rel_post_rw(uqpair->rel_dev, !push, uqpair->rel_target,
+			      ureq->rel_local_seg, local_addr, ureq->rel_remote_seg,
+			      (void *)(uintptr_t)ureq->remote_data.address, length,
+			      cookie, 0);
+	if (rc != 0) {
+		spdk_urma_lifetime_put(&uqpair->lifetime);
+		if (rc == -EAGAIN) {
+			return rc;
+		}
+		SPDK_ERRLOG("URMA reliability data post failed qid=%u cid=%u push=%d rc=%d\n",
+			    uqpair->qpair.qid, ureq->cmd.nvme_cmd.cid, push, rc);
+		nvmf_urma_rel_release_req_segments(ureq);
+		return rc;
+	}
+	ureq->state = push ? NVMF_URMA_REQ_PUSHING : NVMF_URMA_REQ_PULLING;
+	return 0;
+}
+
+static void
+nvmf_urma_rel_retry_wait(struct nvmf_urma_qpair *uqpair, int *total)
+{
+	struct nvmf_urma_req *ureq, *tmp;
+
+	TAILQ_FOREACH_SAFE(ureq, &uqpair->rel_wait, rel_link, tmp) {
+		bool push = ureq->rel_push;
+		int rc;
+
+		if (spdk_urma_lifetime_is_closing(&uqpair->lifetime)) {
+			nvmf_urma_rel_wait_remove(ureq);
+			nvmf_urma_rel_release_req_segments(ureq);
+			nvmf_urma_release_req(ureq);
+			continue;
+		}
+		rc = nvmf_urma_rel_post_data(ureq, push);
+		if (rc == -EAGAIN) {
+			continue;
+		}
+		nvmf_urma_rel_wait_remove(ureq);
+		if (rc != 0) {
+			ureq->rsp.nvme_cpl.status.sct = SPDK_NVME_SCT_GENERIC;
+			ureq->rsp.nvme_cpl.status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+			if (nvmf_urma_send_response(ureq) != 0) {
+				nvmf_urma_disconnect_qpair(uqpair);
+			}
+		}
+		if (total != NULL) {
+			(*total)++;
+		}
+	}
+}
+
+static void
+nvmf_urma_rel_poll_qpair(struct nvmf_urma_qpair *uqpair, int *total)
+{
+	urma_cr_t records[32];
+	bool unknown[32];
+
+	if (uqpair->rel_dev == NULL) {
+		return;
+	}
+	nvmf_urma_rel_reap_deferred(uqpair);
+	nvmf_urma_rel_retry_wait(uqpair, total);
+	for (;;) {
+		int n = urma_rel_poll(uqpair->rel_dev, records, unknown,
+				      SPDK_COUNTOF(records));
+		if (n <= 0) {
+			if (n < 0) {
+				SPDK_ERRLOG("URMA reliability poll failed qid=%u rc=%d\n",
+					    uqpair->qpair.qid, n);
+				nvmf_urma_disconnect_qpair(uqpair);
+			}
+			break;
+		}
+		for (int i = 0; i < n; i++) {
+			urma_cr_t cr = records[i];
+
+			if (unknown[i]) {
+				/* Ambiguous DMA completion: never report success and
+				 * never replay the WR. */
+				cr.status = URMA_CR_WR_FLUSH_ERR;
+				cr.completion_len = 0;
+				nvmf_urma_disconnect_qpair(uqpair);
+			}
+			if (nvmf_urma_process_completion(&cr) < 0) {
+				nvmf_urma_disconnect_qpair(uqpair);
+				break;
+			}
+			if (total != NULL) {
+				(*total)++;
+			}
+		}
+	}
+	nvmf_urma_rel_reap_deferred(uqpair);
+}
+#endif
+
 static int
 nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 {
@@ -2028,6 +2725,9 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 	if (!nvmf_urma_unimport_transient(ureq)) {
 		return 0;
 	}
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	nvmf_urma_rel_release_req_segments(ureq);
+#endif
 
 	/* SE_Review #2: 错误路径（数据搬运 post 失败、CR 错误）可能在
 	 * nvmf_urma_req_complete() 之前直接走响应，而 rsp 在收命令时被清零。
@@ -2043,7 +2743,7 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 	rsp.cpl = ureq->rsp.nvme_cpl;
 
 	hdr.magic = SPDK_URMA_WIRE_MAGIC;
-	hdr.version = SPDK_URMA_WIRE_VERSION;
+	hdr.version = spdk_urma_wire_version_for(&uqpair->transport->urma_opts);
 	hdr.type = SPDK_URMA_MSG_CAPSULE_RSP;
 	hdr.length = sizeof(rsp);
 	hdr.qid = uqpair->qpair.qid;
@@ -2276,6 +2976,11 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 {
 	struct nvmf_urma_qpair *uqpair = nvmf_urma_qpair(ureq->req.qpair);
 	struct spdk_urma_device *device = uqpair->device;
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->rel_dev != NULL) {
+		return nvmf_urma_rel_post_data(ureq, push);
+	}
+#endif
 	urma_sge_t local_sge = {}, remote_sge = {};
 	urma_jfs_wr_t wr = {}, *bad_wr = NULL;
 	bondp_jfs_wr_t affinity_wr = {};
@@ -2503,7 +3208,15 @@ nvmf_urma_buffers_ready(struct nvmf_urma_req *ureq)
 		ureq->req.iobuf_exchange = &ureq->exchange;
 	}
 	if (ureq->req.xfer == SPDK_NVME_DATA_HOST_TO_CONTROLLER) {
-		if (nvmf_urma_post_data(ureq, false) != 0) {
+		int post_rc = nvmf_urma_post_data(ureq, false);
+
+		if (post_rc == -EAGAIN) {
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+			nvmf_urma_rel_wait_enqueue(ureq, false);
+#endif
+			return;
+		}
+		if (post_rc != 0) {
 			struct spdk_nvmf_qpair *qpair = ureq->req.qpair;
 
 			ureq->rsp.nvme_cpl.status.sct = SPDK_NVME_SCT_GENERIC;
@@ -2698,7 +3411,8 @@ nvmf_urma_receive_capsule(struct nvmf_urma_qpair *uqpair)
 	uqpair->pending_peek_tick = 0; /* full capsule arrived; marker consumed */
 	uint64_t t_parse0 = spdk_get_ticks(); /* Modified By Yida(v3): W4a parse start */
 	if (nvmf_urma_read_full(uqpair->fd, &hdr, sizeof(hdr)) != 0 ||
-	    hdr.magic != SPDK_URMA_WIRE_MAGIC || hdr.version != SPDK_URMA_WIRE_VERSION ||
+	    hdr.magic != SPDK_URMA_WIRE_MAGIC ||
+	    hdr.version != spdk_urma_wire_version_for(&uqpair->transport->urma_opts) ||
 	    hdr.type != SPDK_URMA_MSG_CAPSULE_CMD ||
 	    nvmf_urma_read_full(uqpair->fd, &capsule, hdr.length) != 0) {
 		return -EPROTO;
@@ -3342,6 +4056,13 @@ nvmf_urma_poll_group_poll(struct spdk_nvmf_transport_poll_group *base)
 		}
 	}
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	TAILQ_FOREACH_SAFE(uqpair, &group->qpairs, link, tmp) {
+		if (uqpair->rel_dev != NULL) {
+			nvmf_urma_rel_poll_qpair(uqpair, &total);
+		}
+	}
+#endif
 	total += nvmf_urma_poll_retry_responses(group);
 	if (transport->urma_opts.capsule_transport == SPDK_URMA_CAPSULE_TRANSPORT_URMA) {
 		return hard_err != 0 ? hard_err : total;
@@ -3462,6 +4183,10 @@ nvmf_urma_release_req(struct nvmf_urma_req *ureq)
 		}
 
 	}
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	nvmf_urma_rel_wait_remove(ureq);
+	nvmf_urma_rel_release_req_segments(ureq);
+#endif
 	/* Modified By Yida: if local_region was cached, keep it cached for future I/O reuse */
 	if (ureq->local_region != NULL && ureq->cache_entry == NULL &&
 	    !ureq->local_region_external) {
@@ -3532,8 +4257,16 @@ nvmf_urma_req_complete(struct spdk_nvmf_request *req)
 	}
 	if (spdk_nvme_cpl_is_success(&ureq->rsp.nvme_cpl) &&
 	    req->xfer == SPDK_NVME_DATA_CONTROLLER_TO_HOST && req->length != 0) {
-		if (nvmf_urma_post_data(ureq, true) == 0) {
+		int post_rc = nvmf_urma_post_data(ureq, true);
+
+		if (post_rc == 0) {
 			return;
+		}
+		if (post_rc == -EAGAIN) {
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+			nvmf_urma_rel_wait_enqueue(ureq, true);
+			return;
+#endif
 		}
 		ureq->rsp.nvme_cpl.status.sct = SPDK_NVME_SCT_GENERIC;
 		ureq->rsp.nvme_cpl.status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
@@ -3548,6 +4281,19 @@ nvmf_urma_qpair_destroy_endpoints(struct nvmf_urma_qpair *uqpair)
 {
 	bool destroyed = true;
 
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->rel_dev != NULL && !uqpair->rel_closed) {
+		int rel_rc;
+
+		(void)urma_rel_device_begin_stop(uqpair->rel_dev);
+		rel_rc = urma_rel_device_close(uqpair->rel_dev);
+		if (rel_rc != 0) {
+			destroyed = false;
+		} else {
+			uqpair->rel_closed = true;
+		}
+	}
+#endif
 	for (uint32_t i = 0; i < uqpair->jetty_count; i++) {
 		if (uqpair->target_jettys != NULL && uqpair->target_jettys[i] != NULL) {
 			if (uqpair->device != NULL &&
@@ -3579,6 +4325,15 @@ nvmf_urma_qpair_destroy_endpoints(struct nvmf_urma_qpair *uqpair)
 static void
 nvmf_urma_qpair_flush(struct nvmf_urma_qpair *uqpair)
 {
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	struct nvmf_urma_req *wait_req, *wait_tmp;
+
+	TAILQ_FOREACH_SAFE(wait_req, &uqpair->rel_wait, rel_link, wait_tmp) {
+		nvmf_urma_rel_wait_remove(wait_req);
+		nvmf_urma_rel_release_req_segments(wait_req);
+		nvmf_urma_release_req(wait_req);
+	}
+#endif
 	urma_jetty_attr_t attr = {
 		.mask = JETTY_STATE,
 		.state = URMA_JETTY_STATE_ERROR,
@@ -3709,6 +4464,16 @@ nvmf_urma_qpair_drain_finish(struct nvmf_urma_qpair *uqpair)
 	assert(nvmf_urma_qpair_drained(uqpair));
 
 	(void)nvmf_urma_qpair_destroy_endpoints(uqpair);
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->rel_dev != NULL) {
+		nvmf_urma_rel_reap_deferred(uqpair);
+		/* Device::close() releases imported targets and segments. */
+		uqpair->rel_target = NULL;
+		urma_rel_device_destroy(uqpair->rel_dev);
+		uqpair->rel_dev = NULL;
+		uqpair->rel_closed = false;
+	}
+#endif
 	free(uqpair->target_jettys);
 	free(uqpair->jettys);
 	free(uqpair->jfrs);
@@ -3740,6 +4505,11 @@ nvmf_urma_drain_poll(void *arg)
 	struct nvmf_urma_qpair *uqpair = arg;
 
 	/* The qpair may already be absent from its transport poll group. */
+#ifdef SPDK_CONFIG_URMA_RELIABILITY
+	if (uqpair->rel_dev != NULL) {
+		nvmf_urma_rel_poll_qpair(uqpair, NULL);
+	}
+#endif
 	(void)nvmf_urma_retry_responses(uqpair);
 	(void)nvmf_urma_qpair_quiesce_receives(uqpair);
 	if (nvmf_urma_qpair_drained(uqpair)) {

@@ -25,8 +25,12 @@
 #define SPDK_URMA_RX_QUIESCE_BUDGET 4096
 
 #define SPDK_URMA_WIRE_MAGIC 0x41524d55u /* "URMA", little endian */
-/* v7 adds request-owned segment lifetime; v6 targets cache every import. */
+/* v7 adds request-owned segment lifetime; v6 targets cache every import.
+ * v8 adds the optional reliability endpoint block (ub_reliability Device). */
 #define SPDK_URMA_WIRE_VERSION 7
+#define SPDK_URMA_WIRE_VERSION_RELIABLE 8
+#define SPDK_URMA_MAX_REL_PATHS 4
+#define SPDK_URMA_REL_DEFAULT_SEND_JETTYS 6
 #define SPDK_URMA_MAX_RJETTY_SIZE (16 * 1024)
 #define SPDK_URMA_MAX_SEG_CTX_SIZE 4096
 #define SPDK_URMA_MAX_JETTY_PER_EP 32
@@ -120,6 +124,25 @@ struct spdk_urma_data_desc {
 	uint8_t reserved[2];
 };
 
+/* v8 reliability handshake block, appended after the v7 endpoint descriptor
+ * and its rjetty contexts. The base v7 structures keep their wire layout. */
+struct spdk_urma_rel_path_desc {
+	uint32_t path_id;
+	uint32_t rjetty_length;
+	uint32_t probe_length;
+	uint32_t reserved;
+	uint64_t topology_epoch;
+	uint64_t target_epoch;
+};
+
+struct urma_rel_device;
+
+struct spdk_urma_rel_ep_desc {
+	uint64_t incarnation;
+	uint32_t path_count;
+	uint32_t reserved;
+};
+
 #define SPDK_URMA_DATA_TRANSIENT (1u << 0)
 
 struct spdk_urma_capsule_cmd {
@@ -186,7 +209,21 @@ struct spdk_urma_transport_opts {
 	bool bonding_multipath;
 	bool numa_affinity;
 	bool electrical_network;
+	/* ub_reliability Device data-plane integration (RM, TCP capsule). */
+	bool reliability_enable;
+	uint32_t reliability_send_jettys;
+	bool reliability_probe;
+	uint32_t reliability_send_timeout_ms;
+	uint32_t reliability_path_count;
+	char reliability_dev_names[SPDK_URMA_MAX_REL_PATHS][URMA_MAX_NAME];
 };
+
+static inline uint16_t
+spdk_urma_wire_version_for(const struct spdk_urma_transport_opts *opts)
+{
+	return opts != NULL && opts->reliability_enable ?
+	       SPDK_URMA_WIRE_VERSION_RELIABLE : SPDK_URMA_WIRE_VERSION;
+}
 
 struct spdk_urma_host_staging_pool;
 struct spdk_urma_host_staging_slot;
@@ -264,7 +301,20 @@ void spdk_urma_get_host_memory_stats(struct spdk_urma_host_memory_stats *stats);
 
 /* HELLO owns the provider bytes until every peer jetty has been imported. */
 int spdk_urma_hello_data_length(const struct spdk_urma_endpoint_desc *desc,
-			      uint32_t frame_length, size_t *data_length);
+				 uint32_t frame_length, size_t *data_length);
+int spdk_urma_hello_reliable_length(const struct spdk_urma_endpoint_desc *desc,
+				    uint32_t frame_length, size_t *rjetty_length,
+				    size_t *rel_length);
+int spdk_urma_rel_parse_ep(const uint8_t *rel_data, size_t rel_length,
+			   const struct spdk_urma_rel_ep_desc **ep,
+			   const struct spdk_urma_rel_path_desc **paths,
+			   const uint8_t **rjetty_data, const uint8_t **probe_data,
+			   size_t *rjetty_length, size_t *probe_length);
+int spdk_urma_rel_build_ep(uint64_t incarnation, uint32_t path_count,
+			   const struct spdk_urma_rel_path_desc *paths,
+			   const uint8_t *const *rjetty,
+			   const uint8_t *const *probe,
+			   uint8_t **out, size_t *out_length);
 int spdk_urma_export_rjettys(struct spdk_urma_device *device, urma_jetty_t **jettys,
 			   struct spdk_urma_endpoint_desc *desc, uint8_t **data);
 int spdk_urma_import_rjetty(struct spdk_urma_device *device,
