@@ -8805,3 +8805,56 @@ ip route | head -20
 **说明（外部决策，供参考）**：Target 存储先用 **loop.img 模拟盘**
 （与 133 Phase 1 相同做法，不依赖 node3 物理盘状态），两节点验证
 跑通后再评估切真盘；本批只盘点，不部署。
+
+### 指令 2026-12-25 #117：批次 P3-02（node5 单机部署 + 编译 + 回环回归：-M cpu → -M npu）
+
+**背景**：node5 是我方独占 NPU 机（950PR / CANN 9.1.0 / 驱动
+25.6.rc1 / 当前无进程）。node3 仍被用户占用，**本批完全不碰 node3**；
+先在 node5 上完成「代码 + 编译 + 单机回环回归」——这同时补上
+P2-82 延后的运行时复跑，并检验 950PR + rc1 新环境。
+
+**A. 代码与依赖（node5）**：
+```bash
+# 1) 取代码 nds_v2（若 node5 可访问 GitHub 则 clone；否则经你本机
+#    archive/scp，方式照旧）：
+#    git clone -b nds_v2 https://github.com/yyyuanhao426-hash/spdk.git <dir>
+#    核对：HEAD 应含 cd4ea2724（最新）；4 文件 md5 =
+#      38f05de5…(urma_perf_npu.c) / 79c10531…(nvme_urma.c) /
+#      913267ca…(nvme_urma_internal.h) / d2f686da…(nvmf/urma.c)
+# 2) 建依赖（缺则装/报回）：gcc make python3 pkg-config numactl
+#    libnuma-devel openssl-devel 等；dpdk 子模块：
+#    git submodule update --init --recursive dpdk
+# 3) 编译环境按 133 已验证方式：系统 /usr/lib64/liburma（CCDK ABI）+
+#    CCDK 兼容头（若 node5 无现成 ccdkcompat，按 configure 需要从
+#    CANN/系统自带 URMA 头生成，或先报回缺什么）
+```
+- 若 node5 缺 **libnds.so / nds.h**（colleague_c CCDK 产物）：**记录并
+  停下报回**（先做 -M cpu 部分，-M npu 待补库）。
+
+**B. 编译**：
+```bash
+./configure ...（参数按 133 成功配置；日志留证）
+nice -n 10 make -j$(nproc)   # 或 -j16/-j32
+# 记录产物：build/bin/nvmf_tgt、build/examples/urma_perf 的 md5
+```
+
+**C. 单机回环回归（node5 上两个进程；target 用 loop.img 模拟盘）**：
+```bash
+# 1) -M cpu（不依赖 libnds，先验证构建+传输层）：
+#    nvmf_tgt（loop.img + bdev_aio + listener 4420）
+#    urma_perf -M cpu -T 1 -b 8 -o 4096 -t 10 → errors=0
+# 2) -M npu（需 libnds ready；设备选择按 P2-70 规则）：
+#    # 若默认设备报 status=4/9，按 P2-70 的结论重新确认能路由 RA eid
+#    # 的设备（遍历 udmac* 尝试，或只读查看 eid/设备表），记录最终
+#    # SPDK_URMA_DEV_NAME 取值（不预设 =133 的 udmac1d1e2）
+#    urma_perf -M npu -T 1 -b 8 -o 4096 -t 20 → errors=0、预检通过
+#    urma_perf -M npu -T 1 -b 1 -o 4096 -t 10 → errors=0
+# 3) 记录：completed/errors/带宽/IOPS/avg+p99、连接 -125/-5、
+#    最终设备名、libnds 加载路径（"NDS (libnds full stack) ready"）
+```
+
+**D. 清理与回传**：结束自己进程、释放大页；回传 A/B/C 全部原始结果
+（含任何报错原文）。注明「批次 P3-02 完毕」。
+
+**说明**：node3 的任何盘点/操作等用户释放后再做（见 #116 B）；
+本批只动 node5。
