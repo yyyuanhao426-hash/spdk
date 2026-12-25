@@ -8952,3 +8952,36 @@ QA/用户侧处理（驱动/固件匹配或库冲突）。
 
 **回传**：A 干净环境结果 + B 证据 + D 结果（若有），注明
 「批次 P3-03 完毕」。
+
+### 回执导入 2026-12-25 #P303（批次 P3-03：node5 507033 归因——驱动/固件版本不匹配，非库冲突）
+
+**判定：A ✅ 干净环境（env -i，source/不 source ascend_cann.sh 两种）
+最小 ACL 程序结果一致：aclInit=0、soc=Ascend950PR_957b、
+aclrtSetDevice(0)=507033；现场 env 只有 CANN 相关（无 URMA/UMDK），
+ldd 干净 → 排除库冲突。B 证据：dmesg 触发时刻
+`[ascend][ERROR][msg_chan][devdrv_get_token_val_urd 184] Get token_val
+failed.(ret=-95; dev_id=0)`；周期刷 `devdrv_manager_get_pcie_id_info
+failed`；**驱动 25.6.rc1 的 compatible_version_fw=[7.0.0,8.9.9] vs
+实装固件 9.0.0.200.200**；CANN 9.1.0；/dev/davinci0、davinci_manager、
+hisi_hdc 在，**无 /dev/devmm_svm**；plog/device 日志无 ERROR。
+C/D：507033 稳定复现 → 不重装/不重启，证据交 QA/用户侧（驱动/固件
+匹配或安装问题）。node5 仍无 libnds.so。**
+
+- **结论（外部）**：-M npu 目前两个阻塞都**不在我们代码**：
+  ① **node5 驱动 25.6.rc1 与固件 9.0.0.200.200 不匹配**
+  （compatible_version_fw=[7.0.0,8.9.9]）→ 需 QA/用户侧换成匹配的
+  驱动/固件（或回退固件）；② **node5 缺 libnds.so / nds.h**
+  （colleague_c CCDK 产物，133 上曾在 colleague_c_repo/output/
+  libnds.so）→ 需向同事C 要构建物+头；或驱动修好后先试代码自带
+  libra fallback。
+- **还欠**：P3-01 的 node3 只读盘点结果（尤其 `nvme list` 判据）
+  尚未回传——真两节点+真盘方案的关键前提。
+
+### 状态：等待外部修复（无新测试指令）
+
+1. **QA/用户侧**：修复 node5 驱动/固件匹配（当前 driver 25.6.rc1 ↔
+   fw 9.0.0.200.200 不兼容；参考 133 可用组合 driver 25.6.rc2）→
+   修好后最小 ACL 程序应能过 507033。
+2. **用户侧**：向同事C 取 libnds.so + nds.h（同 133 版本）。
+3. **测试 agent**：等驱动修好 + libnds 到位后，再出指令做 -M npu；
+   同时补 P3-01 node3 只读盘点（若尚未做）。
