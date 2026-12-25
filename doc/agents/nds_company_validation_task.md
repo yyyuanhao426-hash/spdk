@@ -8874,3 +8874,81 @@ nice -n 10 make -j$(nproc)   # 或 -j16/-j32
   的 `nvme list` / `lsblk` 原始输出是判据。
 - 两节点首次部署还需确认：node3 的 UB 设备与 eid、node3 → node5
   RA eid 的可达性（chip/设备选择可能不同于 133 单机经验）。
+
+### 回执导入 2026-12-25 #P302（批次 P3-02：node5 部署+编译+-M cpu 回环✅；-M npu 受阻：libnds 缺失 + 507033）
+
+**判定：A ✅ 代码 archive c33821735 到位（4 文件 md5 一致，此前差异=
+Windows autocrlf 换行）；依赖离线补齐；ABI 探针 sizeof(urma_rjetty_t)
+=48 / offsetof(tp_type)=40 / sizeof(flag)=4 与 CCDK 一致。B ✅ 静态
+构建成功：nvmf_tgt=0e98524a…、urma_perf=38e03026…（-h 含 npu/
+npu-staged）。C-1 ✅ -M cpu 单机回环：completed=5674 errors=0、
+Preflight 通过、2.21 MiB/s / 566.93 IOPS。C-2 ❌ -M npu 受阻：
+① node5 缺 libnds.so / nds.h；② aclrtSetDevice(0) 报 507033
+（ACL_ERROR_RT_DEV_SETUP_ERROR），最小 AscendCL 程序亦复现；
+dmesg: devdrv_get_token_val_urd ... Get token_val failed (ret=-95)
++ devdrv_manager_get_pcie_id_info failed 刷屏（npu-smi Health OK、
+ubse/ubsmd active）。D ✅ 清理完成。**
+
+- **3 个环境差异（记录）**：共享构建下 spdk_nvme.map 隐藏
+  nvme_urma_region_registry_* → 改回默认静态；isa-l 被 configure
+  GAS 版本判断关掉（走 SPDK 自带 crc64，不影响）；urma_perf_npu.c
+  需 `make ... C_SRCS="urma_perf.c urma_perf_npu.c"`（P2-54 已知）。
+- **待决策 3 项**（回执原文的 3 项未随本条消息贴出；按现有信息
+  外部判断如下，若原文不同以原文为准）：
+  1. **507033**：最小 ACL 程序即失败 → 与 SPDK/NDS 代码无关，属
+     node5 昇腾栈/驱动环境。先排除**库冲突**（133 历史：LD_LIBRARY_PATH
+     混入 UMDK liburma 曾致 507033）；再查 driver/firmware 匹配
+     （node5 驱动 25.6.rc1 vs 133 的 25.6.rc2、固件 9.0.0.200.200、
+     CANN 9.1.0；dmesg 的 token_val(-95)/pcie_id_info 失败提示驱动-
+     设备握手异常）→ 看 /var/log/npu/slog、必要时请 QA 重装驱动/固件。
+  2. **libnds.so / nds.h**：node5 缺。选项：(a) 向同事C 要 CCDK 产物
+     （133 上路径 colleague_c_repo/output/libnds.so）；(b) **先用
+     代码自带的 libra fallback**——无 libnds 时 npu 初始化自动走
+     hand-rolled RA 序列（npu_ra_init），V2 的整块注册/引用计数/
+     坐标发布同样覆盖 fallback 路径 → 若 ACL 恢复后 fallback 能通，
+     就不急需 libnds。两者都卡在 507033 先解决。
+  3. **node3 盘/UB/连通性**：待 P3-01 输出（真两节点方案的前提）。
+
+### 指令 2026-12-25 #118：批次 P3-03（node5 昇腾栈 507033 诊断——不碰 node3、不改代码）
+
+**背景**：node5 最小 AscendCL 程序即 507033，-M npu 无法进行。
+本批只做诊断/取证与可选的规避验证，不修改 nds 代码、不碰 node3。
+
+**A.（先查最可疑的环境）**：
+```bash
+# 1) 现场环境
+echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+cat /etc/profile.d/ascend_cann.sh 2>/dev/null | head -30
+env | grep -iE "ASCEND|LD_LIBRARY|URMA|UMDK|CANN" | sort
+# 2) 最小 ACL 程序在"干净环境"下复测（只用系统路径 + CANN）：
+env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  bash -lc 'source /etc/profile.d/ascend_cann.sh 2>/dev/null; <最小acl测试>'
+# 3) ldd 最小测试程序，检查是否加载了非系统/非CANN 的 liburma/libascendcl
+```
+
+**B.（取证据，供 QA/用户修驱动）**：
+```bash
+# 时间窗口内 dmesg（避免行数差）：
+#   dmesg -T | 截取 507033 发生时刻 ±30s 的 devdrv/devmng 相关行
+ls -lt /var/log/npu/slog/ 2>/dev/null | head    # 取最近 device-0 / host 日志关键行
+npu-smi info -t board -i 0 2>&1 | head -20
+ls -l /dev/davinci* 2>/dev/null
+cat /proc/driver/devdrv/* 2>/dev/null | head    # 若有
+# 记录：驱动版本、固件版本、CANN 版本、boot 时间
+```
+
+**C.（若 507033 仍在）**：不做重装/重启；把 A/B 证据带回，注明需
+QA/用户侧处理（驱动/固件匹配或库冲突）。
+
+**D.（若 507033 消失）**：
+```bash
+# 最小 ACL 程序 PASS 后，确认 npu provider 初始化（不跑完整回环）：
+# 只需确认 urma_perf -M npu 启动时：
+#   - "libnds unavailable" → 自动走 libra fallback？
+#   - 是否打出 "NDS (libnds full stack) ready"（应无）/
+#     "NDS (libra fallback) ready" 或类似
+# 不要求跑完整 I/O（等 node3 就绪做两节点真盘）。
+```
+
+**回传**：A 干净环境结果 + B 证据 + D 结果（若有），注明
+「批次 P3-03 完毕」。
