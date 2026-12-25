@@ -8985,3 +8985,52 @@ C/D：507033 稳定复现 → 不重装/不重启，证据交 QA/用户侧（驱
 2. **用户侧**：向同事C 取 libnds.so + nds.h（同 133 版本）。
 3. **测试 agent**：等驱动修好 + libnds 到位后，再出指令做 -M npu；
    同时补 P3-01 node3 只读盘点（若尚未做）。
+
+### 指令 2026-12-25 #119：批次 P3-04（node5 驱动/固件对齐修复——已授权可安装/重启）
+
+**背景**：P3-03 归因 507033 = node5 驱动 25.6.rc1 的
+compatible_version_fw=[7.0.0,8.9.9] vs 实装固件 9.0.0.200.200 不匹配。
+**用户已授权：node5 为个人独占机，可安装/重启/任意操作。** 本批
+把驱动/固件/CANN 对齐并验证 ACL 可用（**不碰 node3**）。
+
+**A. 现状记录 + 找可用包（先做，全部留档可回退）**：
+```bash
+cat /usr/local/Ascend/driver/version.info 2>/dev/null
+ls /usr/local/Ascend/ 2>/dev/null; ls /usr/local/Ascend/driver 2>/dev/null | head
+npu-smi info -t board -i 0
+upgrade-tool --device_index 0 --status 2>&1 | head
+uname -r; cat /etc/os-release | head -3
+# 找本机/本地仓库的驱动与固件包：
+find / /root /home /opt -maxdepth 4 \( -name "*npu-driver*" -o -name "*firmware*" -o -name "*.run" -o -name "*-hdk-*" \) 2>/dev/null | head -30
+rpm -qa 2>/dev/null | grep -iE "ascend|npu|hdk|driver" | head -20
+```
+记录：驱动版本、固件版本、driver 声明 compatible fw、CANN 版本、内核。
+
+**B. 对齐（优先方案 A）**：
+- **A（首选）：装支持固件 9.0.0.200.200 的驱动**（与 CANN 9.1.0
+  配套的版本；参考 133 跑通的 25.6.rc2 组合）——用找到的驱动包
+  安装（典型：`<driver>.run --full` 或 `--upgrade`，按包说明；
+  必要时卸载旧驱动后装新驱动）；需要时重启。
+- **B（无匹配驱动包时）：把固件回退到 ≤8.9.9**（需旧固件包）——
+  仅当 A 的包确实不存在时采用。
+- 若本机没有任何可用新包：**停下报回**（列出缺失的包名/版本，交
+  QA 提供），不要联网乱装。
+- 安装/重启后确认 `/dev/devmm_svm` 是否出现（当前缺失）。
+
+**C. 验证（三条全过才算修好）**：
+```bash
+ls -l /dev/devmm_svm /dev/davinci0 /dev/davinci_manager /dev/hisi_hdc 2>&1
+# 最小 ACL 程序（复用 P3-03 的 acl_min）：
+#   aclInit rc ?  aclrtSetDevice(0) rc ?（必须 = 0）  soc=Ascend950PR_957b
+npu-smi info; npu-smi info -t board -i 0
+dmesg -T | tail -200 | grep -iE "token_val|pcie_id_info|507033|devdrv" | tail -20
+```
+→ 期望：`aclrtSetDevice(0)=0`；dmesg 不再刷 token_val(-95)/
+pcie_id_info；npu-smi 正常。
+
+**D. 收尾与回传**：
+- 成功 → 记录新版本（driver/fw/CANN）、安装命令与日志、C 项输出；
+  顺便确认 `urma_perf -M npu` 启动时是否自动走 libra fallback
+  （无 libnds 时；只需看初始化日志，不跑完整回环）。
+- 失败 → 恢复原版本（记录回滚），带回全部日志与报错原文。
+- 注明「批次 P3-04 完毕」。
