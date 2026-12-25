@@ -8724,3 +8724,84 @@ dmesg 无新的 create_tpid -28，直接进入 B 跑三格，不必等待 4 小�
 （"每 15~30 分钟探测、最多 4 小时"仅适用于探测时仍被占用的情况）。
 其余要求不变（两侧 chip1、无 NDS env hack、仓库 d7960b921 重编
 二进制、D 项不触碰他人进程与共享 TP）。
+
+### 指令 2026-12-25 #116：批次 P3-01（新节点只读盘点：node5 NPU + node3 Target）
+
+**背景**：NDR/NDS 切换到自有机器：**node5 = NPU 机（Initiator）**、
+**node3 = 硬盘机（Target）**（当前仍被用户自用，晚点释放）。本批
+**纯只读盘点**，为两节点部署与首次真两节点验证做准备。
+
+**⚠️ 纪律（本批全程只读）**：不改配置、不装/不删文件、不重启服务
+（含 ubse/ubsmd）、不碰 node3 上的 NOF-268 进程与 4457 端口、不做
+压测/写盘。只跑查询命令。
+
+**A. node5（NPU 机）NDS 依赖专项盘点**：
+```bash
+hostname; uname -r; cat /etc/os-release | head -3; uname -m
+npu-smi info
+# CANN / Ascend
+ls /usr/local/Ascend 2>/dev/null; ls /etc/profile.d/ascend_cann.sh 2>/dev/null
+# NDS 关键库（libnds = colleague_c CCDK 全栈库；libra/liburma）
+ldconfig -p | grep -iE "nds|urma|ra\.so|acl"
+find /usr/local/Ascend /usr/lib64 /usr/include /opt /home -maxdepth 4 \
+     \( -name "libnds*" -o -name "nds*.h" \) 2>/dev/null | head -20
+ls -l /usr/lib64/liburma* 2>/dev/null
+ls /usr/include/ub/umdk/urma/ 2>/dev/null | head
+# 内核驱动
+lsmod | grep -E "udma|urma|ubcore|uburma|ubase|ubus|ummu"
+for m in ubcore uburma udma ummu ubus ubase; do echo "== $m"; modinfo $m 2>/dev/null | grep -E "^(filename|version|srcversion)"; done
+# UB 设备 / eid
+ls /sys/class/ub* 2>/dev/null | head -20
+ls /sys/bus/ub/devices 2>/dev/null | head -20
+ls /dev | grep -iE "udma|ub" | head -20
+which urma_admin && urma_admin show dev 2>&1 | head -60
+ip a | grep inet | grep -v 127.0.0.1
+# 编译环境
+which gcc make git python3 pkg-config; gcc --version | head -1
+df -h /home /tmp | tail -2; grep -i huge /proc/meminfo
+curl -sI --max-time 8 https://github.com 2>&1 | head -2
+```
+→ 重点回答三件事：
+1. **libnds.so 与 nds.h 在不在、路径是什么**（没有的话需要
+   colleague_c CCDK 的 libnds 构建物/源码）；
+2. **UB 设备清单与 eid**（udmac* 名称、个数、eid——决定
+   `SPDK_URMA_DEV_NAME` 取哪个，可能不再是 133 的 udmac1d1e2；
+   950PR 与 133 的 950DT 不同，设备枚举可能不同）；
+3. **能否直连 GitHub**（决定代码用 git clone 还是 archive + scp）。
+
+**B. node3（Target 机，只读）盘点**：
+```bash
+hostname; uname -r; cat /etc/os-release | head -3; uname -m
+nvme list; lsblk -o NAME,SIZE,MODEL,MOUNTPOINT,TYPE,FSTYPE
+ls /sys/class/nvme 2>/dev/null
+ss -ltnp 2>/dev/null | grep -E ':(4420|4421|4457)'
+ps -ef | grep -E "nvmf_tgt" | grep -v grep
+# UB / URMA
+lsmod | grep -E "udma|urma|ubcore|uburma|ubase|ubus"
+ls /sys/class/ub* 2>/dev/null | head -20
+ls /sys/bus/ub/devices 2>/dev/null | head -20
+ls /dev | grep -iE "udma|ub" | head -20
+which urma_admin && urma_admin show dev 2>&1 | head -60
+# 其他
+which gcc make git python3; gcc --version | head -1
+grep -i huge /proc/meminfo; df -h /home /tmp | tail -2
+systemctl is-active ubse ubsmd 2>/dev/null
+ip a | grep inet | grep -v 127.0.0.1
+```
+→ 重点：**是否有可用 NVMe 盘（除系统盘外）**；**是否有 UB/URMA
+设备及 eid**（node3 作为 target 需要能路由到 node5 的 RA eid）；
+4457 端口与 NOF-268 占用现状。
+
+**C. 双机连通性（只读）**：
+```bash
+ping -c 3 <对端 IP>
+ip route | head -20
+```
+记录两机 IP、是否互通；若有 UB 网络接口（如 ub*）一并记录。
+
+**D. 回传格式**：A/B/C 三节原始输出（过长的表取关键行 + 计数；
+不贴超大段）。注明「批次 P3-01 完毕」。
+
+**说明（外部决策，供参考）**：Target 存储先用 **loop.img 模拟盘**
+（与 133 Phase 1 相同做法，不依赖 node3 物理盘状态），两节点验证
+跑通后再评估切真盘；本批只盘点，不部署。
