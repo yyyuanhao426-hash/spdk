@@ -9034,3 +9034,44 @@ pcie_id_info；npu-smi 正常。
   （无 libnds 时；只需看初始化日志，不跑完整回环）。
 - 失败 → 恢复原版本（记录回滚），带回全部日志与报错原文。
 - 注明「批次 P3-04 完毕」。
+
+### 指令 2026-12-25 #120：批次 P3-05（node3 已空闲：Target 只读盘点 + 编译准备）
+
+**背景**：用户确认 **node3 已空闲、可用**（不再跑 NOF-268）。
+本批：① node3 只读盘点（原 P3-01 B/C 的清单直接照跑，带回原始
+输出）；② node3 侧构建准备（编出与 node5 同版本 nds_v2 的
+nvmf_tgt，供两节点验证）。**不碰 node5 驱动修复（P3-04 另行）。**
+
+**A. node3 只读盘点（重点：数据盘 + UB）**：
+```bash
+hostname; uname -r; cat /etc/os-release | head -3; uname -m
+nvme list; lsblk -o NAME,SIZE,MODEL,MOUNTPOINT,TYPE,FSTYPE
+ls /sys/class/nvme 2>/dev/null
+ss -ltnp 2>/dev/null | grep -E ':(4420|4421|4457)'
+ps -ef | grep -E "nvmf_tgt" | grep -v grep
+lsmod | grep -E "udma|urma|ubcore|uburma|ubase|ubus"
+ls /sys/class/ub* 2>/dev/null | head -20
+ls /sys/bus/ub/devices 2>/dev/null | head -20
+ls /dev | grep -iE "udma|ub" | head -20
+which urma_admin && urma_admin show dev 2>&1 | head -80
+which gcc make git python3; gcc --version | head -1
+grep -i huge /proc/meminfo; df -h /home /tmp | tail -2
+ip a | grep inet | grep -v 127.0.0.1
+ping -c 3 <node5 IP>
+```
+→ **重点回答：node3 除系统盘外有没有空闲数据盘（真盘方案的前提）、
+node3 的 UB/URMA 设备与 eid、与 node5 的互通性。**
+
+**B. node3 编译准备（nvmf_tgt，同 nds_v2 版本）**：
+```bash
+# 1) 取码 nds_v2 @ 最新（de0b547d1 或更新；核对 4 文件 md5 =
+#    38f05de5… / 79c10531… / 913267ca… / d2f686da…）
+# 2) 依赖：可复用 node5 的 /root/nds_work（离线包/子模块源码，
+#    tar 过去；两机同架构 aarch64）；按 node5 成功的同一 configure/
+#    make 方式构建
+# 3) 产出 build/bin/nvmf_tgt（及按需 urma_perf），记录二进制 md5
+# 4) 暂不启动 nvmf_tgt 跑业务（等盘况确认后的部署批次）
+```
+
+**C. 回传**：A 原始输出（盘况与 UB 表为关键）+ B 编译结果与
+二进制 md5；注明「批次 P3-05 完毕」。
