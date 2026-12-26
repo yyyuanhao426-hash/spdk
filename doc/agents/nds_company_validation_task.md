@@ -9176,3 +9176,36 @@ npu-smi set -t reset -i 0 -c 0     # 或按 -h 提示的等价命令
 ```
 
 **D. 回传**：A/B 结果（+C 证据），注明「批次 P3-06 完毕」。
+
+### 补充 2026-12-26（node3 已授权独占：可清理残留进程）
+
+**用户明确：node3 现在是我方独占，可随意使用，残留进程可清理。**
+→ 新增 #122/P3-07：清理 node3 上 NOF-268 的残留进程并复验。
+
+### 指令 2026-12-26 #122：批次 P3-07（node3 残留清理 + 端口/盘复核）
+
+**背景**：P3-05 发现 node3 上 NOF-268 的 nvmf_tgt（PID 256477、占
+4457）仍在跑；用户已授权独占与清理。本批清理并复核 node3 状态。
+
+**A. 清理 NOF-268 残留**：
+```bash
+ps -ef | grep -iE "nof268|nvmf_tgt" | grep -v grep
+# 确认是 NOF-268 的进程后结束（先 TERM 后 KILL）：
+kill 256477 2>/dev/null; sleep 2
+pgrep -af "nof268|nvmf_tgt" || echo "no residual"
+# 清理其 socket/临时目录（若有，如 /tmp/nof268_tgt_raid0_v3.sock 等）
+```
+**B. 端口与进程复核**：
+```bash
+ss -ltnp 2>/dev/null | grep -E ':(4420|4421|4457)' || echo "ports free"
+pgrep -af nvmf_tgt || echo "no nvmf_tgt"
+```
+**C. 盘况复核（只读；真盘方案待用户拍板）**：
+```bash
+nvme list; lsblk -o NAME,SIZE,MODEL,MOUNTPOINT,TYPE,FSTYPE
+# 若有 LVM：vgs; lvs; pvs  （确认是否有未分配空间/空闲盘）
+df -h / /home /tmp | tail -4
+```
+→ 带回：是否确无空闲数据盘；是否有空闲 VG 空间。
+
+**D. 回传**：A/B/C 输出；注明「批次 P3-07 完毕」。
