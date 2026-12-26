@@ -9708,3 +9708,63 @@ for m in udma ubase ubcore uburma asdrv_ub; do echo "== $m"; ls /sys/module/$m/p
 **D. 回传**：A 的关键源码结论 + B 的开关清单 + C 的尝试结果
 （或"源码显示无开关，瓶颈在 X"的明确结论），注明
 「批次 P3-14 完毕」。
+
+### 回执导入 2026-12-26 #P314（批次 P3-14：host 侧无可设开关；设备对 pair_info 回 resp_ret=8；ub_feature 仅 CTP-ROI）
+
+**判定：A（源码/反汇编）——pair_info -8 由设备固件应答决定，host
+侧无前置开关：`UDMA_USER_CTL_QUERY_PAIR_DEVNUM → udma
+(udma_query_pair_dev_count) → ubase ctrlq (service_type 0x2/opcode
+0x11) → 设备回 resp_ret=8`；`udma_open_ue_rx()` 只有 caps bit18 置位
+才可能走到 `ubase_activate_dev()`（当前没走到）；`activate dev
+count=0`、无 activate 日志；无 sysfs/模块参数可注入。B（开关清单）
+—— 无 pair/activate/UB-PCIe 模式项；`ub_feature=0x80003`（仅
+URMA CTP-ROI 位；RTP/CTP-ROT/ROL/UNO/UTP 全 0）；`ubse`
+`IsUrmaSupported()` 测试 `feature & 0xF70000` 为 false → 跳过
+UrmaControllerModule 初始化。C 尝试：udma unbind/bind（重建设备）
+仍 -8；`/sys/bus/ub/devices/00007/device_reset`（reset success，伴
+unhandled cqe opcode=0x15）设备状态不变；重启已恢复原状。附加：
+开机 `ubmad_ubc_eid_ops Invalid eid`（2 次），rebind 后变 `No need
+to operate current eid`；node5 状态与 P3-12 相同（25.6.rc1 +
+507033/-8）。**
+
+- 外部（本地源码 D:\NDS\urma_driver 核对）：`udma_query_pair_dev_count`
+  发 `service_type=UBASE_CTRLQ_SER_TYPE_DEV_REGISTER, opcode=
+  UDMA_CTRLQ_GET_DEV_RESOURCE_COUNT(0x11), in=ubase_bus_eid`；
+  `ubase_ctrlq_wait_completed` 返回 `-ctx->result`（head->ret 即
+  resp_ret）→ 设备回的 8 即 -8。设备主动回“不支持”应是
+  `EOPNOTSUPP(95)` 或 `EDRVNOEXIST(255)`（ubase_ctrlq_send_unsupported
+  _resp）→ **8 不是“不支持”，更像设备侧业务性拒绝**。
+- 用户明确：**不推厂商，dev + 测试 agent 自己解决**。
+
+### 指令 2026-12-26 #130：批次 P3-15（507033 自救 2：node3 对照 + pair 语义 + ubse URMA 开关试验）
+
+**目标**：找出让设备侧对 pair_info 查询改变应答（-8 → 0）的条件。
+**只动 node5；node3 只读（版本不动）。**
+
+**A.（只读）与 node3 对照 UB 能力/特征**：
+```bash
+# node3（只读）：cat /sys/bus/ub/ub_feature（含 +/- 名称行原文）；
+#   ls /sys/bus/ub/devices | wc -l; cat /sys/class/ubcore/ubcore/eid_sharing 等
+# node5：同样项。对比 ub_feature 位图是否一致（若 node3 有更多位 → 线索）
+```
+**B.（源码/头文件）搞清 pair_dev 语义与设备应答前提**：
+```bash
+# 头文件里 UDMA_USER_CTL_QUERY_PAIR_DEVNUM / GET_DEV_RESOURCE_COUNT 的注释/相邻结构；
+# asdrv_ub 源码 ubdrv_get_pair_dev_num / ubdrv_init_pair_info_h2d_eid_index 等
+#   对 pair info 字段的使用（pair 是什么→若 pair 是 die/chip 配对，单 die 机器
+#   可能天然没有 → 看驱动是否有 no-pair 分支/其它字段可绕过）
+# 搜 "pair" 在 /usr/src/kernels/.../include/ub 与 asdrv_ub 源码里的注释
+```
+**C.（node5 试验，改动前备份可回退）ubse 的 URMA 开关（P3-14 D-2）**：
+```bash
+# 备份 /usr/bin/ubse（cp + md5）
+# patch IsUrmaSupported() 使其返回 true（或等价手段）→ 重启 ubse
+# 观察：ubse 日志是否不再 "URMA feature is unsupported"；
+#   UrmaControllerModule 是否初始化；/sys/bus/ub/ub_feature 是否变化；
+#   asdrv_ub ring 是否 pair_info 仍 -8；ACL 是否变化
+# 无效则恢复原 ubse
+```
+**D.（可选，D-3 线索）**：`ubmad_ubc_eid_ops Invalid eid` 在 dmesg/ring
+里的上下文（哪个 eid、何时）——若不是噪声，查其与 pair 的关系。
+
+**回传**：A 对比 + B 结论 + C 结果（+D 若有），注明「批次 P3-15 完毕」。
