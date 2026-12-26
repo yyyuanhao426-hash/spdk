@@ -9268,3 +9268,47 @@ urma_perf -M cpu -T 1 -b 1 -o 4096 -t 10 -r <node3 trid>
 ```
 **C. 回传**：A 配置与日志 + B 结果（含错误原文），注明
 「批次 P3-08 完毕」。**注意：本批不涉及 -M npu（等 node5 驱动修复）。**
+
+### 指令 2026-12-26 #124：批次 P3-09（node5 507033 深挖：ubus/asdrv_ub 模块版本与符号匹配）
+
+**背景**：P3-06 显示 507033 的根子在设备侧 UB 消息通道：
+`[mami USI] Failed to get ubus symbol: ub_irq_vector`、
+`[mami ubdevm] ubdevm_init_module: module auto init failed (ret=-2)`、
+`asdrv_ub Invalid msg_dev (dev_id=0)`、`trs Alloc sq mem failed`、
+`esched ret=-12`、`UDMA ctrlq msg failed(-8/-22)`、`token_val -95`、
+`pcie_id_info failed`、`/dev/devmm_svm` 缺失。
+用户要求**我们自己配合排查解决**（不是直接交厂商）。**只动 node5。**
+
+**A. 模块与符号清单（先取证）**：
+```bash
+lsmod | grep -iE "ubus|ubcore|uburma|udma|asdrv|mami|usi|devdrv|davinci|dsec|ts|devmm"
+for m in asdrv_ub ubus ubcore uburma udma ubdevm usi mami devmm; do \
+  echo "== $m"; modinfo $m 2>&1 | grep -E "^(filename|version|srcversion|depends)"; done
+grep -w ub_irq_vector /proc/kallsyms | head -3
+dmesg -T | grep -iE "ub_irq|ubus|ubdevm|mami|USI|asdrv_ub|devmm" | head -80
+```
+
+**B. 追查 ubus 模块来源/版本（找 mismatch）**：
+```bash
+rpm -qa 2>/dev/null | grep -iE "ubus|ubcore|uburma|udma|ascend|hdk|mami|usi" | sort | head -40
+find /lib/modules/$(uname -r) -name "*.ko*" 2>/dev/null | grep -iE "ubus|ubcore|uburma|udma|asdrv|mami|usi|ubdevm" | head -30
+# 查看你下载的官方 25.6.RC1 HDK 包内是否自带 ubus/asdrv/ubdevm 等模块或配套包：
+#   （P3-04 解包目录，看子包/模块清单）
+# 关键对照：
+#   - asdrv_ub 的 depends 里要的 ubus 符号/版本 vs 当前已加载 ubus 的
+#     srcversion/version 是否同一套（同一次安装/同一发布）
+#   - /proc/kallsyms 是否有 ub_irq_vector（若完全没有→ubus 模块版本不含该符号或没加载）
+```
+
+**C. 修复尝试（按 A/B 结论选做，每步记录）**：
+```bash
+# 1) 若 ubus 相关模块未加载：modprobe <模块> 看报错；
+# 2) 若版本/符号不匹配：用官方 25.6.RC1 包里配套的模块/组件
+#    重装（或按官方包说明安装 ub/ubus 组件）→ depmod -a → 重启；
+# 3) 若 asdrv_ub 依赖缺失：记录 modinfo depends 与缺的符号，带回；
+# 4) 重启后复验：ubus 符号存在、ubdevm 初始化成功、/dev/devmm_svm
+#    出现、最小 ACL 程序 aclrtSetDevice(0)=0
+```
+
+**D. 回传**：A/B 原始输出、C 所做动作与复验结果（或未解决的原因），
+注明「批次 P3-09 完毕」。
