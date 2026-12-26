@@ -9445,3 +9445,111 @@ ls /sys/bus/ub/devices 2>/dev/null; ls -l /sys/bus/ub/devices/*/driver 2>/dev/nu
 涉及 nds_v2 代码/协议/设计的问题（如需要改 wire/驱动参数/代码
 逻辑）交回 dev；dev 出指令、改代码并入库；测试 agent 按指令执行
 与回传证据。
+
+### 回执导入 2026-12-26 #P310（批次 P3-10：🎯 两节点 URMA 打通 —— 根因 = 默认 eid_idx 0 = Port1 空口；正确 eid_index=6）
+
+**判定：根因坐实并修复。之前两端都用默认 eid_idx 0（= Port1）：
+node3 Port1 连的是 node4，node5 Port1 是空口 → 数据面
+status=4 (LOC_ACCESS_ERR)。node3↔node5 正确链路 = Port3↔Port3 →
+eid_index = 6（两端同填 6）。改后 node5 urma_perf -M cpu → node3
+nvmf_tgt（真盘 /dev/nvme0n1、URMA、4420）全部通过。**
+
+- **EID/拓扑**：node3 udmac0d1e2：eid0 …df00:8200、eid1(Primary)
+  …df00:8b00、eid6 …0003:…:df00:8400；node5：eid0 …df01:0200、
+  eid1(Primary) …df01:0b00、eid6 …0003:…:df01:0400。node3 已连
+  1/3/4/5（IED0）、1/3/5（IED1），node5 已连 2/3/6/7 → 交集只有
+  P3。端口对照：node3↔node5=P3→6；node1↔node5=P7→2；
+  node2↔node5=P2→7；node4↔node5=P6→3。ubse 5 节点集群在线
+  （node1 master / node2 standby / node3,4,5 agent）。
+- **C-3 eid_index=6 结果（tgt JSON `eid_index:6` + node5
+  `SPDK_URMA_EID_INDEX=6`）**：
+  | 设备 | 参数 | completed | errors | 带宽 | IOPS | avg / p99 |
+  |---|---|---|---|---|---|---|
+  | udmac0d1e2 两端 | -b1 -t5 | 61794 | 0 | 48.28 MiB/s | 12358.77 | 80.532us / 107.52us |
+  | udmac0d1e2 两端 | -b8 -t10 | 483046 | 0 | 188.69 MiB/s | 48303.82 | 158.590us / 213.76us |
+  | udmac0d1e2 两端 | -b1 -t10 | 115451 | 0 | 45.10 MiB/s | 11545.08 | 86.236us / 330.24us |
+  | udmac1d1e2 两端 | -b8 -t10 | 477746 | 0 | 186.62 MiB/s | 47773.95 | 160.244us / 218.88us |
+  预检 host WRITE+READ verification passed、failures=0、RC=0。
+  交叉（tgt udmac0d1e2 × init udmac1d1e2）失败属预期（UE0↔UE1）。
+- **其他**：默认 eid_idx 0 时 4 组合全 Connect -5；bonding_dev_0
+  不可用（UTP 不支持 order type 4 / tp type 2）；node3 本机回环
+  625/0；urma_ping 双向 3/3 通；urma_perf 非 root 跑报 EAL IOVA PA
+  → 用 sudo。已停 node3 nvmf_tgt；改动仅 node3 p308_tgt.json
+  (+eid_index 6) 与 node5 env SPDK_URMA_EID_INDEX=6。
+- **下一步规则**：两节点后续所有测试统一带 eid_index=6（target）+
+  SPDK_URMA_EID_INDEX=6（init）；-M npu 同样。
+
+### 回执导入 2026-12-26 #P311（批次 P3-11：node5 msg_dev 深挖 —— asdrv_ub 内部表为空，设备侧 online 未到）
+
+**判定：msg_dev 是 asdrv_ub 内部按 dev_id 维护的 struct
+ascend_ub_msg_dev（ubdrv_add_msg_device 创建 /
+ubdrv_get_msg_dev_by_devid 查表）；node5 该表为空 →
+ubdrv_sync_soc_res → ubdrv_admin_send_msg → ubdrv_get_admin_msg_chan
+→ ubdrv_get_msg_dev_by_devid(0)=NULL → Invalid msg_dev →
+ret -22 → trs/esched/UDMA/token_val 连锁失败 → 507033、
+/dev/devmm_svm 缺失。**
+
+- 源码调用链：host 端 `ubdrv_get_ub_pcie_sel()` 恒返回 UBDRV_UB_SEL(0=UB)；
+  `ubdrv_module_init → ubdrv_register_uda_notifier →
+  ubdrv_mia_dev_notifier_func(UDA_INIT) → ubdrv_fe_init_instance(udevid)`；
+  host/ascend_ub_main_adapt.c:988：`if (uda_is_phy_dev(udevid)) return
+  soc_res_sync_d2h(udevid, ubdrv_sync_soc_res);`（物理设备分支**不先建
+  msg_dev**）。`ubdrv_add_msg_device` 全内核仅 3 个调用点：
+  `host/ascend_ub_main_adapt.c:1033`（vfe online）、
+  `common/msg/ascend_ub_admin_msg.c:574`、
+  `common/dev_online/ascend_ub_link_chan.c:248`（ubdrv_dev_online_process，
+  由 UBDRV_LINK_NOTIFY_ONLINE 或 device 侧触发）。
+- ⇒ **msg_dev 建立依赖设备侧经 UB link chan 发来 online
+  （或 vfe online admin msg），当前没收到**。
+- **待验证的关键嫌疑（与 P3-10 同源）**：
+  `ubdrv_init_h2d_eid_index()` 会把 `idev->eid_index =
+  eid_query_info.eid_index[0]`，link chan 的 jetty 用它
+  （ascend_ub_link_chan.c:44/54/303/487）——**若设备侧/驱动侧选到的
+  eid_index 恰是空口（node5 Port1 空口）→ 设备侧 online 消息可能到
+  不了 host**。
+- 现场：mami_fmdevm 提供 ubdevm 平台驱动 /dev/ubdevm（502,0，
+  lcne hppd/fwmd 占用）；asdrv_ub.ko 符号齐全；npu-smi board：
+  A310-50-C00MM304A2 / 957b / Ascend950PR / 25.6.rc1 / fw 9.0.0.200.200 /
+  PCIe 0000:A2:00.0 / slot 5；npu-smi topo：NPU0↔NIC0..3 全 NA；
+  /sys/bus/ub/devices 00001..00008（00001/2=ub_generic_component、
+  00003/5/7/8=ubase、00004/6=usi_irq_drv），无独立 NPU UB 节点；
+  /proc/asdrv_ub：dev_id 可读 [dev_id=0]，host_decoder="Ub mem host
+  cfg info is invalid."，admin/common/nontrans/pair_info/rao 报
+  No such device；/etc 与 driver 无 msg_dev/ubdevm 配置项。本轮
+  只读 + 读源码，未改配置。
+
+### 指令 2026-12-26 #127：批次 P3-12（node5：ubdrv eid_index 验证与修复尝试 —— 与"空口"同源假设）
+
+**背景**：P3-11 给出嫌疑：设备侧 online 消息依赖 link chan 的
+eid_index（`ubdrv_init_h2d_eid_index` 取 `eid_query_info.eid_index[0]`），
+若取到空口则 online 到不了 → msg_dev 空 → 507033。**已授权任意操作
+node5（可改模块参数/重启；改前记录可回退）；不动 node3。**
+
+**A. 取证：驱动到底选了哪个 eid_index**：
+```bash
+ls /sys/module/asdrv_ub/parameters/ 2>/dev/null; for p in /sys/module/asdrv_ub/parameters/*; do echo "$p=$(cat $p 2>/dev/null)"; done
+grep -rn "eid_query_info\|eid_index\[0\]\|ubdrv_init_h2d_eid_index" /usr/local/Ascend/driver/kernel/comm/ub/** /usr/local/Ascend/driver/host/** 2>/dev/null | head -20
+# 看 eid_query_info 从哪来（UDA / 设备信息 / DT / 固件？）——带回源码关键行
+cat /proc/asdrv_ub/dev_id /proc/asdrv_ub/admin 2>/dev/null | head -20
+```
+
+**B. 打开 ubdrv 日志看 link chan / eid**：
+```bash
+# 若 /sys/module/asdrv_ub/parameters/g_ubdrv_log_level 存在：提高（如 echo 3 或 >1）→ 重启
+# 重启后 dmesg / plog grep：
+#   ubdrv_init_h2d_eid_index | ubdrv_link_chan | ubdrv_dev_online | ubdrv_print_exchange_data | eid | jetty_id | ue_idx
+# 记录：host 选的 eid_index 值、是否建 link chan、是否收到 online
+```
+
+**C. 若 eid_index 确为空口（=0）→ 尝试修正**：
+```bash
+# 1) 找可设置的入口（模块参数 / modprobe.d / UDA 配置 / 设备信息）；
+#    找到后把它改成 node5 已连接口的 eid_index（参考 P3-10：node5
+#    已连口 P2/P3/P6/P7，含 eid 列表见 urma_admin show dev）
+# 2) 重启 → 验证：dmesg 无 Invalid msg_dev、/dev/devmm_svm 出现、
+#    aclrtSetDevice(0)=0；若成功 → 继续最小 -M npu 冒烟（可选）
+# 3) 若没有可设置项 → 记录驱动源码里 eid_index 来源处与应有值，
+#    带回（供外部/厂商确认）
+```
+
+**D. 回传**：A/B/C 结果与日志关键行，注明「批次 P3-12 完毕」。
