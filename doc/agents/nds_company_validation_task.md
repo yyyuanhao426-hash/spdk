@@ -9655,3 +9655,56 @@ B0600_1711 → **与驱动版本无关**。已回滚 25.6.RC1、删调试配置�
 - 待厂商答复 3 问（见 doc/nds_p3_node5_ub_ctrlq_issue.md）。
 - 测试 agent：等待期间只读补证（ubctl ue/msgq 状态、更多 ctrlq 对照）；
   不做新配置改动。node3 不动版本。
+
+### 指令 2026-12-26 #129：批次 P3-14（507033 自救：driver 源码 + 系统配置层找 pair_info -8 的成因与修法）
+
+**用户明确：不要推给厂商 —— dev + 测试 agent 自己想办法解决。**
+本批深挖 host 侧能改的一切：设备为什么回 `resp_ret=8`、有没有
+激活/配对/模式类开关；**只动 node5（已授权任意操作，改前记录可
+回退）；node3 不动版本**。
+
+**A. 读 driver 源码，搞清 pair_info 请求的前置条件（node5 本机有
+源码：/usr/local/Ascend/driver/kernel/** 及 /usr/src/kernels/.../include/ub/）**：
+```bash
+SRC=/usr/local/Ascend/driver
+grep -rn "UDMA_USER_CTL_QUERY_PAIR_DEVNUM\|QUERY_PAIR_DEVNUM" $SRC /usr/src/kernels 2>/dev/null | head -20
+# 1) opcode 0x11 / service_type 2 的枚举名（找头文件里的 ctrlq opcode 表）
+grep -rn "0x11\|DEV_REGISTER\|opc_type" $SRC /usr/src/kernels 2>/dev/null | grep -i "ctrlq\|register\|opc" | head -30
+# 2) resp_ret=8 在 ubase/udma 里的含义（找 resp_ret 枚举/映射）
+grep -rn "resp_ret" $SRC/kernel 2>/dev/null | head -30
+# 3) QUERY_PAIR_DEVNUM 的服务端处理（ubase 里谁处理它、什么条件下返回错误）
+# 4) pair dev 列表的来源/前置：udma/ubase 里 pair_dev_num / pair dev 注册逻辑；
+#    是否依赖 udev state / activate dev count（P3-12: udev state 0x10000000061，
+#    activate dev count: 0）
+# 5) ubdrv_get_pair_dev_num 失败后是否有替代路径（比如单芯片/无配对模式、
+#    或另一条 ubdrv_pair_info_call_process 回调路径的触发条件）
+# 6) host_decoder / host UBMEM -22 的填值条件（ubdrv_query_host_mem_decoder_info）
+```
+把关键源码行（函数名+行号+逻辑）带回。
+
+**B. 系统/配置层找开关（只读 + 列清）**：
+```bash
+ls /sys/kernel/debug/ubase* 2>/dev/null; find /sys/kernel/debug -iname "*ub*" 2>/dev/null | head -20
+# ubctl / ubsectl / ubse 的可用子命令（看有没有 pair/activate/ue 操作）
+which ubctl ubsectl ubse 2>/dev/null; ubctl -h 2>&1 | head -30; ubsectl -h 2>&1 | head -30
+# NPU PCIe 设备绑定什么驱动 / 有没有 UB 配置：
+ls -l /sys/bus/pci/devices/0000:a2:00.0/driver 2>/dev/null
+# 驱动包/安装目录里是否有 UB vs PCIe 模式开关 / 模块参数 / conf：
+ls /usr/local/Ascend/driver; grep -rln "pair\|ub_sel\|ubdrv_get_ub_pcie_sel\|mode" /usr/local/Ascend/driver/*.conf /usr/local/Ascend/driver/*.sh 2>/dev/null | head
+# 模块参数全表（对比默认）：
+for m in udma ubase ubcore uburma asdrv_ub; do echo "== $m"; ls /sys/module/$m/parameters/ 2>/dev/null; done
+```
+→ 重点找：**pair/PUB 使能、设备 activate、UB/PCIe 模式选择**这类可
+调整项（模块参数/sysfs/tool/配置）。
+
+**C. 按证据尝试（node5，授权任意操作，先留回退）**：
+- 找到开关/参数/步骤后按它设置 → 重启 → 看 asdrv_ub ring（若需再
+  开调试参数）是否 `Get pair info success` → link chan 建 → msg_dev
+  不是 Invalid → /dev/devmm_svm 出现 → 最小 ACL `aclrtSetDevice(0)=0`。
+- 若无现成开关：看源码里是否有可从外部注入的条件（如通过 ubse 集群
+  配置/ubctl 注册、设备重新 online/激活），尝试之；
+- 每步记录：改了什么、重启、结果；失败回退。
+
+**D. 回传**：A 的关键源码结论 + B 的开关清单 + C 的尝试结果
+（或"源码显示无开关，瓶颈在 X"的明确结论），注明
+「批次 P3-14 完毕」。
