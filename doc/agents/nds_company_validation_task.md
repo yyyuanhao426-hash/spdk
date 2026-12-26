@@ -9628,3 +9628,30 @@ udma/ubase 调试参数下的 ctrlq resp 详细行。
 
 **D. 回传**：A/B/C 结果 + 当前版本状态（是否已回退 25.6.RC1）+ 还原
 情况；注明「批次 P3-13 完毕」。
+
+### 回执导入 2026-12-26 #P313（批次 P3-13：ctrlq 细节捕获成功 resp_ret=8；25.1.RC1 对照同 -8 → 与驱动版本无关，卡在设备侧应答）
+
+**判定：A ✅ 开调试参数（udma.debug_switch=1 / ubase.debug=1 /
+ubcore.g_ubcore_log_level=7，经 /etc/modprobe.d/nds-p313-debug.conf，
+重启生效）后捕获设备侧应答：`ubase 00007: ctrlq recv failed resp
+for seq = 21, opcode = 0x11, service_type = 0x2, ret = 8.` 对应
+asdrv_ub `pid 1998/kworker 7:1` 的 `User ctrl get dev_num
+unsuccessful (ret=-8)`；service_type=0x2 = UBASE_CTRLQ_SER_TYPE_DEV_REGISTER；
+opcode=0x11 不在已知头枚举（0x02/0x03/0x13/0x14/0x15/0x20）。
+另一条：ACL 触发时 `opcode=0x2, service_type=0x5, ret=22`（host
+UBMEM 查询）。B ✅ 25.1.RC1 驱动+配套 firmware(9.0.0.200.200)
+装了试：同样 -8、ACL 507033、/dev/devmm_svm 缺失、ubctl fw 仍
+B0600_1711 → **与驱动版本无关**。已回滚 25.6.RC1、删调试配置、
+参数复原；两个版本独立重启共 5 次，-8 稳定复现；无 eid_index 日志。**
+
+- 证据要点：`/etc/modprobe.d/nds-p313-debug.conf` 已删；最终现状与
+  #127 结束时一致（25.6.RC1 + 507033/-8）。node5 保留
+  /root/ascend_pkg/p313_251/ 等未清。node3 全程未动（版本未改）。
+- **结论**：问题卡在**设备侧对 UDMA ctrlq 的应答**（pair-dev 查询
+  resp_ret=8 / host UBMEM 查询 resp_ret=22）→ 需厂商/设备侧团队
+  确认；材料已整理成 doc/nds_p3_node5_ub_ctrlq_issue.md。
+
+### 状态 2026-12-26：node5 507033 等待厂商（无新测试指令；可选补证）
+- 待厂商答复 3 问（见 doc/nds_p3_node5_ub_ctrlq_issue.md）。
+- 测试 agent：等待期间只读补证（ubctl ue/msgq 状态、更多 ctrlq 对照）；
+  不做新配置改动。node3 不动版本。
