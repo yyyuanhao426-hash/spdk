@@ -10149,3 +10149,78 @@ find /usr/local/Ascend -name "*hccp*" 2>/dev/null | head
 **C.（用户侧，另议）** 向同事C 要 libnds.so/nds.h + 问 PCIe 形态 HCCP 是否可用。
 
 **回传**：A/B 结果，注明「批次 P3-21 完毕」。
+
+### 回执导入 2026-12-26 #P321（批次 P3-21：HCCP 128103 设备侧根因=rs_urma_get_device_list ENODEV（PCIe 形态无 UB 端点）；ACL/SVM seg API 有但 HBM 仍卡 UDMA -22）
+
+**判定：A libascend_hal 导出 ascend_urma_* / svm_urma_*；
+halMemRegUbSegment / MemUbTokenInfo(INFO=10) 存在（但 so 只导出
+halMemGetInfo，无 halMemGetInfoEx）。实测（aclrtMalloc 4096 HBM）：
+未加载 ubdevshm 时 svm_urma_register_seg → 65534/17（dmesg：Ubdevshm
+symbols not available）；手动 modprobe ubdevshm 后
+svm_urma_seg_local_register → rc=8；dmesg：UDMA failed to get pmd /
+first physical page / user page -22 / IOMMU map failed -22 →
+ubcore_register_seg failed → 与 P3-19 fallback urma_register_seg 同因。
+PCIe 态 ENABLE_UBE 未置 → svm ubmm/*.c 未编；pma_ub 仍编、依赖
+ubdevshm 符号。B 关键：设备侧 debug 日志：`rs_ub.c:48 RsUbGetDevEidInfoNum:
+rs_urma_get_device_list failed, errno:19` → `rs_ctx.c:125 ret:-22`
+→ host `RaHdcGetDevEidInfoNum ... ret[-22]` → 128103 = HDC 包装的
+-22；**设备侧 hccp 取不到 URMA 设备列表（ENODEV）：PCIe 形态设备
+无 UB/URMA 端点（133 UB 形态同调用有 16 eid）**。→ RA/HCCP 路已
+定性不可用。C node5 仅临时 modprobe ubdevshm（未持久化）；其它
+状态同 P3-18 结束。**
+
+- **新方向（外部从本地仓库确认）**：`D:\NDS\urma_driver\npu_bridge/`
+  有我们之前写的 **udma NPU peer-memory 桥**（`udma_npu_bridge.c`：
+  把 udma 的 gpu_p2p ops 接到 asdrv_svm 导出的
+  `hal_kernel_p2p_get_pages/put_pages`）→ 这正是“PCIe 卡 HBM 走
+  peer-memory（类似 GDR）”的路。SPDK 侧注册非 HOST 内存时
+  `cfg.is_gpu_seg=1`（nvme_urma_common.c:472），P3-19 fallback
+  `urma_register_seg` 失败是因为没注册 gpu_p2p provider（udma 当普通
+  user page pin → -22）。若 node5 的 udma.ko 导出
+  udma_register_gpu_p2p_ops、asdrv_svm.ko 导出 hal_kernel_p2p_get_pages，
+  加载 npu_bridge 后 is_gpu_seg 路径即可走通 → -M npu 直通复活。
+  源码已放入仓库 doc/agents/npu_bridge/（4 文件）。
+
+### 指令 2026-12-26 #137：批次 P3-22（peer-memory 路径：npu_bridge 加载 → is_gpu_seg=1 注册 HBM）
+
+**背景**：RA/HCCP 在 PCIe 形态不可用（P3-21）。试 udma gpu_p2p
+peer-memory 路径：`urma_register_seg(is_gpu_seg=1)` → udma gpu_p2p ops
+→ npu_bridge → `hal_kernel_p2p_get_pages` → HBM 物理页 → URMA seg。
+**node3 只读；node5 可动（保持 PCIe+token 补丁态）。**
+
+**A. 查符号（先决）**：
+```bash
+grep -wE "udma_register_gpu_p2p_ops|udma_unregister_gpu_p2p_ops|hal_kernel_p2p_get_pages|hal_kernel_p2p_put_pages" /proc/kallsyms
+# 若 kallsyms 没有，解压对应 ko（/lib/modules/$(uname -r)/updates/*.ko.xz）用 nm 查导出
+```
+→ 两种可能：
+- 若 udma 没有 udma_register_gpu_p2p_ops → **停下报回**（可能要用本地
+  urma_driver 源码重编 udma.ko——先别动，等外部决定）；
+- 若两个符号都在 → 转 B。
+
+**B. 构建加载 npu_bridge**：
+```bash
+# 源码：仓库 doc/agents/npu_bridge/（Makefile, nv-p2p.h,
+#   udma_gpu_p2p_ops.h, udma_npu_bridge.c）→ 拷到 node5 /root/npu_bridge/
+# 生成 HAL symvers（Makefile 的 N_HAL_SYMS）：
+#   modprobe --dump-modversions <asdrv_svm.ko 解压文件> | \
+#     grep -E "hal_kernel_p2p_(get|put)_pages" → 转 Module.symvers 格式
+#     （每行：0x<crc>\t<sym>\tvmlinux\tEXPORT_SYMBOL_GPL）
+# make KDIR=/lib/modules/$(uname -r)/build N_HAL_SYMS=<file>
+# insmod udma_npu_bridge.ko → dmesg 看 "registered NPU HBM peer-memory provider"
+```
+**C. 验证**：
+```bash
+# node3 target 同 P3-10（p308_tgt.json + eid_index:6）；
+# node5：SPDK_URMA_EID_INDEX=6 + source ascend_cann.sh
+# 跑 urma_perf -M npu -T 1 -b 1 -o 4096 -t 10：
+#   - 期待 logs："provider npu-urma-perf get_segment_info rc=-19 — falling back to urma_register_seg" 之后成功（无 -22 / IOMMU map failed）
+#   - Preflight NPU WRITE+READ verification passed；completed/errors
+#   - 通过 → -b 8 -o 4096 -t 10；可再 -o 65536
+# 记录 dmesg 新错误（若有）、urma_perf stderr、结果数字
+```
+**D. 失败时取证**：dmesg 时间窗（udma/npu_bridge/asdrv_svm 相关）、
+urma_register_seg 返回码/errno、hal_kernel_p2p_get_pages 报错；回滚/
+清理（rmmod npu_bridge 即可）。
+
+**回传**：A 符号结果 + B/C 结果（或失败证据），注明「批次 P3-22 完毕」。
