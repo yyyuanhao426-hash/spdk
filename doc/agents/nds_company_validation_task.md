@@ -9768,3 +9768,22 @@ to operate current eid`；node5 状态与 P3-12 相同（25.6.rc1 +
 里的上下文（哪个 eid、何时）——若不是噪声，查其与 pair 的关系。
 
 **回传**：A 对比 + B 结论 + C 结果（+D 若有），注明「批次 P3-15 完毕」。
+
+#### 补充 2026-12-26（对 #130/P3-15：node5 是新机、其他节点无 NPU，无可参照）
+
+用户确认：**node5 全新机器（NPU 新插）、其他 node 没有插 NPU。**
+无对比对象。P3-15 增加以下只读探点（并行做）：
+
+**E. 新机装机/配置角度（只读）**：
+```bash
+# 1) NPU PCIe 卡状态/绑定
+lspci -vvv -s 0000:a2:00.0 2>/dev/null | head -50
+ls -l /sys/bus/pci/devices/0000:a2:00.0/driver 2>/dev/null
+# 2) dmesg 里 asdrv_ub / udev / ubase 的 probe 全流程（时间窗）
+dmesg -T | grep -iE "asdrv_ub|ubdrv|ubase|00007|00008|ubus" | head -60
+# 3) 安装文档：/usr/local/Ascend 下关于 950 / UB / PCIE 模式 / 配对的 README/文档
+find /usr/local/Ascend -maxdepth 4 -iname "*readme*" -o -iname "*release*" 2>/dev/null | head -20
+# 4) 可选：用你的外网代理检索关键字（看是否公开资料/论坛有说明）
+#    "Invalid msg_dev" / "ubdrv_get_pair_dev_num" / "UDMA_USER_CTL_QUERY_PAIR_DEVNUM" / "GET_DEV_RESOURCE_COUNT" ubase
+```
+带回：lspci 驱动绑定、dmesg 里 asdrv_ub probe 行、文档线索。
