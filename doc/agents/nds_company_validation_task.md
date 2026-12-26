@@ -10350,3 +10350,151 @@ ACL 是否正常 aclrtSetDevice=0）。
 
 **回传**：A 环境结果 + B 编译结果（或首个错误）+ C 加载结果 + D/E 数字（或失败证据），
 注明「批次 P3-23 完毕」。
+
+### 回执导入 2026-12-26 #P323（批次 P3-23：urma_driver SP4 源对 SP5 内核编译失败——缺 ummu phys_sg API + ubus trace 头）
+
+**判定：取源成功（node5 无 git/无外网 DNS → 测试 agent 在 Windows 侧浅克隆
+atomgit sp4_driver 后 SFTP 传入，sha256 一致）；编译失败按任务书停下，
+未改 node5 状态。A 环境齐备：kernel build + Module.symvers、gcc 12.3.1、
+make 4.4.1；ub 栈全为 in-tree；asdrv 依赖链不含 ub 模块。B 失败两处：
+① 整树构建在 `ubus/vendor/hisilicon/memory.c` 缺 `memory_trace.h`
+（TRACE_INCLUDE_PATH 指向内核树路径，kernel-devel 未带该文件）；
+② 单编 udma 时 `udma_common.c:287/310` 调
+`ummu_sva_matt_map_phys_sg/unmap_phys_sg`，而 node5 SP5 内核
+（Module.symvers/kallsyms/ummu_core.h）**只有** `ummu_sva_matt_map/unmap`，
+全内核树无 `_phys_sg` 版本——SP4 源硬编码 `CONFIG_UMMU_MATT_PHYS_SG 1`
+（`udma_common.h:22`）且无法用编译参数关闭。→ **SP4 源与 SP5 内核接口
+不匹配**（SP5 的 udma API 亦有重构，如 `udma_ioummu_map()` 增加 mm 参数）。
+F：node5 未动（updates/ 无新 ko、modinfo udma 仍 in-tree、lsmod 一致、
+feature.conf 不变、ACL 正常）；新增临时文件 /root/urma_driver、
+/root/npu_bridge、/root/p323_build.log、/root/p323_udma_build.log。**
+
+**外部已处理（dev）：**
+1. 确认 `ummu_sva_matt_map_phys_sg` 并非 openEuler SP4/SP5 官方 API
+   （SP4/SP5 的 `ummu-core/core_matt.c` 均只有 `ummu_sva_matt_map/unmap`，
+   内部走 `iommu_map_sgtable()` → `sg_phys()`，需要 struct page；HBM 无
+   struct page，故 133 netlab 内核加过 `_phys_sg` 定制补丁）。
+2. 改以 **openEuler SP5 内核源码的 `drivers/ub/urma/hw/udma/` 为基线**
+   （与 node5 in-tree udma 同源），移植 gpu_p2p 补丁并做两处 SP5 适配：
+   - `udma_ioummu_map_phys_sg/unmap_phys_sg`：不用缺失的 ummu `_phys_sg`，
+     改为 `iommu_get_domain_for_dev(ctx->ummu_dev)` + `iommu_map()/iommu_unmap()`
+     按 `sg_dma_address` 逐 64KB 映射（全部为 SP5 已导出 GPL 符号：
+     iommu_get_domain_for_dev / iommu_map / iommu_unmap / iommu_get_domain_for_dev）；
+   - **自动回退**：node5 SPDK 用系统 CCDK liburma，它不认识 umdk 扩展字段
+     `is_gpu_seg`，不会通过 `udrv_data` 传标记 → udma 在普通 host pin 失败
+     且已注册 gpu_p2p provider 时，自动改走 `udma_gpu_pin_seg_pages()`
+     （gpu_p2p ops → npu_bridge → hal_kernel_p2p_get_pages）。
+3. 产物已入库：`doc/agents/sp5_udma_p2p/udma/`（SP5 udma 44 文件 + gpu_p2p
+   补丁 + Makefile 加 `NV_P2P_HEADER_PATH`）；`doc/agents/npu_bridge/Makefile`
+   增加 `UDMA_SYMVERS`（链接 udma 导出的 `udma_register_gpu_p2p_ops` CRC）。
+
+### 指令 2026-12-26 #139：批次 P3-24（SP5 基线 udma + gpu_p2p 补丁 → 替换加载 → npu_bridge → -M npu 直通）
+
+**背景**：P3-23 失败于 SP4 源与 SP5 内核 API 不匹配。现已用 SP5 官方
+udma 源码重做 gpu_p2p 移植（含自动回退，不依赖用户态 is_gpu_seg 标记）。
+**node3 只读；node5 可动（保持 PCIe+token 补丁态；可回滚；不覆盖
+kernel/ 下原文件）。**
+
+**A. 先查前提（只读）**：
+```bash
+# 1) 所需 SP5 导出符号在 kernel Module.symvers 里（应有 CRC）：
+grep -wE "iommu_get_domain_for_dev|iommu_map|iommu_unmap" /lib/modules/$(uname -r)/build/Module.symvers
+grep -wE "ummu_sva_matt_map|ummu_sva_matt_unmap" /lib/modules/$(uname -r)/build/Module.symvers
+# 2) node5 ascend_kernel_hal.h 的 hal_kernel_p2p 签名（与 133 对照：
+#    int hal_kernel_p2p_get_pages(u64 va, u64 len, void (*free_callback)(void *),
+#        void *data, struct p2p_page_table **pt);
+#    struct p2p_page_table { version; u64 page_size; struct p2p_page_info *pages_info;
+#        u64 page_num; }；struct p2p_page_info { u64 pa; u64 reserved[4]; }）
+grep -rn "hal_kernel_p2p_get_pages\|hal_kernel_p2p_put_pages\|struct p2p_page_table\|struct p2p_page_info" \
+     /usr/local/Ascend/driver/kernel/dev_inc/inc/ascend_kernel_hal.h 2>/dev/null | head -20
+# 若上面路径无，可在 /usr/local/Ascend/driver/kernel 或 /usr/src/davinci_ascend-1.0 下找
+# 3) asdrv_svm.ko 的 hal 符号 CRC（并查看是否带命名空间）：
+SV=$(modinfo -F filename asdrv_svm)
+case "$SV" in *.xz) xz -dc "$SV" > /tmp/asdrv_svm.ko ;; *) cp "$SV" /tmp/asdrv_svm.ko ;; esac
+modprobe --dump-modversions /tmp/asdrv_svm.ko | grep -E "hal_kernel_p2p_(get|put)_pages"
+strings /tmp/asdrv_svm.ko | grep -iE "hal_kernel_p2p|NS:" | head -10
+# 4) /root/npu_bridge 在位（P3-23 已放）
+ls -l /root/npu_bridge
+```
+若 `iommu_get_domain_for_dev/iommu_map/iommu_unmap` 任一不在 Module.symvers
+或 hal 签名与上面不一致 → **停下回报**。
+
+**B. 编译 SP5 udma+gpu_p2p（只编不加载）**：
+```bash
+rm -rf /root/sp5_udma_p2p
+cp -a <spdk仓库>/doc/agents/sp5_udma_p2p /root/sp5_udma_p2p
+ls /root/sp5_udma_p2p/udma/udma_gpu_p2p.* /root/sp5_udma_p2p/udma/udma_nv_p2p_bridge.h
+grep -n "udma_gpu_p2p.o\|NV_P2P_HEADER_PATH" /root/sp5_udma_p2p/udma/Makefile
+cd /root/sp5_udma_p2p/udma
+make -C /lib/modules/$(uname -r)/build M=$PWD CONFIG_UB_UDMA=m \
+     NV_P2P_HEADER_PATH=/root/npu_bridge \
+     KBUILD_EXTRA_SYMBOLS=/lib/modules/$(uname -r)/build/Module.symvers \
+     modules 2>&1 | tee /root/p324_build.log
+# 产物核对：
+ls -l udma.ko
+nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_gpu_pin_seg_pages|udma_ioummu_map_phys_sg|udma_gpu_p2p_available"
+modinfo udma.ko | grep -E "^(vermagic|depends|license)"
+find /root/sp5_udma_p2p -name Module.symvers -exec grep -H "gpu_p2p\|udma_" {} \;
+```
+编译报错 → **停下回报**（把 `/root/p324_build.log` 首个 error 起 30 行 +
+模块名报回；不要自己改源码）。
+
+**C. 替换加载（可回滚）**：
+```bash
+mkdir -p /root/p324_backup
+lsmod > /root/p324_backup/lsmod_before.txt
+pgrep -af "nvmf_tgt|urma_perf" || echo none
+cp /root/sp5_udma_p2p/udma/udma.ko /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a
+modinfo -F filename udma          # 应指向 updates/udma.ko
+rmmod uburma 2>/dev/null; rmmod udma
+modprobe udma 2>&1 | tee /root/p324_reload.log
+dmesg | tail -30
+grep -wE "udma_register_gpu_p2p_ops|udma_unregister_gpu_p2p_ops" /proc/kallsyms
+lsmod | grep -E "^(udma|ubcore|ubase|uburma|ubus|ubfi|obmm|ubdevshm)"
+```
+- insmod/modprobe 报 `disagrees about version of symbol`/Unknown symbol →
+  **停下回报**（附 dmesg 原文）。
+- 若 `rmmod udma` busy → 先停占用进程；仍不行可 `depmod -a` 后重启 node5
+  （重启前把回滚命令记好；重启后确认 ACL 正常：aclInit=0 / aclrtSetDevice=0）。
+- 回滚：`rm -f /lib/modules/$(uname -r)/updates/udma.ko; depmod -a;
+  rmmod udma; modprobe udma`（或重启）。
+
+**D. 编装 npu_bridge**：
+```bash
+# 同步更新后的 Makefile（加 UDMA_SYMVERS）
+cp <spdk仓库>/doc/agents/npu_bridge/Makefile /root/npu_bridge/Makefile
+# 生成 hal_syms.symvers（每行：0x<crc>\t<sym>\tasdrv_svm\tEXPORT_SYMBOL_GPL\t<ns可选>）
+modprobe --dump-modversions /tmp/asdrv_svm.ko | grep -E "hal_kernel_p2p_(get|put)_pages"
+# 按实际输出转成 Module.symvers 格式写入 /root/npu_bridge/hal_syms.symvers
+cd /root/npu_bridge
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p324_bridge_build.log
+insmod udma_npu_bridge.ko
+dmesg | tail -20     # 期待 "npu_bridge: registered NPU HBM peer-memory provider"
+```
+若 modpost 报 namespace 相关（如 `module uses symbol ... without importing
+namespace`）→ 停下回报原文（外部加 MODULE_IMPORT_NS）。
+
+**E. 验证 -M npu 直通**：
+```bash
+# node3 target 同 P3-10（p308_tgt.json + eid_index:6，真盘 /dev/nvme0n1，listener 已起）
+# node5：SPDK_URMA_EID_INDEX=6 + source ascend_cann.sh
+./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10
+# 期待 dmesg/日志：
+#   "host pin failed (-22), retry as peer-memory via gpu_p2p provider"（自动回退）
+#   或直接 gpu_p2p 路径；
+#   "[GPU-TRACE] GPU P2P pin + SG build OK: gpu_va=... entries=... first_pa=..."
+#   无 "-22 / IOMMU map failed / failed to get first physical page"
+#   Preflight NPU WRITE+READ verification passed；completed/errors/带宽/IOPS/avg/p99
+# 通过 → -b 8 -o 4096 -t 10；再 -o 65536（记录全部数字）
+# 回归检查：-M cpu -T 1 -b 8 -o 4096 -t 10（确认 npu_bridge 加载下 host 路径不受影响）
+```
+**F. 失败取证与收尾**：dmesg 时间窗（udma/npu_bridge/ubcore/iommu/ummu）、
+urma_perf stderr、`/root/p324_build.log`、`/root/p324_bridge_build.log`；
+实验结束 `rmmod udma_npu_bridge`；回报 node5 最终模块态（updates/ 覆盖、
+lsmod、ACL 正常）与是否保留新 udma.ko。
+
+**回传**：A 检查结果 + B 编译/符号结果 + C 加载结果 + D bridge 结果 +
+E 全部数字（或失败证据），注明「批次 P3-24 完毕」。

@@ -183,3 +183,28 @@ UB 实现 `ubdrv_get_token_val` 是 `ka_driver_get_random_bytes(token_val, 4)`�
 2. **先判形态，再选路线**：133 的 RA/HCCP 路线依赖 NPU 的 UB 端点；PCIe 形态必须走 peer-memory（GDR 类）路线。
 3. 排障顺序上，"设备链 → ACL → 内存注册"逐层推开，每层用设备侧/内核侧日志定位到具体失败点，
    而不是靠猜参数（hdcType 全试、feature 开关全试都被证伪，真正根因只有"连接形态"一个）。
+
+---
+
+## 七、补充（P3-23 之后）：SP4 源不能直接编 SP5 内核 → 换 SP5 源 + 自实现 phys_sg 映射
+
+- node5 编译失败根因（P3-23）：`urma_driver sp4_driver` 源的 udma 硬编码
+  `CONFIG_UMMU_MATT_PHYS_SG 1`，调用 `ummu_sva_matt_map_phys_sg()`；
+  **SP5 内核（含 openEuler 官方 SP4/SP5）根本没有这个导出**（只有
+  `ummu_sva_matt_map/unmap`）——它是 133 netlab 环境里的定制内核补丁。
+  另外 SP5 的 udma API 已有重构（`udma_ioummu_map()` 多 mm 参数等），
+  SP4 源整体对 SP5 头文件不兼容。
+- 方案：以 **openEuler SP5 内核源码的 `drivers/ub/urma/hw/udma/`** 为基线
+  （与 node5 in-tree udma 同源），移植 gpu_p2p 补丁（`udma_gpu_p2p.[ch]`、
+  `udma_nv_p2p_bridge.h`、`udma_segment.[ch]` 分支、Makefile）。
+- 关键适配 1（替代缺失的 `ummu_sva_matt_map_phys_sg`）：在 udma 内用
+  `iommu_get_domain_for_dev(ctx->ummu_dev)` + `iommu_map()/iommu_unmap()`
+  按 `sg_dma_address` 逐 64KB 映射（HBM 物理页 sgt：`sg_page=NULL`，
+  `sg_dma_address=PA`），走 SP5 已导出 GPL 符号。
+- 关键适配 2（用户态标记）：node5 的 SPDK 用系统 CCDK `liburma`（不认识
+  umdk 扩展字段 `is_gpu_seg`，不会通过 `udrv_data` 传标记）→ udma 里增加
+  **自动回退**：普通 host pin 失败且已注册 gpu_p2p provider 时，把该段
+  改走 `udma_gpu_pin_seg_pages()`（gpu_p2p ops → npu_bridge →
+  `hal_kernel_p2p_get_pages`）。
+- 产物：`doc/agents/sp5_udma_p2p/udma/`（SP5 udma 源 + gpu_p2p 补丁），
+  指令 #139 / 批次 P3-24 下发 node5 编译替换验证。
