@@ -9209,3 +9209,62 @@ df -h / /home /tmp | tail -4
 → 带回：是否确无空闲数据盘；是否有空闲 VG 空间。
 
 **D. 回传**：A/B/C 输出；注明「批次 P3-07 完毕」。
+
+### 回执导入 2026-12-26 #P306（批次 P3-06：node5 仍 507033；UB admin msg 通道未建立→需厂商）
+
+**判定：A 取证——driver 25.6.rc1 / fw 9.0.0.200.200 /
+Health OK / Compatibility OK；23 个 asdrv 模块在；无
+/dev/devmm_svm；ubse/ubsmd/ubm 全 active、udmac0d1e2/udmac1d1e2/
+bonding_dev_0 在。新线索：开机 `[mami ubdevm] ubdevm_init_module:
+module auto init failed (ret=-2)`、`[mami USI] Failed to get ubus
+symbol: ub_irq_vector`；运行态 `asdrv_ub Invalid msg_dev
+(dev_id=0)` → **NPU 侧 UB admin msg 通道未建立**。B 复位：
+out-of-band `npu-smi set -t reset -i 0` 不支持（Chip reset is not
+supported...rc=211）；in-band 复位 PCI 重枚举但 DOE mailbox abort
+失败(-5) 180s 超时 rc=124；整机重启后仍 507033 / 无 devmm_svm /
+dmesg 同样（asdrv_ub Invalid msg_dev、trs Alloc sq mem failed、
+esched ret=-12、UDMA ctrlq -8/-22、token_val -95、pcie_id_info
+failed）。C：plog 显示 `rtSetDevice: ErrCode=507033, desc=[device
+retain error]`。结论：需厂商/QA 介入硬件/安装层。**
+
+### 回执导入 2026-12-26 #P307（批次 P3-07：node3 清理完成 + 🎯 11 块 7T 数据盘恢复）
+
+**判定：A 已无 nof268/nvmf_tgt 残留（无需 kill）、socket 不存在；
+B 端口 4420/4421/4457 无监听；C 盘况——系统盘 nvme10n1 2.9T
+（LVM openeuler：/ 200G、/home 2.7T，VFree 0）；**数据盘 11 × 7T
+（nvme0..9n1、nvme11n1）无分区/无 FS/无挂载**；12 个 PCI 设备均
+driver=nvme（无 vfio）；/proc/mdstat 无阵列；/dev/nvme{0..11}n1
+齐全。→ **真盘方案可行！**
+
+### 指令 2026-12-26 #123：批次 P3-08（两节点 -M cpu 冒烟 + node3 真盘 Target 配置）
+
+**背景**：node3 有 11×7T 空闲 NVMe（真盘可行）；node5 ACL 507033
+待厂商修（-M npu 暂不可跑）。本批先用 **-M cpu（host 内存，不依赖
+NPU）做真两节点冒烟**：node5 urma_perf ↔ node3 nvmf_tgt + 真实 NVMe
+盘 → 验证跨机 UB/URMA v4 链路、真盘 bdev、连接；同时把 node3 Target
+配置脚本备好（后续 -M npu 只需换 initiator 为 -M npu）。
+
+**A. node3 Target（真盘）**：
+```bash
+# 1) 选一块数据盘（如 nvme0n1；严禁碰系统盘 nvme10n1）
+nvme list | head -20; blkid /dev/nvme0n1 2>&1
+# 2) 启动 nvmf_tgt（node3 已编好：build/bin/nvmf_tgt md5 acb0056c…）：
+#    URMA transport + 真盘 bdev（可选 bdev_aio /dev/nvme0n1（原盘，
+#    不建文件）或按 133 经验 bdev_nvme attach；用你们在 133 跑通的
+#    RPC/config 路径，仅把 loop.img 换为真实盘）；
+#    listener 4420；记录 SPDK_URMA_DEV_NAME 试 udmac0d1e2 或
+#    udmac1d1e2（记录 eid）；大页配置按 133；
+# 3) 记录启动日志关键行（listener/listening、bdev 创建、URMA device）
+```
+**B. node5 Initiator（-M cpu，两节点）**：
+```bash
+# 25 是 node5 已编好的 urma_perf（md5 38e03026…）
+# trid 指向 node3 的 IP:4420（格式同 133）：
+urma_perf -M cpu -T 1 -b 8 -o 4096 -t 10 -r <node3 trid>
+urma_perf -M cpu -T 1 -b 1 -o 4096 -t 10 -r <node3 trid>
+# 记录 completed/errors/带宽/IOPS/avg+p99、连接错误；
+# 若连不上：记录错误原文（handshake/import/超时），换 node3 的
+# 另一个 URMA 设备（udmac0d1e2 ↔ udmac1d1e2）再试，均记录
+```
+**C. 回传**：A 配置与日志 + B 结果（含错误原文），注明
+「批次 P3-08 完毕」。**注意：本批不涉及 -M npu（等 node5 驱动修复）。**
