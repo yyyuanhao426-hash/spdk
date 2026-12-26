@@ -208,3 +208,38 @@ UB 实现 `ubdrv_get_token_val` 是 `ka_driver_get_random_bytes(token_val, 4)`�
   `hal_kernel_p2p_get_pages`）。
 - 产物：`doc/agents/sp5_udma_p2p/udma/`（SP5 udma 源 + gpu_p2p 补丁），
   指令 #139 / 批次 P3-24 下发 node5 编译替换验证。
+
+---
+
+## 八、补充（2026-12-26，GDR/GDS 交接资料）：phys_sg 的源头与关键属性
+
+GDR/GDS 项目的交接文档（`D:\mooncake nof vsegment\GDR_GDS_项目交接_给NDR_NDS.md`）
+指出：GDR 用的自定义内核 = `openEuler-24.03-LTS-SP4-gdr`
+（<https://gitcode.com/HaoyuWang2001/kernel>，由同事提供），
+`ummu_sva_matt_map_phys_sg` 正是在该内核的 `ummu-core/core_matt.c` 里加的
+（`TONG @ HKSKR 2026-07-21 Patch for the IOMMU Support for GDR`）。
+其 `sva_matt_inner_map_phys_sg()` 的核心做法：
+
+```c
+dev = get_sva_separated_dev(tid);            /* = ctx->ummu_dev (tdev) */
+domain = iommu_get_domain_for_dev(dev);
+iommu_prot = (prot & ~IOMMU_CACHE) | IOMMU_MMIO;   /* 关键：MMIO + 非缓存 */
+for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+        pa  = sg_dma_address(sg);            /* sg_page == NULL，PA 在 dma_address */
+        len = sg_dma_len(sg);
+        iommu_map(domain, cur_iova, pa, len, iommu_prot, GFP_KERNEL);
+}
+```
+
+→ NDS 在 SP5 上的自实现 `udma_ioummu_map_phys_sg()` 已按此对齐：
+**必须 `(prot & ~IOMMU_CACHE) | IOMMU_MMIO`**（不是标准 host 路径的
+`IOMMU_CACHE`），并按 GDR 校验 `sg_page==NULL`、len 非空、失败回滚。
+
+其他可借鉴的 GDR/GDS 经验（后续测试用）：
+- 直写 DMA 不经过计算核心，驱动可能误判空闲而降频/降功耗（NVIDIA 上 17s 后
+  HBM 10251→405MHz）→ NDS 长跑时抽查 NPU 频率/功耗，防同类 DVFS 坑；
+- 显存分配类型影响注册（VMM vs 普通 alloc 的 ctx 语义）→ NPU 侧核对
+  aclrtMalloc/缓存分配器的差异；
+- 单段 peer 注册上限/窗口（GPU 是 BAR1 限制）→ NPU 侧待探明单段上限；
+- 测试门禁要"看计数不只看参数"（直写 staged_bytes=0 对应 NDS 的 is_gpu_seg/
+  gpu_p2p provider 日志与 dmesg 无 host pin 成功路径）。

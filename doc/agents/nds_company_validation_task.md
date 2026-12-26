@@ -10599,3 +10599,80 @@ modpost/insmod 报错（CRC/namespace/Unknown symbol）→ 停下回报原文。
 **F. 收尾/回传**：失败附 dmesg 时间窗、build/bridge log、urma_perf stderr；
 结束 `rmmod udma_npu_bridge`；回报 node5 最终模块态（updates/ 覆盖、lsmod、
 ACL 正常）及是否保留新 udma.ko。注明「批次 P3-25 完毕」。
+
+### 指令 2026-12-26 #141：批次 P3-26（对齐 GDR 内核已验证的 phys_sg 语义：IOMMU_MMIO + 去 IOMMU_CACHE，重编 udma.ko 复测）
+
+**背景**：GDR 项目（HaoyuWang2001/kernel 分支 openEuler-24.03-LTS-SP4-gdr）
+的 `ummu_sva_matt_map_phys_sg()` 源码已拿到，NDS 的 SP5 自实现与之对齐时
+发现**关键差异**：GDR 对 phys SG 用 `(prot & ~IOMMU_CACHE) | IOMMU_MMIO`
+（设备内存必须 MMIO、非缓存），此前 P3-25 的版本用了
+`prot | (coherent ? IOMMU_CACHE : 0)`。已更新仓库
+`doc/agents/sp5_udma_p2p/udma/udma_common.c`（另加 sg_page==NULL 校验、
+len 校验、失败回滚、unmap 不完整告警）。本批用新 udma_common.c 重编并复测。
+
+**注意**：若 P3-25 已跑出结果，先照常回报；本批在其基础上做以下操作。
+node3 只读；node5 可动（保持 PCIe+token 补丁态）。**改模块前先卸载
+udma_npu_bridge（若已加载）**。
+
+**A. 更新源码**：
+```bash
+# git pull 仓库到最新（含 udma_common.c 新版本）
+cp <spdk仓库>/doc/agents/sp5_udma_p2p/udma/udma_common.c /root/sp5_udma_p2p/udma/udma_common.c
+grep -n "IOMMU_MMIO\|sg_page" /root/sp5_udma_p2p/udma/udma_common.c | head
+```
+
+**B. 重编 udma.ko**：
+```bash
+lsmod | grep -E "udma_npu_bridge|udma" ; rmmod udma_npu_bridge 2>/dev/null || true
+cd /root/sp5_udma_p2p/udma
+rm -f *.o *.ko Module.symvers modules.order
+make -C /lib/modules/$(uname -r)/build M=$PWD CONFIG_UB_UDMA=m \
+     NV_P2P_HEADER_PATH=/root/npu_bridge \
+     KBUILD_EXTRA_SYMBOLS=/lib/modules/$(uname -r)/build/Module.symvers \
+     modules 2>&1 | tee /root/p326_build.log
+echo RC=${PIPESTATUS[0]}
+ls -l udma.ko && nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_gpu_pin_seg_pages|udma_ioummu_map_phys_sg"
+```
+编译失败 → 停下回报错误 + `uname -v`（沿用 P3-25 已验证的 #ifdef
+HW_CAP_CONT_HINT 补丁，注意别覆盖掉 udma_main.c）。
+
+**C. 替换加载**（沿用 P3-25 步骤；先备份）：
+```bash
+mkdir -p /root/p326_backup
+lsmod > /root/p326_backup/lsmod_before.txt
+pgrep -af "nvmf_tgt|urma_perf" || echo none
+cp /root/sp5_udma_p2p/udma/udma.ko /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a && modinfo -F filename udma
+rmmod udma_npu_bridge 2>/dev/null; rmmod uburma 2>/dev/null; rmmod udma
+modprobe udma 2>&1 | tee /root/p326_reload.log
+dmesg | tail -30
+grep -w udma_register_gpu_p2p_ops /proc/kallsyms
+```
+失败按 P3-25 同样取证/回滚（`rm -f updates/udma.ko; depmod -a;
+rmmod udma; modprobe udma` 或重启）。
+
+**D. 重装/加载 npu_bridge**（udma Module.symvers 重新生成后需重编/重插）：
+```bash
+cd /root/npu_bridge
+make clean >/dev/null 2>&1
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p326_bridge_build.log
+insmod udma_npu_bridge.ko
+dmesg | tail -20    # 期待 "npu_bridge: registered NPU HBM peer-memory provider"
+```
+
+**E. 验证 -M npu**（node3 target 同 P3-10：p308_tgt.json + eid_index:6、真盘
+/dev/nvme0n1；node5：SPDK_URMA_EID_INDEX=6 + source ascend_cann.sh）：
+```bash
+# 顺手记录 NPU 频率/功耗（防直写 DMA 被误判空闲降频，GDR 项目的教训）：
+npu-smi info > /root/p326_npusmi_before.txt 2>&1 || true
+./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10
+# 期待：dmesg 自动回退日志 → "[GPU-TRACE] GPU P2P pin + SG build OK: ..." →
+#   iommu_map 成功（无 -22/IOMMU map failed/iommu_map failed）；预检 passed；
+# 通过 → -b 8 -o 4096 -t 10；再 -o 65536；期间可再存一份 npu-smi info
+# 回归：-M cpu -T 1 -b 8 -o 4096 -t 10
+```
+**F. 收尾/回传**：失败附 dmesg 时间窗（含 UDMA phys_sg 错误行）、
+p326_build.log、urma_perf stderr；结束 `rmmod udma_npu_bridge`；回报
+node5 最终模块态 + ACL 正常 + 是否保留新 udma.ko。注明「批次 P3-26 完毕」。

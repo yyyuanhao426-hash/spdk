@@ -8,7 +8,6 @@
 #include <linux/iommu.h>
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
-#include <linux/dma-map-ops.h>
 #include <linux/dmapool.h>
 #include <linux/highmem.h>
 #include <ub/ubase/ubase_comm_dev.h>
@@ -269,21 +268,16 @@ void udma_ioummu_unmap(struct mm_struct *mm, uint32_t l_tid, uint32_t r_tid,
  * SP5's ummu_sva_matt_map() maps via iommu_map_sgtable() -> sg_phys(), which
  * needs struct page; device memory (HBM) has no host struct page. Map the
  * phys addresses directly with iommu_map() on the context's UMMU domain.
+ * Semantics follow the GDR kernel's ummu_sva_matt_map_phys_sg
+ * (HaoyuWang2001/kernel openEuler-24.03-LTS-SP4-gdr): force IOMMU_MMIO,
+ * drop IOMMU_CACHE.
  */
-static struct iommu_domain *udma_gpu_iommu_domain(struct udma_context *ctx,
-						  int *iommu_prot, int prot)
+static struct iommu_domain *udma_gpu_iommu_domain(struct udma_context *ctx)
 {
-	struct iommu_domain *domain;
-
 	if (!ctx || !ctx->ummu_dev)
 		return NULL;
 
-	domain = iommu_get_domain_for_dev(ctx->ummu_dev);
-	if (!domain)
-		return NULL;
-
-	*iommu_prot = prot | (dev_is_dma_coherent(ctx->ummu_dev) ? IOMMU_CACHE : 0);
-	return domain;
+	return iommu_get_domain_for_dev(ctx->ummu_dev);
 }
 
 int udma_ioummu_map_phys_sg(struct udma_context *ctx, int prot,
@@ -291,51 +285,72 @@ int udma_ioummu_map_phys_sg(struct udma_context *ctx, int prot,
 {
 	struct iommu_domain *domain;
 	struct scatterlist *sg;
-	unsigned long iova = addr;
-	int iommu_prot, ret = 0;
+	unsigned long cur_iova = addr;
+	size_t done = 0;
+	int iommu_prot;
+	int ret = 0;
 	int i;
 
-	if (!sgt)
+	if (!ctx || !ctx->ummu_dev || !sgt || !sgt->sgl || !sgt->nents)
 		return -EINVAL;
 
-	domain = udma_gpu_iommu_domain(ctx, &iommu_prot, prot);
+	domain = udma_gpu_iommu_domain(ctx);
 	if (!domain)
 		return -ENOENT;
 
-	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
-		phys_addr_t pa = sg_dma_address(sg);
+	iommu_prot = (prot & ~IOMMU_CACHE) | IOMMU_MMIO;
+
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+		phys_addr_t pa = (phys_addr_t)sg_dma_address(sg);
 		size_t len = sg_dma_len(sg);
 
-		if (!len)
-			continue;
+		if (sg_page(sg)) {
+			pr_err("UDMA: invalid page-backed SG on GPU phys_sg map, entry=%d\n", i);
+			ret = -EINVAL;
+			goto rollback;
+		}
+		if (!len) {
+			pr_err("UDMA: zero length on GPU phys_sg map, entry=%d\n", i);
+			ret = -EINVAL;
+			goto rollback;
+		}
 
-		ret = iommu_map(domain, iova, pa, len, iommu_prot, GFP_KERNEL);
-		if (ret)
-			break;
-		iova += len;
-	}
+		ret = iommu_map(domain, cur_iova, pa, len, iommu_prot, GFP_KERNEL);
+		if (ret) {
+			pr_err("UDMA: GPU phys_sg iommu_map failed entry=%d iova=0x%lx pa=%pa len=0x%zx ret=%d\n",
+			       i, cur_iova, &pa, len, ret);
+			goto rollback;
+		}
 
-	if (ret) {
-		if (iova > addr)
-			iommu_unmap(domain, addr, iova - addr);
-		return ret;
+		cur_iova += len;
+		done += len;
 	}
 
 	return 0;
+
+rollback:
+	if (done)
+		iommu_unmap(domain, addr, done);
+	return ret;
 }
 
 void udma_ioummu_unmap_phys_sg(struct udma_context *ctx, uint64_t addr,
 			       size_t size)
 {
 	struct iommu_domain *domain;
-	int iommu_prot;
+	size_t unmapped;
 
-	domain = udma_gpu_iommu_domain(ctx, &iommu_prot,
-				       IOMMU_READ | IOMMU_WRITE);
+	if (!ctx || !ctx->ummu_dev || !size)
+		return;
+
+	domain = udma_gpu_iommu_domain(ctx);
 	if (!domain)
 		return;
 
-	iommu_unmap(domain, addr, size);
+	unmapped = iommu_unmap(domain, addr, size);
+	if (unmapped != size)
+		pr_err("UDMA: GPU phys_sg unmap incomplete: iova=0x%llx expected=0x%zx actual=0x%zx\n",
+		       addr, size, unmapped);
 }
 
 int udma_id_alloc_auto_grow(struct udma_dev *udma_dev, struct udma_ida *ida_table,
