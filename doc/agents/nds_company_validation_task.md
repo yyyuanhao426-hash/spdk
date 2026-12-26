@@ -10101,3 +10101,51 @@ grep -rn "RaGetDevEidInfoNum\|hdcType\|HdcType\|hdc_type" /usr/local/Ascend/cann
 **D.（可选，后备）** -M npu-staged 两节点回归/性能摸底（已有三组数
 据；可补 -b8 64KB 多轮，作为备选基线）。
 **E. 回传**：A/B/C/D 结果，注明「批次 P3-20 完毕」。
+
+### 回执导入 2026-12-26 #P320（批次 P3-20：RA 128103 定位到 HDC eid 查询(opcode 56)；hdcType/nic_pos 无效；libnds 无；npu-staged 基线补测 3865 MiB/s）
+
+**判定：A 链路：rtOpenNetService(--hdcType=18) → aclrtGetPhyDevId
+ByLogicDevId → RaInit（plog: RaHdcInit: hdcType is 18 → hdc init OK!）
+→ RaGetDevEidInfoNum → libra_hdc RaHdcProcessMsg(phy_id, opcode
+0x38=56) 返回 128103 num=0 → RA/HCCP disabled；device 侧
+hccp_service.bin 正常起（rs init success、hccp init ok、RsOpenUrmaSo
+ok）无 ERROR。128103 在 CANN 头/strings 搜不到定义（对照 133 同序列
+返回 EID num=16）。B hdcType 0..32 全试 + nic_position 0/1/2 →
+全部 128103（nic_pos 2 非法 228004）→ 不是选值问题；host 无独立
+hccp 守护。C node5/node3 均无 libnds.so*/nds.h。D -M npu-staged 基线
+补测（均 0 错、预检过、RC=0）：T1 b8 64KB 1457.32 / 复测 1428.20
+MiB/s；**T4 b8 64KB 3865.29 MiB/s（61845 IOPS，avg 291.7us p99
+476.16us，staged_copy 23.8us）**；T1 b8 4KB 106.96 MiB/s。清理 OK。**
+
+- 待决策：128103 需 HCCP 错误码/问同事C（133 同序列有 16 eid、
+  node5 无——是否 PCIe 形态 950PR 无 RA/EID 能力？）；libnds 找
+  同事C；npu-staged 可作后备基线。
+
+### 指令 2026-12-26 #136：批次 P3-21（HBM 注册替代路：查 ACL/SVM 的 URMA seg 能力 + HCCP 128103 设备侧原因）
+
+**背景**：RA/HCCP 的 eid 查询在 PCIe 形态 950PR 上 128103（无解
+开关）；libnds 无线索。探索两条替代：(1) ACL/SVM 是否自带“HBM 注
+册为 URMA 段”的对外能力（ACL 初始化里已建 urma seg mng + token
+pool！）；(2) HCCP 128103 设备侧原因。**node3 只读；node5 可动。**
+
+**A. 查 ACL/SVM 的 URMA 能力（只读优先）**：
+```bash
+CANN=/usr/local/Ascend/cann-9.1.0
+nm -D $CANN/lib64/libascend_hal.so 2>/dev/null | grep -iE "urma|seg|token" | head -30
+nm -D $CANN/lib64/libascendcl.so 2>/dev/null | grep -iE "urma|token|seg" | head -30
+grep -rn "urma\|token" $CANN/include 2>/dev/null | grep -iE "seg|token|eid|jetty" | head -30
+# plog 里出现的 ascend_urma_raw.c / ascend_urma_seg.c / svm_urma_seg_local.c
+# 属于哪个库/组件？定位其符号：可否把 aclrtMalloc 的 HBM 注册为 URMA seg
+# （拿到 eid/jetty_id/token_id 之类可填 capsule 的坐标）？
+strings $CANN/lib64/libascend_hal.so | grep -iE "urma_seg|urma_seg_mng|ascend_urma" | head -20
+```
+**B. HCCP 128103 设备侧原因（只读）**：
+```bash
+# device-0 日志/hccp_service 日志在 opcode 56 时刻（15:51:11 前后）内容
+ls -lt /root/ascend/log/run/device-*/ 2>/dev/null | head; grep -ir "hccp\|eid\|0x38\|56" ... | head
+# hccp_service.bin 位置/版本；host 是否有 /usr/local/Ascend 下的 hccp 库版本差异
+find /usr/local/Ascend -name "*hccp*" 2>/dev/null | head
+```
+**C.（用户侧，另议）** 向同事C 要 libnds.so/nds.h + 问 PCIe 形态 HCCP 是否可用。
+
+**回传**：A/B 结果，注明「批次 P3-21 完毕」。
