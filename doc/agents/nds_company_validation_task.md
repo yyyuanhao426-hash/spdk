@@ -9628,3 +9628,48 @@ udma/ubase 调试参数下的 ctrlq resp 详细行。
 
 **D. 回传**：A/B/C 结果 + 当前版本状态（是否已回退 25.6.RC1）+ 还原
 情况；注明「批次 P3-13 完毕」。
+
+### 回执导入 2026-12-26 #P313（批次 P3-13：ctrlq -8 细节捕获 + 25.1/25.6 对照；版本无关）
+
+- **A 项成功**：开 `udma debug_switch=1 / ubase debug=1 / ubcore g_ubcore_log_level=7` 重启后抓 `resp_ret=8`：
+  `ubase 00007: ctrlq recv failed resp for seq=21, opcode=0x11, service_type=0x2, ret=8`；
+  `UDMA: get device resource send ctrl queue message failed, ret=-8`；
+  `ubcore_user_control: Failed to exec user_ctl, ret: -8`。
+  同时刻 `asdrv_ub` ring：`<kworker/7:1:1998:1998> User ctrl get dev_num unsuccessful. (ret=-8)`；
+  即 `ubdrv_get_pair_dev_num → UDMA_USER_CTL_QUERY_PAIR_DEVNUM` 的设备应答为 `resp_ret=8`。
+  另：ACL 触发时 `service_type=0x5 opcode=0x2 ret=22`（host UBMEM 查询），与 `host_decoder="Ub mem host cfg info is invalid."` 同链。
+- **B 项**：25.1.RC1 driver + firmware 9.0.0.200.200 重启后仍 -8 / ACL 507033 / 无 `/dev/devmm_svm` / `ubctl fw B0600_1711`；已回滚 25.6.RC1 + fw 9.0.0.200.200，调试参数删除，现场还原。5 次重启稳定复现；`ubdrv_init_h2d_eid_index` 从未执行，eid_index 假设关闭。
+- **待办**：不再转厂商；由 dev + test agent 继续从 host 侧源码/请求参数/设备选择找原因。
+
+### 指令 2026-12-26 #129：批次 P3-14（node5：pair_dev_num -8 的 host 侧根因定位；可临时 probe，不碰 node3）
+
+**背景（dev 已查公开源码）**：
+- `asdrv_ub` 的 `ubdrv_get_pair_dev_num()` 用 `ubdrv_get_default_user_ctrl_urma_dev()`，该函数返回 `g_ub_ctrl->idev[USER_CTRL_DEFAULT_DEV_ID].ubc_dev`，`USER_CTRL_DEFAULT_DEV_ID=0`（固定第一个 probe 的 UDMA 设备）；`user_ctl.out.len=8`（`struct pair_dev_num_info`）。
+- `udma_query_pair_dev_count()` 发送 `service_type=0x2, opcode=0x11`，`in=ubase_bus_eid(16B)`，`out_size=8`；`ubase` 将设备 `resp_ret=8` 变成 `-8`。
+- node5 有两个 UDMA 设备（`udmac0d1e2`、`udmac1d1e2`）；P3-10 已证实 Port1 为空口、正确端口是 Port3(eid_index=6)。怀疑点：
+  H1：`idev[0]` 选到了错误的 UDMA 设备（或 probe 顺序与配对设备不一致）；
+  H2：`opcode=0x11`/out_len/参数不被设备接受（`opcode 0x11` 不在 `ubase_comm_ctrlq.h` 的 dev_register 枚举中）。
+
+**A. 只读取证（先做）**：
+1. 记录 `uname -r`、`modinfo udma ubase ubcore asdrv_ub` 的 filename/version/srcversion；`rpm -q` 对应包；`cat /sys/bus/ub/ub_feature`；`cat /etc/ubse/ubse.conf`；`systemctl is-active ubse ubsmd`。
+2. 用 P3-12 的 DMS/ring 方法导出 `asdrv_ub` ring，grep 并带回：
+   `Start add udma device|udma device info|Add udma device success|Init pair info work|Register pair info call|Get pair info|User ctrl get dev_num`
+   → 明确 `idev_id=0/1` 分别对应哪个 `udma_name`、`ue_idx`。
+3. `urma_admin show dev`、`ls -l /sys/class/ub* /sys/bus/ub/devices`、`dmesg | grep -iE "ubase|udma|ctrlq|pair" | tail -80`；确认两个 UDMA 设备的 EID/UE 编号。
+4. `grep -rn "ubdrv_get_pair_dev_num\|USER_CTRL_DEFAULT_DEV_ID\|ubdrv_get_default_user_ctrl_urma_dev\|pair_dev_num_info" /usr/local/Ascend/driver 2>/dev/null` 带回关键行，确认节点5源码与上述一致；找有没有可设默认设备的 module param/env。
+5. 查 `ubse.log` 里 `URMA feature is unsupported` 的上下文/时间，和本次 ctrlq 请求时间对齐；确认 UBSE 是否只是 TCP 模式，还是与 device ctrlq 有关。
+6. `ubctl` 能力：`ubctl -h`、`ubctl fw -h`、`ubctl io_die -h`/`ubctl port -h`（按实际子命令），看能否查询 device/io_die/pair 状态或升级 UB 固件；只读执行并带回关键输出。
+
+**B. 临时内核 probe（node5 only，可编译/加载，测完卸载，不改持久驱动）**：
+写一个最小 out-of-tree probe 模块（类似 P2 的桥接模块构建方式），用 `ubcore_get_device_by_eid()` 分别取 `udmac0d1e2`、`udmac1d1e2` 的 `ubcore_device*`，调用 `ubcore_user_control()`：
+- opcode 13（`UDMA_USER_CTL_QUERY_PAIR_DEVNUM`）：`out.len` 依次 4/8/16/32/64，打印 `ret` 和返回前 16 字节；
+- opcode 14（`UDMA_USER_CTL_QUERY_HOST_UBMEM_INFO`）：`out.len` 依次 8/16/32/64，打印 `ret`；
+- 每个设备各跑一遍；对 `out.len=8` 的返回 `ret` 做重点对比。
+若 `udmac1d1e2` 返回 `ret=0` 且 `pair_device_num>0`，而 `udmac0d1e2` 返回 -8 → H1 成立（默认选错设备）；若两者都 -8、所有 out.len 都 -8 → H2（设备不接受 opcode/参数）成立。
+若无法编译/加载 probe：不要硬来，原样带回 A 项与尝试日志，ptrace/ioctl 方案另议。
+
+**C. 若 B 得到明确 H1**：
+- 先只读确认能否让 `asdrv_ub` 用另一个 `idev`（module param、probe 顺序、临时补丁）；不要直接改持久系统。若需临时改驱动，先说明改法/回退、只动 node5，等 dev 确认后再做。
+- 目标：让 `ubdrv_get_pair_dev_num` 成功 → `ubdrv_link_work_sched` → link chan → msg_dev → `/dev/devmm_svm` → ACL 507033 消失。每步记录。
+
+**D. 回传**：A 项原文（精简）、B 项每个设备/opcode/out.len 的 ret 表、H1/H2 判定；注明「批次 P3-14 完毕」。**不动 node3 版本/配置，不碰 node3 nvmf_tgt。**
