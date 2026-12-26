@@ -9859,3 +9859,62 @@ cp feature.conf feature.conf.bak && md5sum ...
 dev 只给目标/判据/方向，不清楚的地方让测试 agent **先查再答**，
 不预设与 133 相同。测试 agent 发现 dev 的假设与现场事实不符时，
 应直接指出并以现场证据为准。
+
+### 回执导入 2026-12-26 #P316（批次 P3-16：feature=n 摘掉 asdrv_ub 链但露出更底层链；ko 仍是 ub 编译态）
+
+**判定：A feature.conf（/usr/local/Ascend/driver/script/feature.conf，
+9 项，immutable）`FEATURE_HD_CONNECT_IS_UB=y` → dkms_david.conf
+connect_type=ub → 编 asdrv_ub（comm/ub）且 ENABLE_UBE=true；否则
+connect_type=pcie → ubdevshm，ENABLE_UBE 关闭。当前已装 ko 是
+connect_type=ub 编译的；`run_driver_ko_rebuild.sh:195` 见 /sys/bus/ub
+会强制 connect_type=ub。B 改 feature=n + 重启：asdrv_ub 不加载
+（Invalid msg_dev / UDMA ret=-8 dmesg 252→10 条），但 ACL 仍 507033；
+暴露更底层链：dms adap_flush_p2p P2p.flush NULL → trs Alloc sq mem
+failed → esched -12 → token_val -95；kworker 每 ~1.7s 刷
+devdrv_manager_get_pcie_id_info failed；**这些在基线 p308/p309/p314
+也存在 → 改 n 只是摘掉 asdrv_ub 链、露出“设备侧初始化从未完成”
+的底层链**。未按 connect_type=pcie 重编 DKMS。C 已回滚（conf=y/md5
+afcb7d2b…/immutable 还原；模块全部回来；ACL 507033 原样）。**
+
+- **外部判断**：这台卡是 PCIe 连接的（用户确认插的是 PCIe 5.0 x16
+  线；npu-smi 19e5:d806 32GT/s x16），但驱动**安装时因 /sys/bus/ub
+  存在被强制按 connect_type=ub 编译**（装了 asdrv_ub 而不是
+  ubdevshm 那套）→ 走 UB 路径必然失败（设备 PCIe 形态不回 UB pair
+  → 8）。**下一步：真 PCIe 编译态**（按 connect_type=pcie 重新编
+  驱动模块 + 按 pcie 路径加载）。
+
+### 指令 2026-12-26 #132：批次 P3-17（真 PCIe 编译态试验：connect_type=pcie 重编驱动）
+
+**背景**：P3-16 证明只改 feature.conf 不重编 ko 不够；当前 ko 是
+connect_type=ub 编的。node5 已授权任意操作（可重编/重装/重启；
+做前备份+记录可回退）。**node3 只读。**
+
+**A. 先读清 PCIe 模式的安装/加载流程（只读）**：
+```bash
+D=/usr/local/Ascend/driver
+cat $D/kernel/dkms_david.conf; sed -n '1,120p' $D/kernel/Makefile
+# 看 host_sys_init.sh 在 connect_type=pcie 时会 modprobe 哪些模块、
+#   deal_ko.sh 的 pcie 分支 is_pci_link_success()、run_driver_ko_rebuild.sh:195
+# 确认：pcie 模式要编/装哪些 ko（ubdevshm? 其它 ENABLE_UBE 相关模块是否变化）、
+#   dkms 如何重建（dkms remove/add? 或安装脚本带参数?）、需要哪些构建依赖
+dpkg -l | grep -i dkms; ls /usr/src/ 2>/dev/null | head
+```
+**B. 真 PCIe 编译态试验（备份原状后执行）**：
+```bash
+# 1) 备份：feature.conf 备份；记录当前已装 ko md5；记录当前 dkms 状态
+# 2) chattr -i feature.conf → FEATURE_HD_CONNECT_IS_UB=n（或按 A 的说明
+#    用 connect_type=pcie 的方式）
+# 3) 按 A 读到的正确流程重编/重装 pcie 模式驱动：
+#    - 绕开 run_driver_ko_rebuild.sh 的强制 ub（临时改脚本或直接 dkms/
+#      Makefile 带 connect_type=pcie）
+#    - 确认产出/加载：ubdevshm（或 A 中确认的 pcie 模式 ko），asdrv_ub 不再加载
+# 4) 重启 → 验证：
+#    - lsmod：pcie 模式模块（ubdevshm 等）加载、asdrv_ub 不在
+#    - dmesg：asdrv_ub 的 Invalid msg_dev / -8 消失；trs/esched/token_val/
+#      pcie_id_info 等底层错是否也消失（关键！）
+#    - /dev/devmm_svm 是否出现；最小 ACL aclrtSetDevice(0) 是否 =0
+# 5) 通过 → 🎯 报告（下一步两节点 -M npu）；失败 → 恢复原驱动
+#    （重编回 connect_type=ub / 重装原包，确认回到 507033 基线）并带回证据
+```
+**C. 回传**：A 的 pcie 流程结论 + B 前后对比（模块/dmesg/ACL/设备节点）
++ 还原状态，注明「批次 P3-17 完毕」。
