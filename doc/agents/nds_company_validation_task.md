@@ -9787,3 +9787,63 @@ find /usr/local/Ascend -maxdepth 4 -iname "*readme*" -o -iname "*release*" 2>/de
 #    "Invalid msg_dev" / "ubdrv_get_pair_dev_num" / "UDMA_USER_CTL_QUERY_PAIR_DEVNUM" / "GET_DEV_RESOURCE_COUNT" ubase
 ```
 带回：lspci 驱动绑定、dmesg 里 asdrv_ub probe 行、文档线索。
+
+### 回执导入 2026-12-26 #P315（批次 P3-15：ub_feature 对照/ubse 补丁/新机装配均排除；pair=UB 对端设备 eid 通道）
+
+**判定：A ✅ node3 与 node5 ub_feature 完全相同 0x0000000000080003
+（12 条 +/- 名称行一致）→ “ub_feature 缺 URMA 位”排除（node3 无 NPU、
+URMA 正常）。B pair = UB 对端设备（module_id、die）的 eid 与通道
+信息（UDMA_EID_PAIRS_COUNT 8、struct udma_dev_pair_info{pair_num;
+eid_pairs[8]}）；`ubdrv_get_pair_dev_num()` 取 pair 数（0 或 ≥
+ASCEND_UB_DEV_MAX_NUM → -EINVAL），`ubdrv_get_pair_dev_info()` 用
+UDMA_USER_CTL_GET_DEV_RES_RATIO 取 struct pair_dev_info{module_id→
+dev_id, bus_instance_eid, d2d_eid, chan_num, chan_info[].local/
+remote_eid}；ret != 0 直接 return 无回退；`ubdrv_get_ub_pcie_sel()`
+恒 UB（无 PCIe 切换入口）；**feature.conf 中 FEATURE_HD_CONNECT_IS_UB=y**。
+C ubse 补丁（IsUrmaSupported→true）→ UrmaControllerModule 启动、
+DoNodeJoin 尝试，但 Invalid fe topology on IOU[0] / Eid group empty /
+ReportUrmaNodeInfoToMaster failed rpc（master node1 未补丁）→ 对
+pair_info -8/ACL 无影响；已还原。D ubmad Invalid eid 为启动期噪声。
+E 新机装配正常：PCIe 19e5:d806 32GT/s x16 绑 devdrv_device_driver；
+probe 正常；mami USI 报错为 ubus 未加载瞬态。无 UB/配对文档；
+存在 driver/topo/950/*.json；外网关键词无命中。**
+
+- **外部判断（新线索）**：`FEATURE_HD_CONNECT_IS_UB=y` 字面 = “主机-
+  设备连接走 UB”。node5 的 NPU 是 **PCIe 卡**（32GT/s x16，drv_pcie
+  绑定；133 的 950DT 才是 UB 卡）→ 若 950PR 是 PCIe 形态，该开关
+  可能应为 **n（走 PCIe/HDC）**，而当前 y 使驱动走 UB pair-info 路径
+  → 设备不应答 UB ctrlq（resp_ret=8）→ 507033。→ P3-16 直接试验。
+- node5 现状：ubse 已还原 md5 7d326330…；其它同 P3-14 结束状态。
+
+### 指令 2026-12-26 #131：批次 P3-16（关键试验：FEATURE_HD_CONNECT_IS_UB 开关 → PCIe/HDC 连接路径）
+
+**背景**：feature.conf `FEATURE_HD_CONNECT_IS_UB=y` 可能把 950PR
+（PCIe 卡）的 host-device 连接按 UB 走，导致 UB pair-info -8。
+**只动 node5（备份可回退）；node3 只读。**
+
+**A. 先把 feature.conf 查透（只读）**：
+```bash
+find / -name "feature.conf" 2>/dev/null | head
+# cat 全文（记录路径/内容）；同目录其他 *.conf / *.ini / topo json：
+find /usr/local/Ascend/driver -maxdepth 4 -type f 2>/dev/null | head -80
+cat /usr/local/Ascend/driver/topo/950/*.json 2>/dev/null | head -60
+# 谁消费这个开关（二进制 strings / 脚本 grep）：
+grep -rl "FEATURE_HD_CONNECT_IS_UB" /usr/local/Ascend /usr/bin /usr/sbin /etc 2>/dev/null | head
+# 看 feature.conf 附近是否有其它开关（如 UB/PCIE/HDC 相关）
+```
+
+**B. 关键试验：FEATURE_HD_CONNECT_IS_UB=n（备份+回退）**：
+```bash
+cp feature.conf feature.conf.bak && md5sum ...
+# 改 FEATURE_HD_CONNECT_IS_UB=n（保持格式）
+# 重启 node5 → 观察：
+#   - dmesg：drv_pcie / hdc / asdrv_ub 行为变化（是否还走 pair_info）
+#   - asdrv_ub ring / UB ctrlq -8 是否还在
+#   - /dev/devmm_svm 是否出现；aclrtSetDevice(0) 是否 =0
+#   - npu-smi 是否正常
+# 若 ACL 通过 → 🎯 报告，下一步做两节点 -M npu
+# 若无效 → 恢复 feature.conf 原值 + 重启
+```
+
+**C. 回传**：A 的 conf 全文/消费方 + B 前后对比结果（含是否恢复），
+注明「批次 P3-16 完毕」。
