@@ -10676,3 +10676,127 @@ npu-smi info > /root/p326_npusmi_before.txt 2>&1 || true
 **F. 收尾/回传**：失败附 dmesg 时间窗（含 UDMA phys_sg 错误行）、
 p326_build.log、urma_perf stderr；结束 `rmmod udma_npu_bridge`；回报
 node5 最终模块态 + ACL 正常 + 是否保留新 udma.ko。注明「批次 P3-26 完毕」。
+
+### 回执导入 2026-12-26 #P325（批次 P3-25：HW_CAP_CONT_HINT 补丁生效；make -k 仅剩 2 处 ubase 缺口）
+
+**判定：A udma_main.c 补丁已生效（md5 951a19ff…，#ifdef HW_CAP_CONT_HINT
+在 997-1004）；内核 uname -v = #1 SMP Fri Dec 11 12:07:58 CST 2026，
+6.6.0-188.0.0.170.oe2403sp5。B make -k：20 个目标 18 个编过（含
+udma_main.o、udma_gpu_p2p.o），仅剩 2 处 error（另 1 条 %d/uint64_t warning）：
+1) `udma_cmd.c:148` 隐式声明 `ubase_post_mbox_over_cmdq`（node5 内核头/
+Module.symvers 均无；旧 ubase 提供的是 alloc/free_cmd_mailbox、
+hw_upgrade_ctx_ex/for_proxy、fill_mbx_attr、adev_mbx_supported）；
+2) `udma_eq.c:294` `UBASE_SUBEVENT_TYPE_CTP_RQE_NOT_ENOUGH_ERROR` 未声明
+（node5 ubase 只有 jetty/tp/ue 旧枚举）。C/D/E 未执行，node5 状态未动、
+ACL 正常。**
+
+**外部归因（dev）**：node5 内核（Dec 11 构建）的 ubase/urma 源码快照
+早于 SP5 分支后续提交：`ubase_post_mbox_over_cmdq`（把 mbox-over-cmdq
+实现迁入 ubase）与 `UBASE_SUBEVENT_TYPE_CTP_RQE_NOT_ENOUGH_ERROR` 都是
+2026-12-16 的 SP5 提交 `df72cf2`（merge mbox-over-cmdq into ubase）引入的
+（CTP 枚举源自 11-10 ubase 提交 d94f29b）。旧快照里 udma 自己有一个
+`udma_safe_mode.c`（本地 `udma_post_mbox_over_cmdq` + proxy 响应处理），
+df72cf2 将其删除。
+
+**外部已修（doc/agents/sp5_udma_p2p/udma/）**：恢复 pre-merge 的
+`udma_safe_mode.[ch]`（从 SP5 父提交 65cff9d 取回）+ 5 处挂钩：
+- `udma_dev.h`：加回 `struct udma_mbox_over_cmdq_info *mbox_over_cmdq_info;`
+- `udma_main.c`：include + `udma_init_dev_param()`/`udma_uninit_dev_param()`
+  的 mbx-不支持时 init/uninit 调用；
+- `udma_cmd.c`：include safe_mode；`ubase_post_mbox_over_cmdq(...)` 改回
+  `udma_post_mbox_over_cmdq(dev, attr, mailbox)`；删掉只为新调用服务的
+  两个静态 len helper（避免 unused 警告）；
+- `udma_eq.c`：include safe_mode；CRQ opts 加回
+  `{UBASE_OPC_PROXY_TO_UDMA, NULL, udma_recv_resp_from_proxy}`；删掉
+  CTP 处理函数与 case（node5 ubase 枚举不存在、也不会发该事件）；
+- `Makefile`：obj 加 `udma_safe_mode.o`；
+- 另修 `udma_gpu_p2p.c:311` `%d`→`0x%llx` 警告。
+同时本仓库已含 P3-26（#141）的 GDR 对齐修改
+（`udma_common.c`：`IOMMU_MMIO` + 去 `IOMMU_CACHE`）。**#142 一并覆盖
+#141，直接执行 #142 即可。**
+
+### 指令 2026-12-26 #142：批次 P3-27（ubase 兼容修复 + IOMMU_MMIO 对齐 → 编过即续跑 C/D/E）
+
+**背景**：P3-25 剩余两处 ubase API 缺口已用 pre-merge 实现补齐（与 node5
+内核自带的旧 udma 同一套 safe_mode 路径）；同时带上 P3-26 的 GDR 对齐
+`udma_common.c`。本批：全量覆盖源码 → make -k 编译 → 通过直接跑
+C/D/E（替换加载 → npu_bridge → -M npu/-M cpu）。**node3 只读；node5
+可动（保持 PCIe+token 补丁态；可回滚；先 rmmod udma_npu_bridge）。**
+
+**A. 全量同步源码（避免遗漏新增文件）**：
+```bash
+# git pull 仓库到最新（含 safe_mode 等）
+rm -rf /root/sp5_udma_p2p
+cp -a <spdk仓库>/doc/agents/sp5_udma_p2p /root/sp5_udma_p2p
+cd /root/sp5_udma_p2p/udma
+ls udma_safe_mode.c udma_safe_mode.h
+md5sum udma_main.c udma_common.c udma_cmd.c udma_eq.c udma_safe_mode.c
+# 预期：
+#   077093b6be5a9a914141b10342b80f18 udma_main.c
+#   b07052e36a14c7cab11fb4d2b7aef6e2 udma_common.c
+#   b43d2698be5b465b8c6e980b7c488159 udma_cmd.c
+#   2ed4f8b8d06a90478675463478ae2ab8 udma_eq.c
+#   cad0b03e76d58b48d2c45349e2f4302a udma_safe_mode.c
+```
+md5 不符 → 停下回报（不要继续编）。
+
+**B. 编译（make -k 收全错误）**：
+```bash
+rm -f *.o *.ko Module.symvers modules.order
+make -k -C /lib/modules/$(uname -r)/build M=$PWD CONFIG_UB_UDMA=m \
+     NV_P2P_HEADER_PATH=/root/npu_bridge \
+     KBUILD_EXTRA_SYMBOLS=/lib/modules/$(uname -r)/build/Module.symvers \
+     modules 2>&1 | tee /root/p327_build.log
+echo RC=${PIPESTATUS[0]}
+grep -nE "error:|错误：" /root/p327_build.log | head -40
+```
+- 仍有编译错误 → 停下回报全部 error（file:line + 原文）。
+- 编过 → 核对并直接续 C/D/E：
+```bash
+ls -l udma.ko
+nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_gpu_pin_seg_pages|udma_ioummu_map_phys_sg"
+modinfo udma.ko | grep -E "^(vermagic|depends|license)"
+find /root/sp5_udma_p2p -name Module.symvers -exec grep -H "gpu_p2p" {} \;
+```
+
+**C. 替换加载（可回滚）**：
+```bash
+mkdir -p /root/p327_backup
+lsmod > /root/p327_backup/lsmod_before.txt
+pgrep -af "nvmf_tgt|urma_perf" || echo none
+cp /root/sp5_udma_p2p/udma/udma.ko /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a && modinfo -F filename udma
+rmmod udma_npu_bridge 2>/dev/null; rmmod uburma 2>/dev/null; rmmod udma
+modprobe udma 2>&1 | tee /root/p327_reload.log
+dmesg | tail -30
+grep -wE "udma_register_gpu_p2p_ops|udma_unregister_gpu_p2p_ops" /proc/kallsyms
+```
+失败（Unknown symbol / disagrees about version）→ 停下回报 dmesg 原文；
+回滚：`rm -f /lib/modules/$(uname -r)/updates/udma.ko; depmod -a;
+rmmod udma; modprobe udma`（或重启）。
+
+**D. 编装 npu_bridge**：
+```bash
+cp <spdk仓库>/doc/agents/npu_bridge/Makefile /root/npu_bridge/Makefile
+cd /root/npu_bridge && make clean >/dev/null 2>&1
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p327_bridge_build.log
+insmod udma_npu_bridge.ko
+dmesg | tail -20    # 期待 "npu_bridge: registered NPU HBM peer-memory provider"
+```
+
+**E. 验证 -M npu**（node3 target 同 P3-10：p308_tgt.json + eid_index:6、真盘
+/dev/nvme0n1；node5：SPDK_URMA_EID_INDEX=6 + source ascend_cann.sh）：
+```bash
+npu-smi info > /root/p327_npusmi_before.txt 2>&1 || true
+./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10
+# 期待：dmesg "host pin failed (-22), retry as peer-memory via gpu_p2p provider"
+#   → "[GPU-TRACE] GPU P2P pin + SG build OK: ..." → 无 -22/IOMMU map failed；
+#   Preflight NPU WRITE+READ verification passed；completed/errors
+# 通过 → -b 8 -o 4096 -t 10；再 -o 65536；期间可再存一份 npu-smi info
+# 回归：-M cpu -T 1 -b 8 -o 4096 -t 10
+```
+**F. 收尾/回传**：失败附 dmesg 时间窗、p327_build.log、urma_perf stderr；
+结束 `rmmod udma_npu_bridge`；回报 node5 最终模块态 + ACL 正常 + 是否保留
+新 udma.ko。注明「批次 P3-27 完毕」。

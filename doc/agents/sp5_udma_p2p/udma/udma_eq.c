@@ -18,6 +18,7 @@
 #include "udma_jfc.h"
 #include "udma_jetty.h"
 #include "udma_eid.h"
+#include "udma_safe_mode.h"
 #include "udma_eq.h"
 
 static int udma_ae_tp_ctrlq_msg_deal(struct udma_dev *udma_dev,
@@ -247,23 +248,6 @@ static int udma_ae_jetty_group_check_err(struct auxiliary_device *adev, uint32_t
 	return 0;
 }
 
-static int udma_ae_jetty_ctp_rqe_not_enough_err(struct auxiliary_device *adev,
-						struct ubase_aeq_notify_info *info)
-{
-	union src_jetty sjetty;
-	uint32_t src_cna;
-
-	src_cna = info->aeqe->event.queue_event.rsv1 & SRC_CNA_MASK;
-	sjetty.id.src_jetty_l = info->aeqe->rsv0;
-	sjetty.id.src_jetty_h = (info->aeqe->event.queue_event.rsv0 >> SRC_JETTY_H_OFFSET) &
-				 (uint32_t)SRC_JETTY_H_MASK;
-
-	udma_warn_rl(&adev->dev,
-		"trigger ae for insufficient ctp rqe, source jetty is %u, source cna is %u.\n",
-		sjetty.value, src_cna);
-
-	return 0;
-}
 
 static int udma_ae_jetty_level(struct notifier_block *nb,
 				     unsigned long event, void *data)
@@ -291,8 +275,6 @@ static int udma_ae_jetty_level(struct notifier_block *nb,
 		return udma_ae_jfc_check_err(adev, queue_num);
 	case UBASE_SUBEVENT_TYPE_JETTY_GROUP_CHECK_ERROR:
 		return udma_ae_jetty_group_check_err(adev, queue_num);
-	case UBASE_SUBEVENT_TYPE_CTP_RQE_NOT_ENOUGH_ERROR:
-		return udma_ae_jetty_ctp_rqe_not_enough_err(adev, info);
 	default:
 		udma_warn_rl(&adev->dev,
 			     "udma get unsupported asynchronous event sub type %hhu.\n",
@@ -580,6 +562,7 @@ static int udma_crq_recv_msg_from_mue(void *dev, void *data, uint32_t len)
 static struct ubase_crq_event_nb udma_crq_opts[] = {
 	{UBASE_OPC_UE_TO_MUE, NULL, udma_crq_recv_msg_from_ue},
 	{UBASE_OPC_MUE_TO_UE, NULL, udma_crq_recv_msg_from_mue},
+	{UBASE_OPC_PROXY_TO_UDMA, NULL, udma_recv_resp_from_proxy},
 };
 
 void udma_unregister_crq_event(struct auxiliary_device *adev)

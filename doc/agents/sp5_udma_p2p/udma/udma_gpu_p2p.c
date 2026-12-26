@@ -308,7 +308,7 @@ int udma_gpu_pin_seg_pages(struct udma_dev *dev, struct udma_segment *seg,
 	gpu_va = cfg->va & UDMA_GPU_P2P_PAGE_MASK;
 	mapped_size = udma_gpu_align_len(cfg->va, cfg->len);
 	if (mapped_size == 0) {
-		dev_err(dev->dev, "invalid GPU seg len, va=0x%llx len=%d\n",
+		dev_err(dev->dev, "invalid GPU seg len, va=0x%llx len=0x%llx\n",
 			cfg->va, cfg->len);
 		return -EINVAL;
 	}
