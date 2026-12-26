@@ -10045,3 +10045,59 @@ source /etc/profile.d/ascend_cann.sh
 **E. 清理**：结束 nvmf_tgt/urma_perf；大页复原；node3 不动版本。
 
 **回传**：A 检查结果 + C 结果（或 D 证据），注明「批次 P3-19 完毕」。
+
+### 回执导入 2026-12-26 #P319（批次 P3-19：两节点 -M npu 连接通、HBM 直通注册失败；-M npu-staged 三组全通）
+
+**判定：A 前置：ACL 复核 OK；node5 全盘无 libnds.so*/nds.h；
+libra 在 CANN 9.1.0；大页 8192；eid1/eid6 ACTIVE。B node3 target
+（p308_tgt.json + eid_index=6 + nvmf_tgt 4420）正常。C -M npu
+（-T1 -b1 -o4096 -t10）失败：`libnds unavailable`；ra 路径
+`RaGetDevEidInfoNum failed: ret 128103 num 0` → `RA/HCCP HBM
+registration disabled` → get_segment_info rc=-19 → 回退
+urma_register_seg（HBM 地址）→ node5 dmesg：`UDMA: failed to get
+pmd / first physical page / user page ret=-22 / IOMMU map failed
+-22` + `ubcore_register_seg failed (udmac0d1e2)` → Verification
+WRITE failed / RC=1。连接本身通（target 收到处理 6 capsule，import
+hit2/miss4 无错；capsule submit 19 / completion 15）。D 取证：node3
+无异常。附加：**-M npu-staged（HBM→host 暂存）同 target/env 三组
+全通**：b1 4096 → 95463/0 37.29 MiB/s 9546 IOPS avg82.7us p99
+276.5；b8 4096 → 277815/0 108.52 MiB/s 27781 IOPS；b8 65536 →
+234891/0 **1468.06 MiB/s** 23489 IOPS。清理 OK（node3 nvmf_tgt 已停）。**
+
+- 外部判断：
+  1. **libnds 缺失**是首要（133 上 HBM 注册靠它；libra fallback 在
+     node5 的 RaGetDevEidInfoNum 128103 失败）；
+  2. **RaGetDevEidInfoNum 128103**：hdcType=18 等前几步都过、卡在
+     “取 dev eid info num”——需查 128103 含义/是否 hdcType 或 HCCP
+     服务条件（PCIe 形态 950PR 与 133 的 UB 形态不同）；
+  3. -M npu-staged 两节点已通 → 可作后备路径/性能基线。
+
+### 指令 2026-12-26 #135：批次 P3-20（HBM 直通注册恢复：RA 128103 调查 + 补 libnds 路径）
+
+**背景**：P3-19 两节点 -M npu 连接通、卡 HBM 注册；libnds 缺 + libra
+fallback 的 RaGetDevEidInfoNum 128103。**node3 只读；node5 可动
+（保持 PCIe+token 补丁态；若动别的先备份）。**
+
+**A. 查 RaGetDevEidInfoNum 128103（读 CANN 头 / libra 字符串 / 既有探针）**：
+```bash
+# 1) libra.so 字符串/符号：RaGetDevEidInfoNum、128103、hdc 相关错误串
+strings /usr/local/Ascend/cann-9.1.0/lib64/libra.so | grep -iE "eid_info_num|hdcType|hdc_type|128103|dev_eid" | head -30
+# 2) CANN 头文件里找 RaGetDevEidInfoNum / hdcType 枚举/说明
+grep -rn "RaGetDevEidInfoNum\|hdcType\|HdcType\|hdc_type" /usr/local/Ascend/cann-9.1.0/include 2>/dev/null | head -30
+# 3) 既有探针源码里该调用参数（p248/p263 用的是什么 hdcType/流程）
+# 4) 128103 错误码归属（ra 错误码头/文档）；是否“EID 信息不可用/不支持”
+```
+**B. RA/HCCP 在 PCIe 连接形态下能否工作**：
+- rtOpenNetService("--hdcType=18") 是否为 UB 专用；试其它 hdcType
+  取值（按 CANN 头枚举；逐个记录 rtOpenNetService/RaInit/
+  RaGetDevEidInfoNum 返回）；
+- 看 libra 是否要求某个服务/daemon（如 hdc/ub 服务）在跑。
+**C. libnds 补齐路径（向用户/同事 C 要）**：
+- 若拿到 libnds.so（+ nds.h 等头）：放 node5（/usr/lib64 或
+  URMA_PERF_NDS_LIB 指向路径，urma_perf 支持 env URMA_PERF_NDS_LIB）
+  → 重跑 -M npu（-T1 -b1 -o4096 -t10 → -b8）看是否绕开
+  RaGetDevEidInfoNum（libnds 走自己的 nds_init 序列）。
+- 若 libnds 内部也调 RaGetDevEidInfoNum → 仍需解 128103，记录。
+**D.（可选，后备）** -M npu-staged 两节点回归/性能摸底（已有三组数
+据；可补 -b8 64KB 多轮，作为备选基线）。
+**E. 回传**：A/B/C/D 结果，注明「批次 P3-20 完毕」。
