@@ -9918,3 +9918,63 @@ dpkg -l | grep -i dkms; ls /usr/src/ 2>/dev/null | head
 ```
 **C. 回传**：A 的 pcie 流程结论 + B 前后对比（模块/dmesg/ACL/设备节点）
 + 还原状态，注明「批次 P3-17 完毕」。
+
+### 回执导入 2026-12-26 #P317（批次 P3-17：🎯 PCIe 编译态内核链打通；ACL 卡 DMS unique token val）
+
+**判定：A 读了 PCIe 模式流程：connect_type=pcie → 编 ubdevshm（不编
+asdrv_ub/comm/ub）、ENABLE_UBE 不置位（rmo_pcie_adapt、不编 trs_ub_*、
+svm 不编 ubmm）；用 dkms（绕开 run_driver_ko_rebuild.sh 强制 ub）重编
++重装+重启。B PCIe 编译态（15:18 上线）：asdrv_ub 不在；dmesg ERROR
+3 条（USI/ubdevm 开机瞬态+acl_min token_val）；**Invalid msg_dev/
+UBASE -8/trs alloc sq/esched -12 全部消失；device_boot_init 首次
+“wait device start done, device count: 1” + “wait_for_single_device
+_ready success” + “ube_mgmt pack upgrade success” → 设备启动 PCIe 态
+打通**。但 ACL 仍 507033：plog `_ascend_urma_get_token_val: Dms get
+unique token val failed (devid=0; ret=17)` → Create token pool failed
+→ Create urma seg mng failed → svm_ioctl post handle failed (i=11;
+ret=7) → halDeviceOpen ret=7 → 507033；dmesg `devdrv_get_token_val_urd
+Get token_val failed (-95)`。源码：msg_chan_urd_adapt.c:157 →
+devdrv_get_token_val() → PCIe 实现 **comm/pcie/host/devdrv_pci.c:1865
+devdrv_pcie_get_token_val 直接 return -EOPNOTSUPP 桩**（UB 模式挂
+comm/ub ubdrv_get_token_val）。关键对照：**还原后的 UB 基线 plog 逐行
+相同（同样 token_val ret=17 → token pool → urma seg mng → 507033）**
+→ 两模式在 ACL 层同点失败。无 urma 相关 env/配置/模块参数。C 已还原
+（conf=y afcb7d2b…/immutable；30 个 ko tar 还原 md5 全 OK；dkms 状态
+移回；误删的内置 ubdevshm.ko 已从 kernel rpm 复原；基线核对一致）。**
+
+- 外部判断：**PCIe 编译态已把“设备/驱动初始化”打通到只差 ACL 的最后
+  一步——DMS unique token val**（UB 侧也卡这一处，只是走的是 ubdrv
+  pair 链）。PCIe 侧是桩 → P3-18 读源码找 token_val 的来源/语义并
+  打补丁/绕过。
+- ⚠️ 备注：node5 现已回 ub 基线；P3-18 若改 PCIe 态，重复 P3-17 的
+  dkms build/install 步骤（备份与脚本已留 /root/p317_*）。
+
+### 指令 2026-12-26 #133：批次 P3-18（PCIe 编译态解 DMS unique token val：读源码 + 打补丁/绕过）
+
+**背景**：P3-17 证明 PCIe 编译态设备链打通，只剩 ACL 的
+`Dms get unique token val failed (ret=17)`；PCIe 实现是
+`-EOPNOTSUPP` 桩。node5 已授权任意操作（源码在 /usr/local/Ascend/
+driver/kernel，dkms 重建步骤 P3-17 已跑通 ~40s）。**node3 只读。**
+
+**A. 读源码搞清 token_val 语义与实现（只读）**：
+```bash
+SRC=/usr/local/Ascend/driver/kernel
+# 1) PCIe 桩：comm/pcie/host/devdrv_pci.c:1865 devdrv_pcie_get_token_val 上下文/注释
+# 2) 分发：pbl/msg_chan/dc/common/msg_chan_urd_adapt.c:157 devdrv_get_token_val 定义
+# 3) UB 实现 ubdrv_get_token_val（comm/ub/...）：它向设备/上层要什么、值范围
+# 4) 搜 "unique token" / "token_val" / "token val" 在 dms/pbl/comm：
+#    看 token 用途（URMA seg token pool 用）、位宽、失败是否有 fallback/默认
+# 5) pcie 分支里有无现成设备接口可拿此值（mbox/cmd）；有无 config/env 可绕
+grep -rn "token_val\|unique token" $SRC --include=*.c --include=*.h | head -40
+```
+**B. PCIe 编译态下尝试解决（重做 P3-17 的 dkms pcie 构建）**：
+- 若 A 发现 pcie 下另有可取 token 的路径（mbox 等）→ 按它实现；
+- 若确认无路径（桩/背锅）：按语义打最小补丁（例如让 pcie 的
+  get_token_val 返回一个满足要求的 token 值：看 UB 实现/使用方判
+  定取值范围；可用固定非零常量/随机；在 driver 源码改后 dkms 重
+  编，记录改动 diff）；
+- 装 pcie 模块 → 重启 → 验证：plog 不再 token val failed、
+  `/dev/devmm_svm` 出现、`aclrtSetDevice(0)=0`、最小 ACL 通过；
+  通过 → 🎯 报告；失败 → 回滚 ub 基线并带回源码结论/日志。
+**C. 回传**：A 的源码结论（token 语义/可用范围/pcie 有无路径）+
+B 补丁 diff 与结果（或回滚），注明「批次 P3-18 完毕」。
