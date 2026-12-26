@@ -1,0 +1,216 @@
+# NDS P2P 内核关键问题记录（node5 / Ascend 950PR / PCIe 形态）
+
+**2026-12-26 建立** · 后续涉及 P2P 内核的进展（P3-2x 及以后）继续追加到本文第 7 节。
+
+> 配套文档：`doc/nds_machine_diff_pcie_vs_ub.md`（为什么 node5 走 peer-memory 路线）、
+> `doc/agents/nds_company_validation_task.md`（任务书与回执，批次 P3-19 ~ P3-27）。
+> 代码位置：`doc/agents/sp5_udma_p2p/udma/`（SP5 官方 udma 源码 + gpu_p2p 补丁）、
+> `doc/agents/npu_bridge/`（`udma_npu_bridge.ko` 源码与 Makefile）。
+
+---
+
+## 1. 目标与总体方案
+
+**目标**：node5 的 Ascend 950PR HBM 能作为远端 URMA 读写目标（NDS/NDR 真直通，不经 host 中转）。
+
+**约束（P3-19~P3-21 已定性）**：
+- node5 的 950PR 是 **PCIe 5.0 x16 插卡**（非 133 的 UB 直连），设备没有 UB/URMA 端点：
+  - RA/HCCP 路 128103（设备侧 `rs_urma_get_device_list` ENODEV）**结构性不可用**；
+  - 普通 host pin（GUP）HBM VA 失败 -22；`ummu_sva_matt_map` 走 `sg_phys()` 需要 `struct page`，HBM 没有。
+- 因此只能走 **peer-memory 路线（类 GDR）**：
+
+```
+SPDK urma_perf（is_gpu_seg=1，或内核自动回退）
+   │  urma_register_seg → ubcore → udma_register_seg
+   ▼
+udma.ko（自编，带 gpu_p2p ops 框架）
+   │  udma_gpu_pin_seg_pages() → g_gpu_p2p_ops->get_pages()
+   ▼
+udma_npu_bridge.ko（我们写的 provider，注册到 udma）
+   │  hal_kernel_p2p_get_pages()（asdrv_svm.ko 导出，GPL，CRC 0x42cfdd81 / 0xb603dc95）
+   ▼
+HBM 物理页（4KB 粒度，按 64KB 连续分组 → nvidia_p2p_page_table 布局）
+   │  sgt：sg_page=NULL，sg_dma_address=PA，sg_dma_len=64KB
+   ▼
+udma_ioummu_map_phys_sg() → iommu_map(domain, iova, pa, len, (prot & ~IOMMU_CACHE)|IOMMU_MMIO)
+   ▼
+UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
+```
+
+---
+
+## 2. node5 内核环境（事实）
+
+| 项 | 值 |
+|---|---|
+| 内核 | `6.6.0-188.0.0.170.oe2403sp5.aarch64` |
+| 构建时间（uname -v） | `#1 SMP Fri Dec 11 12:07:58 CST 2026` |
+| 头 / symvers | `/lib/modules/$(uname -r)/build/{Makefile,Module.symvers}` 齐备（kernel-devel/headers） |
+| UB 栈 | 全部 in-tree：`kernel/drivers/ub/{urma/hw/udma,urma/...,ubase,ubus,ubfi,obmm}` |
+| asdrv 依赖 | 不含 ub 模块（全是 asdrv_*/drv_pcie_host） |
+| 关键导出（GPL） | `ummu_sva_matt_map/unmap`、`ummu_sva_get_features`、`iommu_get_domain_for_dev`、`iommu_map`、`iommu_unmap` |
+| hal P2P | `/usr/local/Ascend/driver/kernel/dev_inc/inc/ascend_kernel_hal.h` L711-758：`hal_kernel_p2p_get_pages(va,len,free_callback,data,**pt)`、`hal_kernel_p2p_put_pages(pt)`；`p2p_page_info{u64 pa; u64 reserved[4]}`、`p2p_page_table{u32 version; u64 page_size; pages_info*; u64 page_num; u64 reserved[4]}`；kstrtabns 空（无 namespace 约束） |
+| node5 无外网 | 取源/传文件走 Windows 侧中转（git clone / 改名包 SFTP） |
+
+**版本时间差**：实测确认 node5 内核源码快照**早于** SP5 分支若干提交：
+- 无 `HW_CAP_CONT_HINT`（SP5 commit 4d9c72f，2026-12-18）；
+- 无 `ubase_post_mbox_over_cmdq`（SP5 commit df72cf2，2026-12-16，把 mbox-over-cmdq 迁入 ubase）；
+- 无 `UBASE_SUBEVENT_TYPE_CTP_RQE_NOT_ENOUGH_ERROR`（ubase d94f29b，2026-11-10）；
+- 无 `ummu_sva_matt_map_phys_sg`（openEuler 官方 SP4/SP5 都无；仅 GDR 自建内核有，见 §3）。
+
+---
+
+## 3. 关键问题与解决（按发现顺序）
+
+### 3.1 源码基线：SP4 urma_driver 源编不过 node5 内核 → 改用 SP5 官方 udma 源码
+
+- 初始尝试：用 `urma_driver sp4_driver @ c12ec44` 源码（含 xingtong 的 gpu_p2p 补丁）编 node5 → 失败：
+  1. 整树：`ubus/vendor/hisilicon/memory.c` 缺 `memory_trace.h`（kernel-devel 未带 vendor trace 头）；
+  2. 单编 udma：`udma_common.c:287/310` 调 `ummu_sva_matt_map_phys_sg/unmap_phys_sg`，而 node5（以及 openEuler 官方 SP4/SP5）**没有该 API**；
+  3. SP5 的 udma 源码本身相比 SP4 有重构（如 `udma_ioummu_map()` 增加 `mm` 参数）。
+- `ummu_sva_matt_map_phys_sg` 的来源：GDR 项目自建内核
+  `openEuler-24.03-LTS-SP4-gdr`（<https://gitcode.com/HaoyuWang2001/kernel>）
+  `ummu-core/core_matt.c` 里的 GDR 补丁（TONG，2026-07-21，“Patch for the IOMMU Support for GDR”）。
+- 处理：改以 **openEuler SP5 官方 `drivers/ub/urma/hw/udma/`（github `openeuler-mirror/kernel` 分支 `openEuler-24.03-LTS-SP5`）为基线**，
+  移植 gpu_p2p 补丁（`udma_gpu_p2p.[ch]`、`udma_nv_p2p_bridge.h`、`udma_segment.[ch]` 分支、
+  `udma_common.[ch]`、`Makefile`）。GDR 内核的 `udma_gpu_p2p.c/h` 与 urma_driver 的**逐字节一致（diff=0）**，
+  pin 路径可直接复用。
+
+### 3.2 `HW_CAP_CONT_HINT` 缺失（P3-24）
+
+- 现象：`udma_main.c:998` `HW_CAP_CONT_HINT` 未声明（node5 的
+  `include/uapi/linux/ummu_core.h` HW_CAP 位只到 bit5）。
+- 原因：该宏与 `cont_hint_enabled` 开关是 SP5 分支 2026-12-18 commit 4d9c72f 才加的（bit6，opt-in）；
+  其提交说明明确：在此之前 kernel-mode tdev（`ummu_core_alloc_separate_tdev`）默认**关闭** contiguous hint。
+- 处理：`udma_main.c` 加 `#ifdef HW_CAP_CONT_HINT ... #else cont_hint_enable = false; #endif`。
+
+### 3.3 ubase API 时间差：mbox-over-cmdq + CTP 事件（P3-25）
+
+- 现象（make -k，20 目标 18 过，仅剩 2 处）：
+  1. `udma_cmd.c:148`：`ubase_post_mbox_over_cmdq` 隐式声明（node5 ubase 无该符号）；
+  2. `udma_eq.c:294`：`UBASE_SUBEVENT_TYPE_CTP_RQE_NOT_ENOUGH_ERROR` 未声明（node5 ubase 枚举无 CTP）。
+- 原因：两者都来自 SP5 12-16 提交 df72cf2（把 udma 本地的 mbox-over-cmdq 实现迁进 ubase，
+  同时删除了 `udma_safe_mode.[ch]` 并加了 CTP AE 处理）。
+- 处理（恢复 pre-merge 实现，与 node5 内核自带旧 udma 同一套路径）：
+  - 从 SP5 父提交（65cff9d）取回 `udma_safe_mode.c/h`；
+  - `udma_dev.h`：加回 `struct udma_mbox_over_cmdq_info *mbox_over_cmdq_info;`；
+  - `udma_main.c`：include + `udma_init_dev_param()`/`udma_uninit_dev_param()` 中
+    `!ubase_adev_mbx_supported()` 时 `udma_init/uninit_mbox_over_cmdq`；
+  - `udma_cmd.c`：include；false 分支改回 `udma_post_mbox_over_cmdq(dev, attr, mailbox)`；
+    删掉只服务新接口的两个静态 len helper（避免 unused 警告）；
+  - `udma_eq.c`：include；`udma_crq_opts[]` 加回 `{UBASE_OPC_PROXY_TO_UDMA, NULL, udma_recv_resp_from_proxy}`；
+    删掉 CTP 处理函数与 case（node5 ubase 不会发该事件）；
+  - `Makefile`：obj 加 `udma_safe_mode.o`；
+  - 顺手修 `udma_gpu_p2p.c:311` `%d`→`0x%llx` 警告。
+
+### 3.4 HBM 物理页映射：SP5 无 `ummu_sva_matt_map_phys_sg` → 在 udma 内自实现（P3-26 / GDR 对齐）
+
+- SP5 的 `ummu_sva_matt_map()` 内部 `iommu_map_sgtable()` → `sg_phys(sg)` 需要 `struct page`；
+  HBM sgt（`sg_page=NULL`，`sg_dma_address=PA`）不能走它。
+- GDR 内核 `sva_matt_inner_map_phys_sg()` 的做法（已核对源码）：取 tid 对应 tdev →
+  `iommu_get_domain_for_dev(dev)` → 逐 sg 用 `sg_dma_address(sg)` 调 `iommu_map()`，且
+  **`iommu_prot = (prot & ~IOMMU_CACHE) | IOMMU_MMIO`**（设备内存必须 MMIO、非缓存），
+  校验 `sg_page==NULL`、len 非空、失败回滚。
+- 在 node5/SP5 上的等价实现（`udma_common.c`，不改内核、不换内核）：
+  - `udma_ioummu_map_phys_sg(ctx, prot, addr, sgt)`：
+    `domain = iommu_get_domain_for_dev(ctx->ummu_dev)`（已核实 `ctx->ummu_dev` 即
+    `ummu_core_alloc_separate_tdev()` 创建、tid 对应的 tdev）；
+    逐 sg（`sgt->nents`）：`iommu_map(domain, iova, sg_dma_address(sg), sg_dma_len(sg), (prot & ~IOMMU_CACHE) | IOMMU_MMIO, GFP_KERNEL)`；
+    失败回滚已映射部分；
+  - `udma_ioummu_unmap_phys_sg(ctx, addr, size)`：`iommu_unmap`，长度不符打错误日志；
+  - `udma_segment.c` 的 GPU 分支（is_gpu_seg 为真）在 remote/local map 与 unpin 路径改用它；
+    部分重叠（partial-overlap）GPU 段不支持（-EOPNOTSUPP）。
+
+### 3.5 用户态标记通道不通 → udma 内核侧自动回退
+
+- 原设计：用户态 liburma 在 `urma_register_seg` 时通过 `udrv_data` 私有通道把
+  `struct udma_register_seg_ucmd{is_gpu_seg,reserved}` 传给 udma，udma 在本地 cfg 打
+  `UBCORE_REG_SEG_GPU_VA`（bit15，仅 udma 内部，不影响 ubcore 校验）。
+- 现实：node5 的 SPDK 链接系统 CCDK `liburma`（`/usr/lib64/liburma`），它不认识 app-only
+  的 `is_gpu_seg`（只读前 7 个字段，不传 udrv_data）→ 内核永远收不到标记。
+- 处理：`udma_segment.c` 的 `udma_pin_pages_and_ioummu_map()` 加自动回退：
+  普通 host pin 失败 **且** `udma_gpu_p2p_available()`（已注册 provider）时，给本地 cfg
+  打 `UBCORE_REG_SEG_GPU_VA`，重新走 `udma_gpu_pin_seg_pages()`；成功则 `seg->is_gpu_seg=true`、
+  `seg->tid=tid`，后续 map/unpin 自动走 GPU 路径。
+  日志：`host pin failed (%d), retry as peer-memory via gpu_p2p provider`。
+
+### 3.6 npu_bridge 构建（双 symvers）
+
+- `udma_npu_bridge.ko` 依赖两类符号 CRC（内核 CONFIG_MODVERSIONS）：
+  1. `asdrv_svm.ko` 的 `hal_kernel_p2p_get_pages/put_pages`：CRC 从 `__kcrctab_gpl` 段读取
+     得 `0x42cfdd81` / `0xb603dc95`（`modprobe --dump-modversions` 只列 import 符号，不适用）；
+     写成 `Module.symvers` 格式 `/root/npu_bridge/hal_syms.symvers`（第 5 列 namespace 留空）；
+  2. 自编 udma 的 `udma_register_gpu_p2p_ops`：用编译产生在
+     `/root/sp5_udma_p2p/udma/Module.symvers`。
+- `doc/agents/npu_bridge/Makefile` 已支持 `N_HAL_SYMS` + `UDMA_SYMVERS` 双
+  `KBUILD_EXTRA_SYMBOLS`；加载顺序：`modprobe udma` → `insmod udma_npu_bridge.ko`。
+
+### 3.7 替换加载与回滚纪律
+
+- 不覆盖 `/lib/modules/$(uname -r)/kernel/` 原文件；新 `udma.ko` 放
+  `/lib/modules/$(uname -r)/updates/udma.ko`，`depmod -a` 后 `modinfo -F filename udma` 应指向 updates。
+- 卸载顺序：先 `rmmod udma_npu_bridge`（它引用 udma 导出符号），再 `rmmod uburma`、`rmmod udma`；
+  `modprobe udma` 加载新模块。
+- 回滚：`rm -f /lib/modules/$(uname -r)/updates/udma.ko; depmod -a; rmmod udma; modprobe udma`
+  （或重启）；node5 保持 PCIe+token 补丁态（`feature.conf` md5 57f6e45d…，不动）。
+- 编译产物校验：`nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_gpu_pin_seg_pages|udma_ioummu_map_phys_sg"`、
+  `grep gpu_p2p Module.symvers`。
+
+---
+
+## 4. 修改文件清单（相对 SP5 官方 udma）
+
+| 文件 | 改动 |
+|---|---|
+| `udma_gpu_p2p.c / .h` | 新增（GDR gpu_p2p ops 框架 + pin/unpin + SG 构建；`udma_gpu_p2p_available()`） |
+| `udma_nv_p2p_bridge.h` | 新增（`struct udma_gpu_p2p_ops`、`udma_register_gpu_p2p_ops/unregister` 声明） |
+| `udma_safe_mode.c / .h` | 新增（从 SP5 父提交恢复的 pre-merge mbox-over-cmdq 实现） |
+| `udma_segment.h` | 加 `is_gpu_seg`、`struct udma_gpu_p2p_mem gpu` 等字段 |
+| `udma_segment.c` | GPU 分支（pin/unpin/map/unmap）+ 自动回退 + ucmd 标记解析 + CTP 改动不涉及 |
+| `udma_common.c / .h` | `udma_ioummu_map_phys_sg/unmap_phys_sg` 自实现（iommu_map + IOMMU_MMIO） |
+| `udma_main.c` | `#ifdef HW_CAP_CONT_HINT` 兼容；safe_mode init/uninit 恢复 |
+| `udma_dev.h` | `mbox_over_cmdq_info` 字段 |
+| `udma_cmd.c` | `udma_post_mbox_over_cmdq` 改回本地 safe_mode 版本 |
+| `udma_eq.c` | 去 CTP case/helper；CRQ 加回 `UBASE_OPC_PROXY_TO_UDMA`；include safe_mode |
+| `Makefile` | 加 `udma_gpu_p2p.o udma_safe_mode.o`；`NV_P2P_HEADER_PATH` |
+
+---
+
+## 5. 验证判据（P3-27 及以后沿用）
+
+1. 编译：`make -C .../build M=$PWD CONFIG_UB_UDMA=m NV_P2P_HEADER_PATH=/root/npu_bridge modules` 成功，
+   `udma.ko` 含 `udma_register_gpu_p2p_ops` 等符号；
+2. 加载：`modprobe udma` 成功，`/proc/kallsyms` 可见 `udma_register_gpu_p2p_ops`；
+3. bridge：`insmod udma_npu_bridge.ko` 后 dmesg 出现
+   `npu_bridge: registered NPU HBM peer-memory provider`（及 `UDMA: GPU P2P ops registered`）；
+4. `-M npu -T 1 -b 1 -o 4096 -t 10`：
+   - dmesg 出现 `host pin failed (-22), retry as peer-memory via gpu_p2p provider`
+     → `[GPU-TRACE] GPU P2P pin + SG build OK: gpu_va=... mapped_size=... entries=... first_pa=...`；
+   - 无 `-22 / IOMMU map failed / failed to get first physical page`；
+   - `Preflight NPU WRITE+READ verification passed`，completed/errors 正常；
+5. 进阶：`-b 8 -o 4096 -t 10`、`-o 65536`；`-M cpu` 回归不退化；
+6. 性能期观察：跑前/跑中 `npu-smi info`（防类似 GPU 直写 DMA 引起降频）。
+
+---
+
+## 6. 当前状态（2026-12-26，截至 #142 / P3-27 下发）
+
+- 已 push：`nds_v2 @ 338a281fc`（含 P3-25 回执、ubase 兼容修复、GDR IOMMU_MMIO 对齐、指令 #142）。
+- 待测试 agent 执行 P3-27：全量同步源码（md5 门禁）→ make -k → 编过续 C/D/E。
+- **尚未完成**：udma.ko 成功编译/加载、npu_bridge 加载、`-M npu` 直通验证。
+- 兜底基线：`-M npu-staged` 真盘两节点 T4 64KB **3865 MiB/s**（61845 IOPS，avg 291.7us，p99 476.16us）。
+
+---
+
+## 7. P2P 内核进展记录（后续追加）
+
+| 日期 | 批次 | 内容 | 结果/结论 |
+|---|---|---|---|
+| 2026-12-26 | P3-19 | 两节点 -M npu 连接通、HBM 直通注册失败 | RA 128103 + UDMA -22；-M npu-staged 三组全通 |
+| 2026-12-26 | P3-20 | RA 128103 调查 | HDC opcode 56；hdcType 0~32 全无效；libnds 无 |
+| 2026-12-26 | P3-21 | 设备侧根因 | `rs_urma_get_device_list` ENODEV → PCIe 形态无 UB 端点；ACL/SVM seg 卡 UDMA -22 |
+| 2026-12-26 | P3-22 | peer-memory 符号查证 | asdrv_svm 有 hal 符号；in-tree udma 无 gpu_p2p ops |
+| 2026-12-26 | P3-23 | SP4 源码编译 | 失败：缺 ummu `_phys_sg` + ubus trace 头 → 改 SP5 官方 udma 基线 |
+| 2026-12-26 | P3-24 | SP5 源码编译 | 停 `HW_CAP_CONT_HINT` 未声明（SP5 12-18 新增；node5 较旧）→ #ifdef 置 false |
+| 2026-12-26 | P3-25 | make -k | 18/20 过；剩 `ubase_post_mbox_over_cmdq`、`CTP_RQE` 两处 → 恢复 safe_mode + 去 CTP |
+| 2026-12-26 | P3-27 | ubase 兼容 + IOMMU_MMIO 对齐后复编/加载/验证 | ⏳ 待回执 |
