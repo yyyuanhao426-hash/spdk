@@ -9312,3 +9312,113 @@ find /lib/modules/$(uname -r) -name "*.ko*" 2>/dev/null | grep -iE "ubus|ubcore|
 
 **D. 回传**：A/B 原始输出、C 所做动作与复验结果（或未解决的原因），
 注明「批次 P3-09 完毕」。
+
+### 回执导入 2026-12-26 #P308（批次 P3-08：两节点 -M cpu 冒烟失败 — Connect -5 + target status=4 CAPSULE_TX）
+
+**判定：A/B 均失败。** node3 Target：bdev_aio `/dev/nvme0n1`（7T
+真盘，原盘不建文件）+ URMA transport（dev_name=udmac0d1e2，第二轮
+改 udmac1d1e2）+ listener 141.61.84.149:4420 + npg
+nqn.2026-01.io.spdk:urma-gpu-test；RPC/监听/bdev 均正常。node5
+`urma_perf -M cpu -T1 -b8 -o4096 -t10`（-r trid 指向 node3）两轮
+**均 RC=1**：`Connect command failed, rc -5` / `sct 0, sc 6` /
+`CQ transport error -5`；target 对应 `poll_group: completion error
+status=4 type=1`（type=1 = CAPSULE_TX），并有 timing breakdown。
+两 node3 设备结果一致。
+
+**现场证据**：node5 报 `EAL: No free 2048 kB hugepages`（跑前未
+配大页）；node5 dmesg：`devdrv_manager_get_pcie_id_info failed`、
+`token_val failed(-95)`、`ubcore_get_tp_list_from_ops ... consumes
+: 3`；node3 dmesg（历史）：`ub_fwctl port=3 link_status=1(DOWN)`
+→ 约 100s 后 `0(UP)`，随后 `ub_generic_component: link up without
+remote dev`、`mami RAS LQC.DLPHY.MUXPCS ... detailCode=0x2d070003`；
+node3 本次：`URMA|ubagg|...Failed to query bonding dev`。
+两节点 `urma_admin show dev` EID 全 ACTIVE（node3 df00/df04、
+node5 df01/df05）；node3 `urma_admin show topo 5` 能看到 node5
+拓扑（UE0 primary df01:0b00、UE1 primary df05:0b00）。
+
+**外部判断**：两节点 URMA 连接失败，与 133 时代同签名（Connect -5 +
+target status=4）；且跨机 EID 前缀/子网、UB 链路（link up without
+remote dev / LQC.DLPHY RAS / bonding dev 查询失败）可疑 →
+P3-10 查跨机互通性/设备对矩阵。
+
+### 回执导入 2026-12-26 #P309（批次 P3-09：ubus 符号不匹配证伪；507033 余因 = asdrv_ub msg_dev 通道未建）
+
+**判定：ubus 是内核 in-tree 模块（version 2.0.5，vermagic 同内核），
+ub_irq_vector 导出存在（kallsyms 有 `t ub_irq_vector [ubus]`）；
+开机两条报错是 systemd-modules-load 在 ubus 之前插 mami_fmdevm 的
+时序竞态，随后 modprobe 重试成功：`Usi ubus api init successfully`
+→ `Register usi success` → `USI local dev init success (devid=0)`
+→ `mng_add_dev_to_udm success (ret=0)`。重启后复验同样走到这一步，
+但之后仍：`asdrv_ub ubdrv_get_admin_msg_chan 340: Invalid msg_dev.
+(dev_id=0)`、`ubdrv_sync_soc_res 954: Send failed (dev_id=0;
+ret=-22)`、`trs_chan_sq_mem_init 244: Alloc sq mem failed (tsid=0)`、
+`event_sched ret=-12`、`UDMA ctrlq msg failed (-8/-22)`、
+`token_val failed(-95)`、`devdrv_manager_get_pcie_id_info failed`、
+/dev/devmm_svm 缺、aclrtSetDevice(0)=507033。plog：`device retain
+error`。/dev/ubdevm 存在，npu-smi 开机约 2min 后正常。asdrv_ub
+depends 全部 live；官方 25.6.RC1 包内预编译 asdrv_ub.ko 与本机
+dkms 版同源（.ko.xz md5 一致）。**
+
+- **结论**：不是 ubus/asdrv_ub 模块版本或符号匹配问题；残留失败点
+  是 **asdrv_ub ↔ ubdevm 的 msg_dev 通道未建立**（Invalid
+  msg_dev → ubdrv_sync_soc_res -22 → trs/esched/UDMA/token_val
+  连锁失败 → 507033）。→ P3-11 定向深挖。
+
+### 指令 2026-12-26 #125：批次 P3-10（两节点 URMA 互通性诊断：EID/子网/拓扑 + 设备对矩阵）
+
+**背景**：两节点 -M cpu Connect 失败（-5 / status=4 CAPSULE_TX），
+两设备组合同样；跨机 UB 路由/子网/链路是首要嫌疑。**只读+轻量
+连接尝试；node3 的 nvmf_tgt 保留供本轮测试，结束后停掉。**
+
+**A. EID/子网/拓扑取证（两机各跑）**：
+```bash
+urma_admin show dev            # 全量：每个 dev 的 eid/state/netdev/...
+urma_admin show topo 5         # 拓扑（node3 可看到 node5）
+urma_admin show dev <dev>      # 若有子命令：看路由/邻居/端口
+ip -br a; ls /sys/class/ub* /sys/bus/ub/devices 2>/dev/null | head -30
+# 记录：node3 [df00/df04] 与 node5 [df01/df05] 的前缀/子网关系；
+# 是否有网关/路由表（urma_admin -h 找 route/gateway 类命令）
+```
+**B. UB 链路健康（两机 dmesg 时间窗）**：
+```bash
+dmesg -T | grep -iE "ub_fwctl|link_status|link up|remote dev|LQC|DLPHY|ubagg|bonding|ub_generic" | tail -60
+```
+→ 重点：node3 `link up without remote dev` / `LQC.DLPHY.MUXPCS
+detailCode=0x2d070003` / `Failed to query bonding dev` 现态是否
+仍在；UB 物理链路是否 UP、是否识别到对端设备。
+
+**C. 设备对矩阵（-M cpu -b 1 -t 5，短超时）**：
+```bash
+# node5 侧 SPDK_URMA_DEV_NAME ∈ {udmac0d1e2, udmac1d1e2}
+# node3 侧 dev_name ∈ {udmac0d1e2, udmac1d1e2}（重启 nvmf_tgt per 组合）
+# 共 4 组合 + 试 bonding_dev_0（如可用）；每组只跑 -b 1 -t 5 看连接
+# 是否通过；记录每组 result（Connect -5? / 通过? / 其他错误）
+# （注意先配大页：node5 echo 1024 > /proc/sys/vm/nr_hugepages）
+```
+**D. 结论与回传**：A/B/C 原始输出；若全败→带回拓扑/RAS 证据（需
+UB 组网/平台侧解释）；注明「批次 P3-10 完毕」。结束停 node3 nvmf_tgt。
+
+### 指令 2026-12-26 #126：批次 P3-11（node5 msg_dev 深挖：asdrv_ub↔ubdevm 通道建立条件）
+
+**背景**：P3-09 后 507033 唯一定位 = `Invalid msg_dev (dev_id=0)`
+（asdrv_ub admin msg 通道未建立）。只动 node5。
+
+**A. msg_dev 是什么/谁创建**：
+```bash
+strings <(xzcat ...mami_fmdevm.ko.xz) | grep -iE "msg_dev|msgdev|ubdevm" | head -20
+ls -l /sys/class/*/ 2>/dev/null | grep -iE "ubdevm|ubm|msg" | head
+find /sys -maxdepth 6 -iname "*ubdevm*" -o -iname "*msg_dev*" 2>/dev/null | head
+ls -l /dev/ubdevm*; dmesg -T | grep -iE "msg_dev|ubdevm|ubdrv|asdrv_ub" | tail -40
+```
+**B. 检查设备/UB 关联是否到位**：
+```bash
+npu-smi info -t board -i 0; npu-smi info -t topo 2>&1 | head -20
+ls /sys/bus/ub/devices 2>/dev/null; ls -l /sys/bus/ub/devices/*/driver 2>/dev/null | head
+# 该 NPU 是否有 UB 设备节点/端口？与 133 950DT 的形态对比（NPU 在 /sys/bus/ub）
+# 找配置：grep -rn "msg_dev\|ubdevm" /etc /usr/local/Ascend/driver 2>/dev/null | head -20
+```
+**C. 可能修复方向（按证据选，记录）**：
+- 若某内核模块顺序/依赖导致 ubdevm 未绑定 NPU → 按依赖手动 modprobe 重试并观察；
+- 若配置项缺失（如 ubdevm 配置文件）→ 按官方说明补齐（带日志）；
+- 若发现 NPU 未出现在 UB 设备列表/链路 down → 记录（可能需固件/BIOS/硬件层）。
+**D. 回传**：A/B/C 结果，注明「批次 P3-11 完毕」。
