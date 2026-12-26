@@ -10498,3 +10498,104 @@ lsmod、ACL 正常）与是否保留新 udma.ko。
 
 **回传**：A 检查结果 + B 编译/符号结果 + C 加载结果 + D bridge 结果 +
 E 全部数字（或失败证据），注明「批次 P3-24 完毕」。
+
+### 回执导入 2026-12-26 #P324（批次 P3-24：SP5 udma 前提全过；编译停在 HW_CAP_CONT_HINT 未声明）
+
+**判定：A 前提全通过（Module.symvers 有 iommu_get_domain_for_dev/iommu_map/
+iommu_unmap/ummu_sva_matt_map/unmap/ummu_sva_get_features，皆 GPL 导出；
+node5 `ascend_kernel_hal.h` L711-758 的 p2p_page_info/p2p_page_table/
+hal_kernel_p2p_get_pages/put_pages 签名与 133 一致；asdrv_svm 的 hal CRC：
+0x42cfdd81 / 0xb603dc95，kstrtabns 空=无 namespace 约束；仓库
+doc/agents/sp5_udma_p2p 44 文件 + 新 npu_bridge Makefile 已传 node5，
+sha256 一致）。B 编译失败在 `udma_main.c:998: HW_CAP_CONT_HINT 未声明`：
+node5 内核头 `include/uapi/linux/ummu_core.h` 的 HW_CAP 位只到 bit5
+（EXPPAN/DOUBLE_PLBI/KCMD_PLBI/IOPF/FREE_BIT/PPLBI），全树无 CONT_HINT。
+→ 外部已核实：HW_CAP_CONT_HINT 是 openEuler SP5 分支 2026-12-18 才合入的
+cont_hint_enabled opt-in 补丁（commit 4d9c72f，带新 HW_CAP bit6；此前
+ummu 对 kernel-mode tdev 的 contiguous hint 本来就是**关闭**的）。node5
+运行内核早于该补丁 → `cont_hint_enable` 应取 false。已改
+`udma_main.c`：#ifdef HW_CAP_CONT_HINT 走原逻辑，#else 置 false。
+C/D/E 未执行；node5 状态未动（ACL 正常）。**
+
+### 指令 2026-12-26 #140：批次 P3-25（HW_CAP_CONT_HINT 兼容补丁 → make -k 收集全部编译错误 → 通过则直接跑通 C/D/E）
+
+**背景**：P3-24 编译停在 `HW_CAP_CONT_HINT`。已改为 `#ifdef` 兼容（node5
+内核无该 bit，置 cont_hint_enable=false，与 node5 内核默认行为一致）。
+另外 node5 运行内核是 SP5 分支较早的快照，可能还有别的 API 漂移；
+本批用 `make -k` 一次收集全部剩余错误再回来，**若一次编过则直接续跑
+C/D/E**（同一批次授权，无需等外部）。
+
+**A. 拉取更新并覆盖修改文件**：
+```bash
+# git pull 仓库到最新（含 sp5_udma_p2p/udma/udma_main.c 的 #ifdef 补丁）
+cp <spdk仓库>/doc/agents/sp5_udma_p2p/udma/udma_main.c /root/sp5_udma_p2p/udma/udma_main.c
+grep -n -A8 "HW_CAP_CONT_HINT" /root/sp5_udma_p2p/udma/udma_main.c
+# 记录内核构建时间/版本（用于对齐 SP5 源码时间点）：
+uname -a; uname -v; rpm -qa 2>/dev/null | grep -E "^kernel(-devel|-tools)?-" | head
+```
+
+**B. 用 make -k 编译（继续编完，收集所有错误）**：
+```bash
+cd /root/sp5_udma_p2p/udma
+rm -f *.o *.ko Module.symvers modules.order
+make -k -C /lib/modules/$(uname -r)/build M=$PWD CONFIG_UB_UDMA=m \
+     NV_P2P_HEADER_PATH=/root/npu_bridge \
+     KBUILD_EXTRA_SYMBOLS=/lib/modules/$(uname -r)/build/Module.symvers \
+     modules 2>&1 | tee /root/p325_build.log
+echo RC=${PIPESTATUS[0]}
+grep -nE "error:|错误：" /root/p325_build.log | head -40
+```
+- **若仍有编译错误** → 停下回报全部错误（每条 error 的 file:line + 原文，
+  共几条；附 uname -v；不要改源码）。
+- **若编出 udma.ko** → 产物核对：
+```bash
+ls -l udma.ko
+nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_gpu_pin_seg_pages|udma_ioummu_map_phys_sg|udma_gpu_p2p_available"
+modinfo udma.ko | grep -E "^(vermagic|depends|license)"
+find /root/sp5_udma_p2p -name Module.symvers -exec grep -H "gpu_p2p" {} \;
+```
+通过则继续 C/D/E（与 P3-24 同步骤，一字用本批新产物）：
+
+**C. 替换加载（可回滚）**：
+```bash
+mkdir -p /root/p325_backup
+lsmod > /root/p325_backup/lsmod_before.txt
+pgrep -af "nvmf_tgt|urma_perf" || echo none
+cp /root/sp5_udma_p2p/udma/udma.ko /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a && modinfo -F filename udma
+rmmod uburma 2>/dev/null; rmmod udma
+modprobe udma 2>&1 | tee /root/p325_reload.log
+dmesg | tail -30
+grep -wE "udma_register_gpu_p2p_ops|udma_unregister_gpu_p2p_ops" /proc/kallsyms
+lsmod | grep -E "^(udma|ubcore|ubase|uburma|ubus|ubfi|obmm|ubdevshm)"
+```
+失败（Unknown symbol / disagrees about version）→ 停下回报 dmesg 原文 +
+回滚：`rm -f /lib/modules/$(uname -r)/updates/udma.ko; depmod -a; rmmod udma;
+modprobe udma`（或重启）。
+
+**D. 编装 npu_bridge**：
+```bash
+cp <spdk仓库>/doc/agents/npu_bridge/Makefile /root/npu_bridge/Makefile
+# hal_syms.symvers 已在 P3-24 生成（0x42cfdd81 / 0xb603dc95；若缺按 P3-24 重做）
+cd /root/npu_bridge
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p325_bridge_build.log
+insmod udma_npu_bridge.ko
+dmesg | tail -20    # 期待 "npu_bridge: registered NPU HBM peer-memory provider"
+```
+modpost/insmod 报错（CRC/namespace/Unknown symbol）→ 停下回报原文。
+
+**E. 验证 -M npu 直通**（node3 target 同 P3-10：p308_tgt.json + eid_index:6 +
+真盘 /dev/nvme0n1；node5：SPDK_URMA_EID_INDEX=6 + source ascend_cann.sh）：
+```bash
+./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10
+# 期待：dmesg "host pin failed (-22), retry as peer-memory via gpu_p2p provider"
+#   → "[GPU-TRACE] GPU P2P pin + SG build OK: ..." → 无 -22/IOMMU map failed；
+#   Preflight NPU WRITE+READ verification passed；记录数字
+# 通过 → -b 8 -o 4096 -t 10；再 -o 65536（记录全部数字）
+# 回归：-M cpu -T 1 -b 8 -o 4096 -t 10
+```
+**F. 收尾/回传**：失败附 dmesg 时间窗、build/bridge log、urma_perf stderr；
+结束 `rmmod udma_npu_bridge`；回报 node5 最终模块态（updates/ 覆盖、lsmod、
+ACL 正常）及是否保留新 udma.ko。注明「批次 P3-25 完毕」。
