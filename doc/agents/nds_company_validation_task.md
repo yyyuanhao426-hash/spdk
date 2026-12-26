@@ -9553,3 +9553,78 @@ cat /proc/asdrv_ub/dev_id /proc/asdrv_ub/admin 2>/dev/null | head -20
 ```
 
 **D. 回传**：A/B/C 结果与日志关键行，注明「批次 P3-12 完毕」。
+
+### 约束更新 2026-12-26（重要）：node3 不可改版本（临时独占，用完要还）
+
+**用户明确**：node3 只是**暂时独占**，用完要还给别人继续用 →
+**不能改动 node3 的版本（驱动/固件/内核/系统软件包）**；node3 上只
+允许：只读查询 + 临时实验文件（如 /home/l00955908/nds_work 下的
+nvmf_tgt 配置/日志、loop 文件等，用完清掉）。**只有 node5 的
+驱动/固件版本是我们说了算（可任意安装/回退/重启）。**
+
+### 回执导入 2026-12-26 #P312（批次 P3-12：结论反转——真正卡点 = pair_info 查询 ret=-8，比 eid_index 更上游）
+
+**判定：eid_index 假设不成立——该函数本次启动从未执行。用 DMS
+ioctl（/dev/davinci_manager → _IO('Z',0) 绑 URD → _IO('V',1)
+GET_LOG_INFO）把 asdrv_ub 的 ring buffer 129,685B/688 行导出成功。
+`ubdrv_init_h2d_eid_index` 未执行；未建 link chan（无
+ubdrv_create_link_chan / Enter server work）；未收到 online（无
+ubdrv_dev_online_process / UBDRV_LINK_NOTIFY_ONLINE，device_status=0）。
+真正卡点：**ubdrv_add_udma_device → pair_info_init_work →
+ubdrv_get_all_pair_dev_info → ubdrv_get_pair_dev_num →
+ubcore_user_control(UDMA_USER_CTL_QUERY_PAIR_DEVNUM) → udma → ubase
+ctrlq → 设备 → ret=-8**（`User ctrl get dev_num unsuccessful.
+(ret=-8)` → `Get pair info unsuccessful, wait call notice. (ret=-8)`）；
+源码 ubdrv_pair_info_work_sched 只对 -ETIMEDOUT 重试，其他 ret 直接
+return 不调 ubdrv_link_work_sched() → 无 link chan → 无 msg_dev →
+Invalid msg_dev → ubdrv_sync_soc_res -22 → 507033。另一条恢复路径
+（设备侧 UDMA_USER_CTL_NPU_REGISTER_INFO_CB 回调）也从未触发。
+两次启动（P3-06 10:13:33 与本次）稳定同 -8，非时序问题。**
+
+- dmesg 对应：`ubase 00007: UDMA: get device resource send ctrl queue
+  message failed, ret=-8.` + `ubcore_user_control: Failed to exec
+  user_ctl, ret: -8.`；ubase fw 6.0.23.17 / ubctl fw B0600_1711 /
+  驱动 25.6.rc1 / Ascend950PR；ubase 00007 支持 udma/ctrlq/mbx/ub_link；
+  ubctl 端口 2/3/6/7 up（400G）；ubse.log 有 `URMA feature is
+  unsupported.`（仅供参考）。
+- **无 eid_index 可设置入口**（无 module param / 无 sysfs /
+  /proc/asdrv_ub/pair_info 不可读）。-8 极可能是**设备侧对 ctrlq
+  请求返回的 resp_ret=8** → 需设备侧固件/厂商解释。
+- 当前 node3 nvmf_tgt 停止、无残留；node5 未改任何参数（留档可回退）。
+
+### 指令 2026-12-26 #128：批次 P3-13（node5：ctrlq -8 细节捕获 + 版本对照试验；node3 不动版本）
+
+**背景**：P3-12 把真卡点定位到设备侧对 `UDMA_USER_CTL_QUERY_PAIR_DEVNUM`
+的 ctrlq 应答 **ret=-8**。node5 的驱动/固件可自由换（已授权）；node3
+不可改版本（见上方约束）。本批：捕获 -8 的 ctrlq 细节 + 试版本对照
+（25.1.RC1 若可下）+ 准备厂商材料。
+
+**A. ctrlq 细节捕获（开调试参数，记录原值可回退；node5）**：
+```bash
+# 原值已记录：udma.debug_switch=N、ubase.debug=0、ubcore.g_ubcore_log_level=5
+# 设为：udma.debug_switch=Y、ubase.debug=1、ubcore.g_ubcore_log_level=7
+#   （modprobe.d 或 /sys/module/*/parameters/，按可写方式；记录）
+# 重启后抓：dmesg + asdrv_ub ring + /sys/kernel/debug/ubase：
+#   找 ctrlq recv failed resp ... opcode / service_type / resp_ret 等细节
+#   （确认 resp_ret=8 与 opcode=UDMA_USER_CTL_QUERY_PAIR_DEVNUM 对应）
+```
+
+**B. 版本对照试验（node5 可换版；做完可回退 25.6.RC1）**：
+```bash
+# 官网若可下载 A5 HDK 25.1.RC1（P3-04 探测可访问）：
+#  装 25.1.RC1 驱动（及其配套固件，如包内有）→ 重启 → 看 pair_info
+# 查询是否还 -8（asdrv_ub ring / dmesg / /dev/devmm_svm / ACL）
+# 记录：包版本、fw、结果；失败则回装 25.6.RC1（包已在手）
+# ⚠️ 仅 node5；不动 node3 任何版本。
+```
+
+**C. 若仍 -8 → 整理厂商材料（带回）**：
+```text
+证据：ring 片段（ubdrv_get_all_pair_dev_info ret=-8）、ubase 00007
+UDMA ctrlq ret=-8、ubcore_user_control ret=-8、ubase fw 6.0.23.17、
+ubctl fw B0600_1711、驱动 25.6.rc1（或 25.1.RC1）、芯片 Ascend950PR、
+udma/ubase 调试参数下的 ctrlq resp 详细行。
+```
+
+**D. 回传**：A/B/C 结果 + 当前版本状态（是否已回退 25.6.RC1）+ 还原
+情况；注明「批次 P3-13 完毕」。
