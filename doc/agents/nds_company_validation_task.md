@@ -10224,3 +10224,129 @@ urma_register_seg 返回码/errno、hal_kernel_p2p_get_pages 报错；回滚/
 清理（rmmod npu_bridge 即可）。
 
 **回传**：A 符号结果 + B/C 结果（或失败证据），注明「批次 P3-22 完毕」。
+
+### 回执导入 2026-12-26 #P322（批次 P3-22：node5 in-tree udma.ko 缺 udma_register_gpu_p2p_ops；asdrv_svm 有 hal 符号；udma_register_npu_cb 非 peer-memory 入口）
+
+**判定：A 符号查证（node5，只读）——`asdrv_svm.ko` 有 `hal_kernel_p2p_get_pages`/
+`hal_kernel_p2p_put_pages`（带 ksymtab/crc）；node5 内核自带
+`udma.ko`（`/lib/modules/.../kernel/drivers/ub/urma/hw/udma/udma.ko.xz`，in-tree）
+**没有** `udma_register_gpu_p2p_ops`/`unregister`（只有 `udma_register_npu_cb`/
+`unregister_npu_cb` 等；strings 0 命中 gpu_p2p / hal_kernel_p2p）。node5 无
+urma/udma 源码。按任务书 A 段停下回报，未改任何状态。
+外部已确认：`udma_register_npu_cb` = `UDMA_USER_CTL_NPU_REGISTER_INFO_CB`
+（xarray `npu_nb_table` 存 resource ratio 回调，`udma_ctrlq_tp.c`），与 peer-memory
+无关，不能替代 gpu_p2p ops。本地 urma_driver 源（atomgit sp4_driver 分支）含
+`urma/hw/udma/udma_gpu_p2p.c`：`UDMA_GPU_P2P_ENABLE` 默认 1，实现
+`udma_register_gpu_p2p_ops`/`unregister` 与 `is_gpu_seg=1` 的 pin/unpin 路径；
+仅编译期读 `nv-p2p.h` 结构字段，不链接 nvidia 符号（无显卡机器也能编）。**
+
+**下一步（#138 / P3-23）**：用 urma_driver 源在 node5 编带 gpu_p2p 的
+`udma.ko`（只编 udma，nv-p2p.h 用仓库 doc/agents/npu_bridge/nv-p2p.h；
+`udma/Makefile` 里把 `udma_nv_p2p_bridge.o` 那行去掉以免链接 nvidia），
+updates/ 覆盖加载（不动 kernel/ 原文件）→ 再装 npu_bridge → 跑 -M npu。
+
+### 指令 2026-12-26 #138：批次 P3-23（带 gpu_p2p 的 udma.ko：取源 → 编译 → 替换加载 → npu_bridge → -M npu）
+
+**背景**：P3-22 确认 node5 in-tree `udma.ko` 无 `udma_register_gpu_p2p_ops`，
+而 `asdrv_svm.ko` 有 `hal_kernel_p2p_get_pages/put_pages`。需要带 gpu_p2p
+框架的 udma.ko（源：urma_driver `sp4_driver` 分支，含 `udma_gpu_p2p.c`）。
+**node3 只读；node5 可动（保持 PCIe+token 补丁态；先备份可回滚；不覆盖
+`/lib/modules/$(uname -r)/kernel/` 下原文件，只放 `updates/`）。**
+
+**A. 环境勘查 + 取源（只读 / 只写 /root）**：
+```bash
+# 编译前提
+ls -l /lib/modules/$(uname -r)/build/Makefile; gcc --version | head -1; make --version | head -1
+ls -l /lib/modules/$(uname -r)/build/Module.symvers
+# 当前 ub 栈状态（in-tree 还是 updates；哪些在加载）
+modinfo -F filename udma ubcore ubase uburma ubus ubfi obmm 2>/dev/null
+lsmod | grep -E "^(udma|ubcore|ubase|uburma|ubus|ubfi|obmm|ubdevshm|asdrv)"
+# asdrv 是否依赖 ub 模块符号（评估替换风险）
+modinfo -F depends asdrv_svm uapi asdrv_ub 2>/dev/null
+ls -l /lib/modules/$(uname -r)/updates/ | head -40
+# 取源：先测 atomgit 可达性
+timeout 20 git ls-remote https://atomgit.com/TongX123/urma_driver_netlab.git sp4_driver
+# 可达 →
+rm -rf /root/urma_driver
+git clone -b sp4_driver --depth 1 https://atomgit.com/TongX123/urma_driver_netlab.git /root/urma_driver
+ls /root/urma_driver/urma/hw/udma/udma_gpu_p2p.* /root/urma_driver/urma/hw/udma/udma_nv_p2p_bridge.h
+```
+若 atomgit 不可达或 clone 失败 → 停下回报（外部改走 github 转存）。
+
+**B. 编译带 gpu_p2p 的 udma.ko（只编不加载）**：
+```bash
+# nv-p2p.h 用仓库里的（git pull 后）：
+cp -a <spdk仓库>/doc/agents/npu_bridge /root/npu_bridge
+# 关掉链接 nvidia.ko 的桥模块（保留 nv-p2p.h 探测以启用 UDMA_GPU_P2P_ENABLE=1）
+sed -i 's/^obj-m += udma_nv_p2p_bridge.o/#&/' /root/urma_driver/urma/hw/udma/Makefile
+grep -n "obj-m\|HAVE_NV" /root/urma_driver/urma/hw/udma/Makefile
+make -C /root/urma_driver KDIR=/lib/modules/$(uname -r)/build \
+     NV_P2P_HEADER_PATH=/root/npu_bridge \
+     NV_MODULE_SYMVERS=/lib/modules/$(uname -r)/build/Module.symvers \
+     modules 2>&1 | tee /root/p323_build.log
+# 产物核对：
+nm /root/urma_driver/urma/hw/udma/udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_gpu_pin_seg_pages"
+modinfo /root/urma_driver/urma/hw/udma/udma.ko | grep -E "^(vermagic|depends|filename)"
+# 与 in-tree udma 比对 vermagic/depends：
+modinfo -F vermagic udma; modinfo -F depends udma
+```
+注意：顶 Makefile 会顺带编 ubus/ubfi/obmm/ubase/urma 等；**编译失败就停**，
+把 `/root/p323_build.log` 最后 30 行（首个 error 行 + 缺失符号/头）回报，
+不要改源码硬编（外部看错误再改源）。
+
+**C. 替换加载（可回滚）**：
+```bash
+mkdir -p /root/p323_backup
+lsmod > /root/p323_backup/lsmod_before.txt
+ls -l /lib/modules/$(uname -r)/updates/ > /root/p323_backup/updates_before.txt
+# 先确认没有 SPDK/urma 进程占用
+pgrep -af "nvmf_tgt|urma_perf" || echo none
+cp /root/urma_driver/urma/hw/udma/udma.ko /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a
+modinfo -F filename udma        # 应指向 updates/udma.ko
+# 卸载旧 udma 并加载新的（按实际依赖倒序；遇到 busy 先停调用方进程）
+modprobe -r uburma udma 2>&1 | tee /root/p323_reload.log
+modprobe udma 2>&1 | tee -a /root/p323_reload.log
+dmesg | tail -30
+grep -wE "udma_register_gpu_p2p_ops|udma_unregister_gpu_p2p_ops" /proc/kallsyms
+lsmod | grep -E "^(udma|ubcore|ubase|uburma|ubus|ubfi|obmm|ubdevshm)"
+```
+- 若 `modprobe udma` 报 "disagrees about version of symbol" / Unknown symbol（与
+  in-tree ubcore/ubase CRC 不匹配）→ **停下回报**（外部决定是否整套 ub 栈替换）。
+- 若 rmmod 卸载不掉（busy）→ 可改走 `depmod -a` 后重启 node5（重启前确认
+  `/root/p323_backup` 和回滚命令在手；重启后先验证 ACL 正常再继续）。
+- 回滚命令（随时记录在手）：
+```bash
+rm -f /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a
+modprobe -r udma; modprobe udma   # 或重启
+```
+
+**D. 加载 npu_bridge**：
+```bash
+cd /root/npu_bridge
+SV=$(modinfo -F filename asdrv_svm) ; echo "$SV"
+# 若 .xz 先解压到 /tmp 再 dump-modversions
+modprobe --dump-modversions <asdrv_svm.ko 解压路径> | grep -E "hal_kernel_p2p_(get|put)_pages"
+# 转成 Module.symvers 格式：0x<crc>\t<sym>\tvmlinux\tEXPORT_SYMBOL_GPL
+make KDIR=/lib/modules/$(uname -r)/build N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers
+insmod udma_npu_bridge.ko
+dmesg | tail -20    # 期待 "UDMA: GPU P2P ops registered by udma_npu_bridge"
+```
+
+**E. 验证 -M npu**：
+```bash
+# node3 target 同 P3-10（p308_tgt.json + eid_index:6，真盘 /dev/nvme0n1）
+# node5：SPDK_URMA_EID_INDEX=6 + source ascend_cann.sh
+./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10
+#   期待：无 "-22 / IOMMU map failed / failed to get pmd"；Preflight NPU WRITE+READ verification passed；
+#   记录 completed/errors/带宽/IOPS
+# 通过 → -b 8 -o 4096 -t 10；再 -o 65536
+```
+**F. 失败取证与收尾**：dmesg 时间窗（udma/npu_bridge/asdrv_svm/ubcore）、urma_perf
+stderr、`/root/p323_build.log`、`/root/p323_reload.log`；实验结束 rmmod
+udma_npu_bridge；无论成败回报 node5 最终模块态（updates/ 是否有覆盖、lsmod、
+ACL 是否正常 aclrtSetDevice=0）。
+
+**回传**：A 环境结果 + B 编译结果（或首个错误）+ C 加载结果 + D/E 数字（或失败证据），
+注明「批次 P3-23 完毕」。
