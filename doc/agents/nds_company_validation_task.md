@@ -9097,3 +9097,82 @@ node3 的 UB/URMA 设备与 eid、与 node5 的互通性。**
    `aclrtSetDevice(0)=0`、dmesg 不再刷 token_val(-95)/pcie_id_info。
 4. 回传：下载的包名/版本/来源、安装命令、升级前后 version.info 与
    firmware、验证输出。注明「批次 P3-04 完毕」。
+
+### 回执导入 2026-12-25 #P304（批次 P3-04：官方 25.6.RC1 = driver+fw 9.0.0.200.200 配套；重装后仍 507033）
+
+**判定：包探测——官方 OBS 的 A5 HDK 仅 25.1.RC1 / 25.6.RC1
+可访问（25.6.RC2、25.7、26.x、≤8.9.9 固件全 403）；官方 25.6.RC1
+包本身就是 driver 25.6.rc1 + firmware 9.0.0.200.200 配套组合，
+version.info 与 node5 原装逐字段一致 → "版本不匹配"假设不成立。
+操作：下载官方包（115MB，校验一致）→ node5 重装 driver（rc=2）+
+重刷 firmware（100%）→ 重启（过程中一次 firmware 30% 主机重启，
+已恢复完整状态）。验证：npu-smi 正常（Health OK / FW
+9.0.0.200.200 / Compatibility OK），但 /dev/devmm_svm 仍缺、
+aclrtSetDevice(0)=507033、dmesg 仍刷 token_val(-95)/pcie_id_info
+failed，并伴 asdrv_ub Invalid msg_dev、trs/esched 初始化失败、
+ubase UDMA ctrlq msg failed(-8/-22) → 指向设备侧初始化/UB 消息
+通道，非版本不匹配。**
+
+### 回执导入 2026-12-25 #P305（批次 P3-05：node3 盘点+编译完成；⚠️ 无空闲数据盘）
+
+**判定：盘点——node3 只有 1 块 2.9T NVMe 且已 LVM（/ 200G、/home
+2.7T；/home 余 1.3T、/tmp 1.2T）→ 无空闲数据盘。UB/URMA 齐全：
+udmac0d1e2、udmac1d1e2、bonding_dev_0；UB 设备 00001~00008；
+与 node5 ping 0% loss（0.25~0.33ms）。残留：NOF-268 的 nvmf_tgt
+PID 256477（root、占 4457）仍在跑，未触碰。编译：node5
+/root/nds_work tar（227MB）→ node3 → 同参数 configure → make -j64：
+nvmf_tgt = 14,854,384B md5 acb0056c67934e171ff617eebc74880c；
+urma_perf = 5,799,784B md5 7695b20b768bad529d9597dd138933f0。
+未启动 nvmf_tgt。**
+
+- **外部判断（node5 507033）**：不是版本/包问题（官方配套组合
+  已重装+重刷仍 507033）。新证据（asdrv_ub Invalid msg_dev、
+  trs/esched 初始化失败、ubase UDMA ctrlq msg failed、/dev/devmm_svm
+  缺）指向**设备侧初始化 / UB 主机-设备消息通道**。下一步：全量
+  开机 dmesg 取证 + UB 服务检查（ubse/ubsmd）+ 设备级复位；仍败
+  则需厂商/QA 介入硬件/安装层。
+- **外部判断（node3 盘）**：无空闲数据盘 → 真盘方案需用户拍板
+  （插盘/换 target 机/其他），见下。
+
+### 指令 2026-12-26 #121：批次 P3-06（node5 设备侧初始化取证 + 设备复位尝试）
+
+**背景**：重装官方 25.6.RC1 配套包（driver + fw 9.0.0.200.200）
+后仍 507033；新证据指向设备侧初始化/UB 消息通道。**已授权对
+node5 做任何操作**（复位/重启）。不碰 node3。
+
+**A. 设备初始化全量取证（先做）**：
+```bash
+# 1) 开机以来与设备相关的全部内核消息（时间窗口）：
+dmesg -T | grep -iE "devdrv|davinci|asdrv|ubcore|uburma|ubase|ubus|hdc|trs|esched|msg_chan|devmm" | head -120
+# 2) 模块与设备节点：
+lsmod | grep -iE "asdrv|devdrv|davinci|hisi|hdc|trs|esched|ubcore|uburma|ubase|ubus|udma|devmm"
+ls -l /dev/davinci* /dev/devmm* /dev/hisi* /dev/ub* 2>&1
+# 3) UB 服务/进程状态：
+systemctl is-active ubse ubsmd 2>&1
+ps -ef | grep -iE "ubse|ubsmd|devmm|ascend" | grep -v grep
+ls /sys/class/ub* 2>/dev/null | head; ls /sys/bus/ub/devices 2>/dev/null | head
+# 4) npu-smi 状态（含可用命令）：
+npu-smi info; npu-smi info -t board -i 0; npu-smi info -t usages -i 0
+npu-smi set -h 2>&1 | head -30
+```
+
+**B. 设备级复位尝试（按 A 的命令支持情况）**：
+```bash
+# 1) 若 npu-smi 支持 reset：
+npu-smi set -t reset -i 0 -c 0     # 或按 -h 提示的等价命令
+# 2) 等复位完成 → 复验：ls /dev/devmm_svm；最小 ACL 程序；
+#    npu-smi info；dmesg 新错误
+# 3) 若 reset 不可用/无效果：整机重启一次（已授权）后再验
+#    （注意等待设备枚举，可间隔查看 npu-smi）
+```
+
+**C. 若仍 507033**：
+```bash
+# 不重装再试（已证明包无问题）；收集：
+#  - A 的全部输出（原始）
+#  - /root/ascend/log/run/plog 与 device-0 最近日志关键行
+#  - 重启后 dmesg 设备相关段落
+# 回传并注明"需厂商/QA 介入硬件/安装层"
+```
+
+**D. 回传**：A/B 结果（+C 证据），注明「批次 P3-06 完毕」。
