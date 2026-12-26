@@ -9978,3 +9978,70 @@ grep -rn "token_val\|unique token" $SRC --include=*.c --include=*.h | head -40
   通过 → 🎯 报告；失败 → 回滚 ub 基线并带回源码结论/日志。
 **C. 回传**：A 的源码结论（token 语义/可用范围/pcie 有无路径）+
 B 补丁 diff 与结果（或回滚），注明「批次 P3-18 完毕」。
+
+### 回执导入 2026-12-26 #P318（批次 P3-18：🎉 PCIe 编译态 + token_val 补丁 → ACL 全通）
+
+**判定：A 源码——调用链 ascend_urma_seg_mng_create → ascend_urma_
+token_pool_create → _ascend_urma_get_token_val (ascend_urma_raw.c:44)
+→ dms_get_token_val → 内核 msg_chan_urd_adapt.c:157 devdrv_get_token
+_val_urd → devdrv_get_token_val → ops 按激活通信方式（UB=ubdrv_get_
+token_val / PCIe=devdrv_pcie_get_token_val）。token 语义 = 32 位随机
+数（UB 设备侧 ubdrv_get_token_val 就是 ka_driver_get_random_bytes
+(token_val,4)），仅用于 URMA seg/jetty token_value，用户态按 devid
+缓存。PCIe 侧是 -EOPNOTSUPP 桩、无其它 token 来源/开关。B 补丁：
+/usr/src/davinci_ascend-1.0/comm/pcie/host/devdrv_pci.c 的
+devdrv_pcie_get_token_val 改为 `if (token_val==NULL) return -EINVAL;
+ka_driver_get_random_bytes(token_val,sizeof(u32)); return 0;`（备份
+/root/p318_backup/devdrv_pci.c.orig）。feature=n → dkms build pcie
+→ install → depmod → 重启（15:43 上线）：dmesg 无 Invalid msg_dev/
+UBASE -8/trs/token_val -95；device_boot_init `device count: 1` +
+`wait_for_single_device_ready success`；**最小 ACL：aclInit=0、
+aclrtSetDevice(0)=0、aclFinalize=0（3 次）；aclrtGetDeviceCount=1、
+GetDevice=0、SocName=Ascend950PR_957b；CreateContext/SetCurrent
+Context/aclrtMalloc=0 ptr=0x120000018000/Free/Destroy 全 0；npu-smi
+正常；run plog ERROR=0；无 /dev/devmm_svm 但上下文/显存 malloc
+正常（PCIe 态不再需要）。C 保持 PCIe+补丁态（未回滚）。**
+
+- **当前 node5 状态**：feature.conf=n（md5 57f6e45d…）；ko=pcie 编译态
+  （含补丁的 drv_pcie_host + ubdevshm；asdrv_ub 移走）；备份
+  /root/p318_backup/ 等。
+- **下一步**：两节点 `-M npu`（node5 initiator ACL 已可用、node3 真盘
+  target；P3-10 的 eid_index=6 配置沿用）。
+
+### 指令 2026-12-26 #134：批次 P3-19（两节点 -M npu 首测——node5 PCIe ACL 可用 + node3 真盘 target）
+
+**背景**：P3-18 后 node5 ACL 可用（aclrtMalloc HBM OK）。本批在第一
+次跑「node5 的 -M npu（HBM 数据源）→ node3 真盘 target」两节点。
+**node3 保持只读配置（不加驱动/不改版本）；node5 已是 PCIe 编译态，
+不再改动驱动（如需改再说）。**
+
+**A. 准备与前置检查（node5）**：
+```bash
+# 1) 确认 ACL 可用（最小程序 aclrtSetDevice=0）——已知 OK，复核一次
+# 2) 看 NDS provider 依赖：libnds.so / nds.h 在不在（之前缺）;
+#    libra.so 等 CANN 库是否在 LD_LIBRARY_PATH（source ascend_cann.sh）
+#    若 libnds 缺 → urma_perf -M npu 会自动走 libra fallback（npu_ra_init）
+#    —— 关注是否报 npu_ra_init / libra 错误，记下原始错误
+# 3) 大页（SPDK/DPDK）：设置 hugepages（如 1024×2M）
+```
+**B. node3 target（同 P3-10 成功配置）**：
+```bash
+# 用 p308_tgt.json + eid_index:6（dev_name=udmac0d1e2）；启动 nvmf_tgt
+#   （真盘 /dev/nvme0n1 via bdev_aio，listener 141.61.84.149:4420）；
+#   确认 listening
+```
+**C. node5 initiator（-M npu，先小后大）**：
+```bash
+export SPDK_URMA_EID_INDEX=6
+source /etc/profile.d/ascend_cann.sh
+# 1) 先 -b 1 -t 10 -o 4096：看是否能 connect + 预检（NPU WRITE+READ
+#    verification passed）、completed/errors
+# 2) 若过 → -b 8 -o 4096 -t 10；再 -o 65536 可选
+# 3) 记录：completed/errors/带宽/IOPS/avg+p99、连接错误、
+#    urma_perf stderr 中 libnds/libra/RA 相关行
+```
+**D. 失败时取证**：两侧 dmesg 时间窗、target 日志、urma_perf stderr
+（含 RA/libra/libnds 错误）、urma_admin show dev（若相关）；带回原文。
+**E. 清理**：结束 nvmf_tgt/urma_perf；大页复原；node3 不动版本。
+
+**回传**：A 检查结果 + C 结果（或 D 证据），注明「批次 P3-19 完毕」。
