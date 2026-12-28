@@ -11243,3 +11243,100 @@ dmesg | tail -80 > /root/p330_e1_dmesg.txt
 
 **F. 收尾/回传**：A 状态、B md5、C 编译加载、D E0 输出 + dmesg 关键行（确认
 entries=16/精确范围/无 underflow/无 Oops）、E1 全部数字或失败日志；注明「批次 P3-30 完毕」。
+
+### 回执导入 2026-12-28 #P330（批次 P3-30：E0 干净通过；E1 完整 -M npu 全部通过——HBM 直通跑通）
+
+**判定（里程碑）：**
+- A node5 已从 P3-29 panic/kdump 恢复（/var/crash 最新 10:31:18，vmcore 1.9GB）；
+  取证手段重建生效（node3 netconsole UDP 6666 + node5 dmesg 实时落盘 + 0.5s sync +
+  softlockup_panic=1/hung_task_panic=1/panic=15）。
+- B 7 文件 md5 全与任务书一致（cfd345dd…/9b93f9c4…/7261301e…/48f522b5…/
+  077093b6…/94344c5d…/f25fb661…）；hal_syms.symvers 保留。
+- C udma.ko 重编 RC=0（12,405,184B md5 d9278b46…，符号齐）；替换加载 +
+  modprobe udma/uburma/ubdevshm 全 OK；ACL 自检通过；npu_bridge 重编（324,760B）
+  insmod OK → `GPU P2P ops registered` + `registered NPU HBM peer-memory provider`。
+- D **E0 探针（含完整清理）干净通过**：aclrtMalloc(65536) ptr=0x120000018000 →
+  register OK（va=0x120000018000 len=65536 token_id=267520）→ unregister rc=0 →
+  delete_context rc=0 → PROBE_RC=0。内核：
+  `GPU-TRACE: gpu_va=0x120000018000 mapped_size=0x10000 entries=16 first_pa=0xa00355a18000`；
+  `phys_sg map begin/ok tid=1045 domain=ffff0800b39d1e00 nents=16 size=0x10000`；
+  `map begin/ok tid=141 domain=ffff0a048a430c00 nents=16 size=0x10000`；
+  **无 refcount underflow / 无 force-freed / 无 WARNING/Oops/panic/-17**。→ 4KB 精确 pin +
+  回调加固生效。
+- E **E1 完整 -M npu（node3 target 4420/eid_index=6/aio0）全部通过**：
+
+| 用例 | completed | errors | 带宽 | IOPS | avg | 备注 |
+|---|---:|---:|---:|---:|---:|---|
+| npu -T1 -b1 -o4096 -t10 | 117351 | 0 | 45.84 MiB/s | 11735.01 | 84.835us | Preflight passed；accelerator=0 fallback=0 failures=0 |
+| npu -T1 -b8 -o4096 -t10 | 458259 | 0 | 178.81 MiB/s | 45774.61 | 164.329us | accelerator=7 peer_memory_fallback=7 failures=0 |
+| npu -T1 -b8 -o65536 -t10 | 414272 | 0 | 2589.16 MiB/s | 41426.57 | 183.259us | 每 64KB 段 entries=16 mapped_size=0x10000（精确不越界） |
+| cpu -T1 -b8 -o4096 -t10（回归） | 484862 | 0 | 189.28 MiB/s | 48456.29 | 158.024us | — |
+
+- 全程 dmesg：map begin/ok 36/36 成对；无 refcount/force-freed/Oops/panic/WARNING/iommu 错误；
+  唯一异常为启动期固有 soft lockup CPU#21（P3-29 也有，与本测试无关）。
+- F node5 稳定（up 9 min）、无新崩溃；node3 target 已停；softlockup_panic 等运行时 sysctl
+  仍开启（待复位）。
+
+**结论：node5（950PR/PCIe）上 HBM 经 peer-memory（gpu_p2p + npu_bridge + UMMU）被 URMA
+远端直接读写已跑通（两节点、真盘），全链路零错误，-M cpu 回归无退化。**
+
+### 指令 2026-12-28 #146：批次 P3-31（收尾复位 + 直通稳定性/一致性回归 + 直写 vs 中转同参数对照 + NPU 频率抽查）
+
+**背景**：P3-30 已跑通 HBM 直通；本批把环境复位到常规状态，做一轮可汇报的稳定性/回归
+数据，并检查直写路径在持续 DMA 下是否降频（GDR 项目的教训）。**node3 只读；node5 可动。**
+
+**A. 复位运行时保护 + 清理（不卸载 udma/npu_bridge，保持直通态）**：
+```bash
+# 1) 复位 P3-29 遗留的运行时 panic 策略（重启自动失效；避免启动期 soft lockup 触发 panic）
+sysctl -w kernel.softlockup_panic=0 kernel.hung_task_panic=0 kernel.panic=0 \
+           kernel.hung_task_timeout_secs=120
+# 2) 保留 netconsole/落盘日志（本批继续用于取证；结束再清）
+# 3) 状态确认：
+lsmod | grep -E "udma|uburma|ubdevshm|npu_bridge"
+modinfo -F filename udma; cat /proc/sys/kernel/softlockup_panic
+modprobe ubdevshm 2>/dev/null || true
+# ACL 自检通过后开始
+```
+
+**B. 启动 node3 target（p308_tgt.json + eid_index:6、真盘 /dev/nvme0n1、listener 141.61.84.89:4420）**
+与之前一致（node3 只读操作，不修改 node3 系统/配置；如用脚本按原流程）。
+
+**C. 稳定性/回归矩阵（node5：`SPDK_URMA_EID_INDEX=6` + source ascend_cann.sh）**：
+每条记录 completed/errors/带宽/IOPS/avg/p99（如有）+ 预检结果 + accelerator/fallback 计数；
+每条后 `dmesg | tail -20` 确认无新 WARNING/异常：
+```bash
+# 1) 4KB 单发较长跑：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 20 | tee /root/p331_1.log
+# 2) 4KB 并发：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 8 -o 4096 -t 20 | tee /root/p331_2.log
+# 3) 64KB 单发：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 65536 -t 10 | tee /root/p331_3.log
+# 4) 64KB 并发（直写基线，重复 2 次取稳定值）：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 8 -o 65536 -t 20 | tee /root/p331_4a.log
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 8 -o 65536 -t 20 | tee /root/p331_4b.log
+# 5) 64KB 并发多 worker（若 -T 4 可跑）：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 4 -b 8 -o 65536 -t 10 | tee /root/p331_5.log
+# 6) 同参数中转对照（-M npu-staged）：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu-staged -T 1 -b 8 -o 65536 -t 20 | tee /root/p331_6a.log
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu-staged -T 4 -b 8 -o 65536 -t 10 | tee /root/p331_6b.log
+# 7) -M cpu 回归：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M cpu -T 1 -b 8 -o 4096 -t 10 | tee /root/p331_7.log
+```
+- 任一条出现 WARNING/Oops/err 立即停止并抓 `dmesg` 尾 80 行 + live log。
+
+**D. 持续 DMA 下 NPU 频率/功耗抽查**（防类似 GPU 直写被误判空闲降频）：
+```bash
+# 在跑一条较长用例期间（例如再跑一次 -M npu -T1 -b8 -o65536 -t30）后台每 5s 采一次：
+#   npu-smi info > /root/p331_npusmi_before.txt 2>&1
+#   ( for i in $(seq 1 6); do date >> /root/p331_npusmi_during.txt; npu-smi info >> /root/p331_npusmi_during.txt 2>&1; sleep 5; done ) &
+#   urma_perf ... -t 30
+# 记录：频率/功耗/温度是否随负载下降或触发降频；若无相应字段，记录 npu-smi info 原始关键行并说明。
+```
+
+**E. 收尾**：
+- 停 target（node3）、停采样后台；清理本批日志汇总；
+- 保持 node5 直通态（updates/udma.ko + 已加载 npu_bridge；netconsole 可保留或卸载并回报）；
+- 尝试一次干净卸载/重装（验证无残留引用）：`timeout 10 rmmod udma_npu_bridge; echo rc=$?; insmod /root/npu_bridge/udma_npu_bridge.ko; dmesg | tail -5`
+  （若 rmmod 挂住 → 记录并跳过，不强杀；重启后回报）。
+- 回传：A 状态、B target 就绪、C 全部数据表（含 4a/4b、6a/6b 对照）、D 频率抽查、
+  E rmmod/insmod 结果、dmesg 异常检查。注明「批次 P3-31 完毕」。

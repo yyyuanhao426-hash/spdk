@@ -265,12 +265,27 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 
 ---
 
-## 6. 当前状态（2026-12-26，截至 #142 / P3-27 下发）
+## 6. 当前状态（2026-12-28，P3-30 后）
 
-- 已 push：`nds_v2 @ 338a281fc`（含 P3-25 回执、ubase 兼容修复、GDR IOMMU_MMIO 对齐、指令 #142）。
-- 待测试 agent 执行 P3-27：全量同步源码（md5 门禁）→ make -k → 编过续 C/D/E。
-- **尚未完成**：udma.ko 成功编译/加载、npu_bridge 加载、`-M npu` 直通验证。
-- 兜底基线：`-M npu-staged` 真盘两节点 T4 64KB **3865 MiB/s**（61845 IOPS，avg 291.7us，p99 476.16us）。
+**里程碑：node5（950PR/PCIe）HBM 直通已跑通**（两节点、真盘 /dev/nvme0n1、URMA eid_index=6）：
+
+- 链路：udma.ko（SP5 官方 udma + gpu_p2p 补丁，4KB 精确 pin、按 l_tid/r_tid 分域映射、IOMMU_MMIO）
+  + udma_npu_bridge.ko（4KB 原生页、自有回调加固）→ `-M npu` 预检通过、全零错误。
+- P3-30 数据（node3↔node5，真盘）：
+
+| 用例 | completed | errors | 带宽 | IOPS | avg |
+|---|---:|---:|---:|---:|---:|
+| -M npu -T1 -b1 -o4096 -t10 | 117351 | 0 | 45.84 MiB/s | 11735 | 84.835us |
+| -M npu -T1 -b8 -o4096 -t10 | 458259 | 0 | 178.81 MiB/s | 45774.6 | 164.329us |
+| -M npu -T1 -b8 -o65536 -t10 | 414272 | 0 | 2589.16 MiB/s | 41426.6 | 183.259us |
+| -M cpu -T1 -b8 -o4096 -t10（回归） | 484862 | 0 | 189.28 MiB/s | 48456.3 | 158.024us |
+
+- 全程 dmesg 干净（map begin/ok 36/36 成对，无 refcount/回调/WARN/Oops/iommu 错误）。
+- 状态：updates/udma.ko（md5 d9278b46…）已加载；npu_bridge 需手工 insmod（重启后不自动）；
+  ubdevshm 需手工 modprobe 才 ACL 正常。
+- 下一步（P3-31）：复位运行时 panic sysctl；直通稳定性/回归矩阵；直写 vs 中转同参数对照；
+  持续 DMA 下 NPU 频率抽查；rmmod/insmod 干净性验证。
+- 兜底基线：`-M npu-staged` 真盘两节点 T4 64KB **3865 MiB/s**。
 
 ---
 
@@ -288,4 +303,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-26 | P3-27 | ubase 兼容 + IOMMU_MMIO 对齐后复编/加载/验证 | 编过、udma+ npu_bridge 加载成功；自动回退 + GPU pin/SG 成功；iommu_map -17 EEXIST（remote/local 同域 bug）+ WARN/soft lockup 已重启恢复；-M cpu 回归 483030/0 |
 | 2026-12-28 | P3-28 | phys_sg 按 l_tid/r_tid 分域映射修复 + 重编/替换/验证 | 编译/加载/bridge 注册全通过；跑 -M npu 后 node5 整机失联约 8 分钟自重启，日志全丢、挂点未知 |
 | 2026-12-28 | P3-29 | 带外日志 + 阶段日志 + register-only 探针隔离 | 探针注册/注销成功、两次 map ok（-17 已修）；暴露 64KB 越界 pin → hal refcount underflow + 回调 UAF → ubase Oops/panic |
-| 2026-12-28 | P3-30 | 4KB 精确 pin + npu_bridge 4KB 页/回调加固 → 重编重载 → E0 复测 → 过则 E1 -M npu | ⏳ 待回执 |
+| 2026-12-28 | P3-30 | 4KB 精确 pin + npu_bridge 4KB 页/回调加固 → 重编重载 → E0 复测 → E1 -M npu | ✅ E0 干净通过（entries=16、精确范围）；-M npu 全通过：b8 64KB 2589 MiB/s、41.4k IOPS、零错误；-M cpu 回归正常；无 WARN/Oops |
+| 2026-12-28 | P3-31 | 复位 sysctl + 稳定性/回归矩阵 + 直写 vs 中转同参数对照 + NPU 频率抽查 + rmmod/insmod 验证 | ⏳ 待回执 |
