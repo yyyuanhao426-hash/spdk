@@ -11547,3 +11547,51 @@ $P -M cpu -T 1 -b 1 -o 4096 -t 10 -w read | tee /root/p334_c5.log
 - 若换核后 p99.99/max 明显下降（且默认核重复两次都高）→ 长尾=node5 CPU 调度/IRQ 干扰；
 - 若换核后仍 8~16ms → 长尾在共享路径（URMA/target/SSD），下一步再往 target 侧挖；
 - 带回 C1~C5 的完整 `latency_us` 行 + node5 B 摘要 + node3 D 采样关键行。注明「批次 P3-34 完毕」。
+
+### 指令 2026-12-28 #150：批次 P3-35（NDR 先行：硬件/工具勘查 + URMA 内存读最小基线）
+
+**背景**：用户要求先不追 NDS 长尾，改测 **NDR（远端内存 → node5 HBM 读）** 的性能。
+**先确认一个硬件事实**：按既有盘点，只有 node5 插了 NPU（950PR，HBM）；
+node3 上没有 NPU，只有 host DRAM（2.26T）+ UB 设备 + 11 块 NVMe。因此本批按
+**NDR = node3 host DRAM（注册为 URMA 可读段）→ node5 HBM** 测；若 node3 现场
+能发现 NPU/HBM 设备则按实际报告。**#149/P3-34 暂缓，先做本批。node3 只读
+（只跑用户态测试进程/不修改系统）；node5 保持直通态。**
+
+**A. 硬件与工具现场勘查（只读）**：
+```bash
+# A1 node3 是否真有 NPU/HBM（只读）：
+ls -l /dev/davinci* 2>/dev/null; ls /dev/davinci_manager 2>/dev/null
+npu-smi info 2>&1 | head -20
+lspci 2>/dev/null | grep -iE "ascend|hisi|davinci|processing" | head
+lsmod | grep -iE "asdrv|davinci|npu" | head
+# A2 node5/node3 是否有现成 URMA 内存读写工具（perftest 等）：
+which urma_perftest 2>/dev/null; ls -l /usr/bin/urma_perftest 2>/dev/null
+urma_perftest -h 2>&1 | head -120
+find /usr/bin /usr/local/Ascend /usr/local/bin /opt -maxdepth 4 \
+     \( -iname "*urma*perf*" -o -iname "*perftest*" \) 2>/dev/null | head -20
+find /root /home -maxdepth 4 \( -iname "*probe*.c" -o -iname "p2*_*.c" -o -iname "*.cpp" \) 2>/dev/null | head -20
+# A3 记录 node5/node3 的 urma_perftest 版本/链接（如有）：ldd / ldd --version
+```
+
+**B. 若 `urma_perftest` 可用**——先 host-memory 基线（目的端=node5 DRAM，源=node3 DRAM），
+再按帮助里是否支持 device/NPU/GPU memory 决定能否直接测 HBM：
+```bash
+# B1 按 `urma_perftest -h` 的实际命令语法跑 read_lat（及 write_lat 一次）：
+#   设备：udmac0d1e2 / eid_idx 6；两节点都用系统 liburma；
+#   server 在 node3，client 在 node5（TCP 端口用空闲端口如 18515，勿用 4420）
+#   尺寸：4096 与 65536；记录完整时延行（avg p50 p99 p99.9 p99.99 等，µs）
+#   例（参数以帮助为准，不是死命令）：
+#   node3: urma_perftest read_lat -d udmac0d1e2 --eid_idx 6 -s 4096 -n 10000 -S ...
+#   node5: urma_perftest read_lat -d udmac0d1e2 --eid_idx 6 -s 4096 -n 10000 -C <node3_ip> ...
+# B2 若 help 中有 device/NPU memory 选项（acl/hbm/npu/device 之类），
+#   按它把 node5 本地缓冲换成 HBM 再跑 read_lat（即真 NDR）并带回时延行。
+# B3 若工具报错（ABI/参数/连接失败），记录原始错误，不要死磕。
+```
+
+**C. 若无可用的 HBM 落地工具**：
+- 回报 A 结果 + B 的 host-host 基线（若有）+ 现有工具限制；
+- 外部 dev 将据此提供最小 NDR 探针（node3 注册 DRAM 段 + node5 注册 HBM 段 +
+  TCP 交换坐标 + URMA READ/WRITE 计时），下一批执行。
+
+**回传**：A 输出（node3 是否有 NPU/HBM、urma_perftest 路径与 -h 关键段）；
+B 全部时延行（avg/p50/p99/p99.9/p99.99，µs）或报错原文。注明「批次 P3-35 完毕」。
