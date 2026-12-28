@@ -11595,3 +11595,92 @@ find /root /home -maxdepth 4 \( -iname "*probe*.c" -o -iname "p2*_*.c" -o -iname
 
 **回传**：A 输出（node3 是否有 NPU/HBM、urma_perftest 路径与 -h 关键段）；
 B 全部时延行（avg/p50/p99/p99.9/p99.99，µs）或报错原文。注明「批次 P3-35 完毕」。
+
+### 回执导入 2026-12-28 #P335（批次 P3-35：node3 确认无 NPU/HBM；urma_perftest host→host 内存读基线 2~4us；无 HBM 落地选项）
+
+**判定：** A1 node3 无 NPU/HBM（无 /dev/davinci*、无 npu-smi、lspci/lsmod 无
+ascend/davinci）；node5 有 NPU（950PR，HBM 114688MB）。A2 两节点都有
+`/usr/bin/urma_perftest`（umdk-urma-tools-26.06.0-B028），有 read_lat/write_lat 等子命令，
+**无 device/NPU/HBM/ACL 内存选项**；实测要点：client 需 `--ctp`（否则 Failed to import
+jetty: 0!），`-d udmac0d1e2 --eid_idx 6 -P 18515`，RM/UB。B1 host→host 基线（node3 server /
+node5 client，10000 次）：
+- read_lat 4096：avg 2.59 / p50 2.57 / p99 2.77 / p99.9 3.06 / p99.99 11.81 us
+- read_lat 65536：avg 3.91 / p50 3.90 / p99 4.09 / p99.9 5.10 / p99.99 15.09 us
+- write_lat 4096：avg 2.15 / p50 2.13 / p99 2.30 / p99.9 4.47 / p99.99 6.99 us
+- write_lat 65536：avg 3.14 / p50 3.13 / p99 3.31 / p99.9 7.30 / p99.99 8.65 us
+全部 CLI_RC=0，dmesg 无异常。→ 纯 URMA 内存 RDMA 基线 2~4us（比 NVMe/URMA 的
+80~180us 低两个量级）；B2 不可执行（工具不支持 HBM）。
+
+### 指令 2026-12-28 #151：批次 P3-36（NDR 最小探针：node3 DRAM → node5 HBM 的 URMA READ/WRITE 时延）
+
+**背景**：urma_perftest 只能 host 内存。需测真 NDR（目的/源在 node5 HBM）：
+写一个最小 liburma 探针 `/root/p336_ndr_probe.c`（node5 编译、node3 同二进制或各自编译），
+node3=server（DRAM 源），node5=client（HBM 目的，aclrtMalloc + urma_register_seg，
+内核自动走 peer-memory）。参考 node5 上 SPDK 源码：
+`/root/nds_work/spdk/lib/nvme/nvme_urma.c`（jetty create/import、jfc poll）、
+`/root/nds_work/spdk/lib/nvmf/urma.c:1435-1615`（WR READ/WRITE 构造/post）、
+`lib/nvme/nvme_urma_common.c`（register_seg/import_seg/cfg 字段）；
+p330 探针 `/root/p330_reg_probe.c`（aclrtMalloc+register_seg 成功路径）；
+`/usr/include/ub/urma` 头文件（以头为准）。**node3 只读（不修改系统）；node5 保持直通态。**
+
+**A. 探针要求（`/root/p336_ndr_probe`，参数可自定，建议如下）**：
+- `--role server|client`；`--peer <node3_ip>`（client）；`--port 18600`；
+  `--op read|write`（默认 read）；`--size 4096|65536`；`--iters 10000`；
+  `--local-mem host|hbm`（client 缓冲：host=malloc 对照 / hbm=aclrtMalloc）；
+  `--dev udmac0d1e2 --eid 6`。
+- 公共：`urma_init(NULL)` → `urma_get_device_list` 选 udmac0d1e2 →
+  `urma_create_context(dev, 6)`。
+- server（node3）：
+  * 分配 DRAM buffer：`posix_memalign`/`mmap` 2MB 对齐，大小≥1MB（touch 每页防缺页），
+    填图案 `byte[i]=(i*131+17)&0xff`（read 校验用）；
+  * `urma_register_seg`：cfg 参考 SPDK（`token_policy=URMA_TOKEN_NONE`、
+    `token_value.token=0xACFE`、`cacheable=URMA_NON_CACHEABLE`、`access=READ|WRITE`，
+    `is_gpu_seg=0`）；
+  * 创建 JFC/JFR/JFS/jetty（trans_mode=URMA_TM_RM、tp_type=URMA_CTP、
+    share_jfr=1；priority 按 ctp 选，参考 `spdk_urma_select_priority`；若难取可试默认 0
+    并允许失败时换 perftest 做法查询 dev attr 的 priority_info）；
+  * TCP listen/accept；向 client 发送：本端 jetty 的 `jetty_id`（eid+id）、trans_mode、
+    tp_type、`urma_seg_t`（register 返回的 tseg->seg 原样，含 ubva/len/attr/token_id）、
+    token=0xACFE；随后等待 client 完成（sleep/recv 一个字节）。
+- client（node5）：
+  * aclInit/aclrtSetDevice(0)/aclrtCreateContext；`local-mem hbm` 时
+    `aclrtMalloc(&buf, 1MB+, ACL_MEM_MALLOC_HUGE_FIRST)`（`host` 时 malloc DRAM）；
+  * `urma_register_seg` 注册本地缓冲（HBM 时内核自动回退 peer-memory；成功即
+    本地 tseg）；
+  * 同样创建 JFC/JFR/JFS/jetty；TCP connect；收 server 的 jetty_id/seg；
+  * `urma_import_jetty(ctx, &rjetty{jetty_id, trans_mode=URMA_TM_RM, type=URMA_JETTY,
+    tp_type=URMA_CTP}, &token)`；`urma_import_seg(ctx, &remote_seg, &token, 0,
+    import_flag{cacheable=NON_CACHEABLE, access=READ|WRITE, mapping=URMA_SEG_NOMAP})`；
+    （import 失败可对照 urma_perftest 的 --ctp 行为，确保 tp_type=CTP）
+  * 校验（read 用）：先 post 1 个 READ（4KB/64KB 或 size），完成后 aclrtMemcpy D2H 把
+    本地缓冲拷回 host 与 server 图案比对，打印 `verify ok/mismatch`；
+  * 计时循环（单在途 b1）：每轮 `clock_gettime(CLOCK_MONOTONIC)` →
+    `urma_post_jetty_send_wr`（或 urma_post_jfs_wr，按实际 API）→ 轮询
+    `urma_poll_jfc(jfc_s, ...)` 直到 `cr.status==URMA_CR_SUCCESS` → 记录单次时延；
+    * read：`wr.opcode=URMA_OPC_READ`；`rw.src=remote_sge{addr=remote_va, len=size,
+      tseg=import_remote_seg}`；`rw.dst=local_sge{addr=local_buf, len=size,
+      tseg=local_tseg}`；`wr.tjetty=import_tjetty`；`flag.bs.complete_enable=1`；
+    * write：`URMA_OPC_WRITE`，src/dst 互换（本地 HBM→远端 DRAM）。
+  * 结束后按 10000 个样本算：`avg/p50/p99/p99.9/p99.99/min/max`（µs），打印一行：
+    `NDR <op> size=<n> local=<hbm|host> iters=<n> avg=.. p50=.. p99=.. p99.9=.. p99.99=.. min=.. max=..`
+  * 正常清理：unimport、delete jetty/jfs/jfr/jfc、unregister_seg、delete context、
+    aclrtFree/aclFinalize；任何一步失败打印 errno 退出。
+- 允许按系统头文件实际字段/API 名调整（如 `urma_post_jetty_send_wr` vs `urma_post_jfs_wr`、
+  create_jetty 的 jfr_cfg/shared 组合），但语义须一致；编译不过先报错/迭代，尽量保留
+  errno 打印。
+
+**B. 联调顺序**：
+1. 先在 node5 本机单进程？不行——跨进程两角色可同机（server 角色在同机也可，仅验证
+   探针通）：node5 起 server（host）→ client（host）read 4KB 1000 次，应通且时延接近
+   ~2-3us（与 urma_perftest 同量级）；
+2. 跨节点 host 基线：node3 server（host）→ node5 client（host），read/write 4096/65536，
+   各 10000 次（应≈ urma_perftest 的 2.6/3.9us）；记录 4 行；
+3. **真 NDR**：node3 server（DRAM）→ node5 client `--local-mem hbm`：
+   - read 4096 / 65536，各 10000 次（若单发太慢可 2000~10000，记录 iters）；
+   - write 4096 / 65536，各 10000 次（可选，做则记录）；
+   - 每次确认 verify ok、dmesg 出现一次 GPU P2P pin/map begin/ok（HBM 注册）、无 WARN/Oops；
+4. 对照：node5 client `--local-mem host` 同参数（已有 host 基线）。
+- 记录 6~8 行 NDR 时延结果（avg/p50/p99/p99.9/p99.99/min/max，µs）+ dmesg 关键行；
+- 若探针开发/编译受阻：带回源代码路径+编译错误+已有 urma_perftest 参考命令行为；
+  不要死磕超过合理范围（可回报阻塞点）。结束清理所有进程/端口。
+注明「批次 P3-36 完毕」。
