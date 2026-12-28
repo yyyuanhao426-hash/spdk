@@ -228,6 +228,24 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
     hal 回调改为桥接自己的 `npu_hal_free_cb` + 自有 state（`force_freed` 时跳过
     hal_put；state 不在 release 释放防晚到回调 UAF；不把 udma seg 交给 hal）。
 
+### 3.11 P3-36/37：HAL 2MB 大页导致 bridge 注册 -22 → bridge 支持任意 2^n hal page_size
+
+- 现象（P3-36 真 NDR 探针首跑）：`aclrtMalloc(2MB, HUGE_FIRST)` 时
+  `hal_kernel_p2p_get_pages` 返回 `page_size=2097152`；npu_bridge 原本要求
+  `page_size==4KB` → `unexpected hal page_size 2097152` → 注册 -22；
+  改 1MB 分配（hal 返回 4KB 页）即通。
+- 修复（`doc/agents/npu_bridge/udma_npu_bridge.c`）：接受任意 2^n 且 ≥4KB 的 hal
+  page_size；hal 页 ≥64KB 且 va/len 64KB 对齐时把 hal 页切成 **64KB** 个 SG 条目
+  （2MB 页→32×64KB；udma_gpu_p2p 支持 64KB page_table），否则切 4KB；保留 va/len
+  对齐校验与自有回调/force_freed 逻辑。
+- 预期行为说明：每次 HBM 注册 dmesg 出现 tid=1045（r_tid=token tid 远端域）与
+  tid=141（l_tid=ctx->tid 本地域）各一次 `phys_sg map begin/ok` —— 是 P3-28 分域
+  设计，属正常，不是重复映射。
+- P3-36 真 NDR 时延（node3 DRAM → node5 HBM，1MB HBM，10000 次，verify ok）：
+  read 4K avg 2.836 / p50 2.840 / p99 3.209 / p99.9 3.440 / p99.99 15.340 us；
+  read 64K 3.627/3.610/4.040/4.400/14.750；write 4K 2.823/2.800/3.050/3.500/26.279；
+  write 64K 5.104/5.100/5.360/8.160/26.700（host 基线 read4K 2.893 / read64K 4.188）。
+
 ---
 
 ## 4. 修改文件清单（相对 SP5 官方 udma）
@@ -313,4 +331,7 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-28 | P3-31 | 复位 sysctl + 写方向稳定性/回归矩阵 + 直写 vs 中转对照 + NPU 频率抽查 + rmmod/insmod | 全部零错误/预检通过；dmesg 干净（map 184/184）；持续 DMA 功耗 +45W、温度 51-52C、无降频；rmmod/insmod 干净 |
 | 2026-12-28 | P3-32 | 读方向（-w read）时延矩阵 + p99.99 | 8 条全通零错误/预检 passed；读 avg 92~177us（T1），T4 502us；p99.99 长尾 5~8ms（-M cpu 也有 → 非直通特有，疑盘开头慢区） |
 | 2026-12-28 | P3-33 | 读 -l 262144 复测 + 写方向补 p99.99 | -l 未消除长尾（p99.99 8~28ms，T4 max 2.17s），-M cpu 同样存在、w2=w3 → 非直通/非盘慢区 |
-| 2026-12-28 | P3-34 | 长尾初步分层：换核/重复性 + node3 target 只读采样 | ⏳ 待回执 |
+| 2026-12-28 | P3-34 | 长尾初步分层（换核+target采样） | 暂缓（用户转 NDR 优先） |
+| 2026-12-28 | P3-35 | NDR 勘查 + urma_perftest host-host 基线 | node3 确认无 NPU；纯内存 RDMA read 4K/64K avg 2.59/3.91us；工具无 HBM 选项 |
+| 2026-12-28 | P3-36 | 自研 NDR 探针（node3 DRAM↔node5 HBM） | 全通 verify ok；真 NDR HBM read 4K/64K avg 2.836/3.627us；发现 2MB hal 大页被桥拒 -22 |
+| 2026-12-28 | P3-37 | bridge 支持 2MB hal 大页 → 重编 → NDR 2MB/16MB 复测 + NDS 冒烟 | ⏳ 待回执 |

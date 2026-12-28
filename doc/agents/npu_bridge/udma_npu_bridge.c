@@ -13,13 +13,16 @@
  *           void (*free_callback)(void *data), void *data,
  *           struct hal_p2p_page_table **page_table);
  *   - va/len must be device-4KB aligned; only real device physical memory
- *   - hal returns 4KB-granular physical pages (p2p_page_info.pa)
+ *   - hal returns 4KB-granular pages for normal allocs, but for large
+ *     allocations (>=2MB with ACL_MEM_MALLOC_HUGE_FIRST) page_size may be
+ *     2MB (P3-36: page_size=2097152 rejected as -22)
  *   - must be paired with hal_kernel_p2p_put_pages()
  *
- * This bridge exposes native 4KB hal pages (NVIDIA_P2P_PAGE_SIZE_4KB) so udma
- * pins exactly the 4KB-aligned range of the HBM allocation (no 64KB rounding:
- * aclrtMalloc bases can be 4KB-only aligned; over-ranging breaks asdrv_svm
- * p2p page refcounting, P3-29). udma_gpu_p2p accepts both 4KB and 64KB.
+ * This bridge pins exactly the aligned range of the HBM allocation (no 64KB
+ * rounding: aclrtMalloc bases can be 4KB-only aligned; over-ranging breaks
+ * asdrv_svm p2p refcounting, P3-29). It converts arbitrary hal page_size into
+ * udma-supported SG page granularity: 64KB chunks when hal page_size >= 64KB
+ * and va/len are 64KB-aligned, otherwise 4KB chunks.
  */
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -79,7 +82,7 @@ static int npu_get_pages(uint64_t va, uint64_t len,
 	struct nvidia_p2p_page_table *pt = NULL;
 	struct nvidia_p2p_page **pages = NULL;
 	struct npu_bridge_state *st = NULL;
-	u64 npu_page_size, n, i;
+	u64 hal_ps, out_ps, n, i, chunks_per_hal;
 	int ret;
 
 	(void)free_callback;
@@ -99,18 +102,31 @@ static int npu_get_pages(uint64_t va, uint64_t len,
 		return ret;
 	}
 
-	npu_page_size = hal_pt->page_size ? hal_pt->page_size : NPU_PAGE_SIZE;
-	if (npu_page_size != NPU_PAGE_SIZE) {
-		pr_err("npu_bridge: unexpected hal page_size %llu\n",
-		       npu_page_size);
+	hal_ps = hal_pt->page_size ? hal_pt->page_size : NPU_PAGE_SIZE;
+	if (hal_ps < NPU_PAGE_SIZE || (hal_ps & (hal_ps - 1))) {
+		pr_err("npu_bridge: unsupported hal page_size %llu\n", hal_ps);
+		ret = -EINVAL;
+		goto err_hal;
+	}
+	if (hal_ps > NPU_PAGE_SIZE &&
+	    ((va & (hal_ps - 1)) || (len & (hal_ps - 1)))) {
+		pr_err("npu_bridge: unaligned va/len for hal page_size %llu va=0x%llx len=0x%llx\n",
+		       hal_ps, va, len);
 		ret = -EINVAL;
 		goto err_hal;
 	}
 
-	n = len >> NPU_PAGE_SHIFT;
-	if (!hal_pt->pages_info || hal_pt->page_num < n) {
+	/* Convert hal pages to udma SG granularity. */
+	if (hal_ps >= 65536 && !(va & 0xFFFF) && !(len & 0xFFFF))
+		out_ps = 65536;
+	else
+		out_ps = NPU_PAGE_SIZE;
+
+	chunks_per_hal = hal_ps / out_ps;
+	n = len / out_ps;
+	if (!hal_pt->pages_info || hal_pt->page_num < len / hal_ps) {
 		pr_err("npu_bridge: short page list page_num=%llu need=%llu\n",
-		       hal_pt->page_num, n);
+		       hal_pt->page_num, len / hal_ps);
 		ret = -EINVAL;
 		goto err_hal;
 	}
@@ -124,12 +140,14 @@ static int npu_get_pages(uint64_t va, uint64_t len,
 
 	for (i = 0; i < n; i++) {
 		struct nvidia_p2p_page *pg = kzalloc(sizeof(*pg), GFP_KERNEL);
+		u64 hal_idx = i / chunks_per_hal;
+		u64 in_off = (i % chunks_per_hal) * out_ps;
 
 		if (!pg) {
 			ret = -ENOMEM;
 			goto err_alloc;
 		}
-		pg->physical_address = hal_pt->pages_info[i].pa;
+		pg->physical_address = hal_pt->pages_info[hal_idx].pa + in_off;
 		pg->valid = 1;
 		pages[i] = pg;
 	}
@@ -140,7 +158,8 @@ static int npu_get_pages(uint64_t va, uint64_t len,
 	WRITE_ONCE(st->force_freed, false);
 
 	pt->version = 0;
-	pt->page_size = NVIDIA_P2P_PAGE_SIZE_4KB;
+	pt->page_size = (out_ps == 65536) ? NVIDIA_P2P_PAGE_SIZE_64KB :
+			NVIDIA_P2P_PAGE_SIZE_4KB;
 	pt->entries = n;
 	pt->pages = pages;
 	pt->callback = free_callback;

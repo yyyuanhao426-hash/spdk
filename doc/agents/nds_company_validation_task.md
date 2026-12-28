@@ -11684,3 +11684,83 @@ p330 探针 `/root/p330_reg_probe.c`（aclrtMalloc+register_seg 成功路径）�
 - 若探针开发/编译受阻：带回源代码路径+编译错误+已有 urma_perftest 参考命令行为；
   不要死磕超过合理范围（可回报阻塞点）。结束清理所有进程/端口。
 注明「批次 P3-36 完毕」。
+
+### 回执导入 2026-12-28 #P336（批次 P3-36：自研 NDR 探针 B1/B2/B3 全通，真 NDR HBM 成立；发现 HAL 2MB 大页被桥拒绝 -22）
+
+**判定：** A 探针源码 p336_ndr_probe.c（29271B，md5 8fa5161f…）两节点 md5 一致、gcc rc=0；
+server=node3 DRAM（2MB，register_seg token 0xACFE/NON_CACHEABLE/RW/is_gpu=0，
+JFC/JFR/JFS/jetty RM+CTP priority=1 share_jfr=1），client=node5
+aclrtMalloc+aclrtMemcpy+register_seg（HBM，is_gpu=1，自动 peer-memory）+ import jetty/seg +
+URMA_OPC_READ/WRITE 单在途计时（clock_gettime→post→poll）。
+- **关键发现**：首次 B3 用 2MB HUGE_FIRST HBM 缓冲注册失败 -22：
+  dmesg `npu_bridge: unexpected hal page_size 2097152` → 桥只接受 4KB hal 页；
+  改 1MB 后注册通过（entries=256 mapped_size=0x100000）。→ **待修：桥支持大页**。
+- B1 node5 同机 host read 4KB 1000 次：avg 2.566 / p50 2.539 / p99 2.700 / p99.9 22.049 /
+  p99.99 22.049 us（与 urma_perftest 同量级，探针可用）。
+- B2 跨节点 host（node3 DRAM ↔ node5 DRAM，10000 次，verify ok）：
+  read 4K avg2.893/p50 2.890/p99 3.290/p99.9 3.590/p99.99 22.969 us；
+  read 64K 4.188/4.170/4.630/7.270/29.399；
+  write 4K 2.812/2.800/3.050/3.939/28.229；write 64K 4.130/4.110/4.330/5.500/42.019。
+- **B3 真 NDR（node3 DRAM → node5 HBM 1MB，10000 次，全部 verify=ok）**：
+  read 4K avg2.836/p50 2.840/p99 3.209/p99.9 3.440/p99.99 15.340 us；
+  read 64K 3.627/3.610/4.040/4.400/14.750；
+  write 4K 2.823/2.800/3.050/3.500/26.279；write 64K 5.104/5.100/5.360/8.160/26.700。
+  dmesg 每次注册：`GPU P2P pin + SG build OK gpu_va=0x120000018000 mapped_size=0x100000 entries=256 first_pa=0xa00355a18000`
+  + tid=1045 / tid=141 各一次 phys_sg map begin/ok（size=0x100000）。
+  → HBM 与 host 对比：read 4K 2.836 vs 2.893（持平）、read 64K 3.627 vs 4.188（HBM 略低）、
+  write 4K 2.823 vs 2.812（持平）、write 64K 5.104 vs 4.130（HBM 高约 1us，原因未定位）。
+- 运行期 dmesg 无 WARN/Oops/BUG/panic；进程/端口/临时日志已清；两节点源码/二进制保留。
+- 两个待决策答复（dev）：
+  1. **2MB 大页 -22**：修桥支持任意 hal page_size（4KB/2MB）而不是限制分配；
+  2. **两个 tid（1045/141）各 map 一次**：预期行为（r_tid=token tid 1045 是远端访问域，
+     l_tid=ctx->tid 141 是 udma 独立 tdev 本地域；P3-28 分域修复即如此），无需改。
+
+### 指令 2026-12-28 #152：批次 P3-37（修桥支持 2MB HAL 大页 → 重编 bridge → NDR 大页复测 + NDS 冒烟）
+
+**背景**：P3-36 已跑通真 NDR（HBM 1MB）。发现 `aclrtMalloc(2MB, HUGE_FIRST)` 时
+hal 返回 `page_size=2MB`，npu_bridge 只接受 4KB 导致注册 -22。已改 `udma_npu_bridge.c`：
+支持任意 2^n hal page_size；当 hal_ps>=64KB 且 va/len 64KB 对齐时按 **64KB** 切块
+（2MB 页→32 个 64KB SG），否则按 4KB 切块；保留 va/len 对齐校验与 force_freed 回调逻辑。
+**node3 只读；node5 可动（保持直通态）。**
+
+**A. 同步并重编 npu_bridge（udma.ko 不用重编、不用动）**：
+```bash
+# git pull 到最新（含 udma_npu_bridge.c 修改）
+cp <spdk仓库>/doc/agents/npu_bridge/udma_npu_bridge.c /root/npu_bridge/udma_npu_bridge.c
+md5sum /root/npu_bridge/udma_npu_bridge.c
+# 预期：30ff10dda77a2d5effec1cd1acce7874 udma_npu_bridge.c
+cd /root/npu_bridge && make clean >/dev/null 2>&1
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p337_bridge_build.log
+echo RC=${PIPESTATUS[0]}
+rmmod udma_npu_bridge && insmod udma_npu_bridge.ko
+dmesg | tail -5 | grep -E "GPU P2P ops registered|registered NPU HBM"
+```
+
+**B. NDR 大页复测（p336 探针，node3 server 与 node5 client）**：
+```bash
+# node3 起 server（host DRAM）；node5 依次：
+P=/root/p336_ndr_probe
+# B1 2MB HBM 分配（之前 -22 的场景）：
+$P --role client --peer 141.61.84.149 --port 18600 --op read  --size 4096  --iters 10000 --local-mem hbm --hbm-len 2097152
+$P --role client --peer 141.61.84.149 --port 18600 --op read  --size 65536 --iters 10000 --local-mem hbm --hbm-len 2097152
+# B2 16MB HBM 分配（多 2MB 页）：
+$P --role client --peer 141.61.84.149 --port 18600 --op read  --size 4096  --iters 3000  --local-mem hbm --hbm-len 16777216
+$P --role client --peer 141.61.84.149 --port 18600 --op read  --size 65536 --iters 3000  --local-mem hbm --hbm-len 16777216
+# B3 1MB 复测（回归，应仍 entries=256/4KB 切块）：
+$P --role client --peer 141.61.84.149 --port 18600 --op read  --size 65536 --iters 3000  --local-mem hbm --hbm-len 1048576
+```
+（每次 server 需重新起；参数按探针实际帮助；若 `--hbm-len` 等名字不同按实际用。）
+- 期望 dmesg：2MB/16MB 时 `GPU P2P pin + SG build OK ... mapped_size=0x200000 ... entries=32`
+  （或按实际对齐为 4KB 切块 entries=512，记录实际）、无 `unexpected hal page_size` / 无 -22；
+  `phys_sg map begin/ok tid=1045 & tid=141`；verify=ok；无 WARN/Oops。
+- 带回每条 `NDR ...` 时延行 + 关键 dmesg 行。
+
+**C. NDS 冒烟（确保 bridge 改动无回归）**：起 node3 target（p308_tgt.json，aio0=/dev/nvme0n1，
+listener 141.61.84.149:4420），node5 跑一条：
+`./build/examples/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10 -w read`
+（只带回 latency_us 行；预检 passed、无 errors；dmesg 无新 WARNING），然后停 target。
+
+**D. 收尾**：清理探针进程/端口；保持 node5 直通态；回报 A/B/C 与 dmesg 检查。
+注明「批次 P3-37 完毕」。
