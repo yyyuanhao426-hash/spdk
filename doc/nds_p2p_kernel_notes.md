@@ -185,6 +185,24 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 - 备注：no-panic 风险提示——若下次仍见 `WARNING/io-pgtable-arm` 不要 rmmod，直接重启取证；
   soft lockup 疑为该异常路径连带副作用（先看消除 EEXIST 后是否消失）。
 
+### 3.9 P3-28 整机失联（无日志）：分域修复后跑 -M npu 直接硬挂约 8 分钟后自重启
+
+- 现象（P3-28）：分域修复编译/加载/bridge 注册全部正常；node3 target 就绪后
+  在 node5 跑 `urma_perf -M npu -T 1 -b 1 -o 4096 -t 10`（timeout 30），
+  输出到 `falling back to urma_register_seg` 后 **整机失联**（ping/ssh 全断，
+  node3 ping 也不通），约 7~8 分钟后自行重启；dmesg/plog/journal/pstore 全空，
+  无法判定 EEXIST 是否已修，也无法判断挂在注册阶段还是首次 WR 数据面。
+- 外部处置（P3-29 / #144）：
+  1. 先建取证：netconsole 到 node3（UDP）＋ 磁盘 `dmesg -w` 实时落盘 + 0.5s
+     sync ＋ 运行时 `softlockup_panic=1 / hung_task_panic=1 / panic=15`
+     （缩短失联窗口；重启即复位）；
+  2. udma 加阶段日志：`UDMA: GPU phys_sg map begin tid=%u domain=%px ...` /
+     `... map ok tid=%u iova=... size=...`，区分 r_tid / l_tid 两个域；
+  3. 用 **register-only 最小探针**（aclrtMalloc 64KB + urma_create_context +
+     urma_register_seg / unregister，无任何 URMA 连接/收发）把"注册/映射阶段"
+     与"数据面阶段"切开；E0 过才跑完整 -M npu；
+  4. 再次异常时不要 rmmod，直接重启后从 live log / netconsole 尾行判读最后阶段。
+
 ---
 
 ## 4. 修改文件清单（相对 SP5 官方 udma）
@@ -243,4 +261,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-26 | P3-24 | SP5 源码编译 | 停 `HW_CAP_CONT_HINT` 未声明（SP5 12-18 新增；node5 较旧）→ #ifdef 置 false |
 | 2026-12-26 | P3-25 | make -k | 18/20 过；剩 `ubase_post_mbox_over_cmdq`、`CTP_RQE` 两处 → 恢复 safe_mode + 去 CTP |
 | 2026-12-26 | P3-27 | ubase 兼容 + IOMMU_MMIO 对齐后复编/加载/验证 | 编过、udma+ npu_bridge 加载成功；自动回退 + GPU pin/SG 成功；iommu_map -17 EEXIST（remote/local 同域 bug）+ WARN/soft lockup 已重启恢复；-M cpu 回归 483030/0 |
-| 2026-12-28 | P3-28 | phys_sg 按 l_tid/r_tid 分域映射修复（ummu_core_get_device(global_core_device, tid)）+ 重编/替换/验证 | ⏳ 待回执 |
+| 2026-12-28 | P3-28 | phys_sg 按 l_tid/r_tid 分域映射修复 + 重编/替换/验证 | 编译/加载/bridge 注册全通过；跑 -M npu 后 node5 整机失联约 8 分钟自重启，日志全丢、挂点未知 |
+| 2026-12-28 | P3-29 | 带外日志（netconsole+落盘+panic 缩短）+ 阶段日志 + register-only 探针隔离 | ⏳ 待回执 |

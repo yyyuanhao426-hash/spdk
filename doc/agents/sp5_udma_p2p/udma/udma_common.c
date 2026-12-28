@@ -313,6 +313,8 @@ static int udma_gpu_map_one(u32 tid, int prot, uint64_t addr,
 		return PTR_ERR(domain);
 
 	iommu_prot = (prot & ~IOMMU_CACHE) | IOMMU_MMIO;
+	pr_info("UDMA: GPU phys_sg map begin tid=%u domain=%px iova=0x%llx nents=%u\n",
+		tid, domain, addr, sgt->nents);
 
 	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
 		phys_addr_t pa = (phys_addr_t)sg_dma_address(sg);
@@ -342,6 +344,8 @@ static int udma_gpu_map_one(u32 tid, int prot, uint64_t addr,
 	}
 
 	*mapped = done;
+	pr_info("UDMA: GPU phys_sg map ok tid=%u iova=0x%llx size=0x%zx\n",
+		tid, addr, done);
 	ummu_core_put_device(dev);
 	return 0;
 

@@ -10939,3 +10939,149 @@ dmesg | tail -40 > /root/p328_dmesg_after_run.txt
 urma_perf 全部输出/数字；失败附 p328_build.log/bridge_build.log 关键错误；
 回报 node5 最终模块态（updates/udma.ko 版本 md5、lsmod、ACL、npu_bridge 是否加载）。
 注明「批次 P3-28 完毕」。
+
+### 回执导入 2026-12-28 #P328（批次 P3-28：分域修复编译/加载全通过；-M npu 后 node5 整机失联约 8 分钟自行重启，日志全丢）
+
+**判定：A 三符号在位（global_core_device 0x34a59497 namespace
+UMMU_CORE_INTERNAL、ummu_core_get_device 0x0487adbf、ummu_core_put_device
+0xa5056a72）；源码 md5 全一致。B 重编 rc=0 无 warning，udma.ko 12,402,904B
+（md5 ab09cb65…）。C 替换加载/ACL 正常。D npu_bridge 编译/加载成功
+（GPU P2P ops registered）。E：node3 target 就绪，node5 跑
+`urma_perf -M npu -T 1 -b 1 -o 4096 -t 10`（timeout 30），在
+`provider npu-urma-perf get_segment_info rc=-19 — falling back to urma_register_seg`
+之后 **整机失联**（Windows ping 100% 丢包、ssh 不通；node3 ping node5 也不通；
+约 7~8 分钟后 node5 自行重启：urma_perf 09:40:56 → 新 boot Startup finished 09:50:32）。
+所有日志丢失（e1.log 0B、plog 0B、messages/journal 无 09:40–09:49、pstore 空）→
+**无法判定 EEXIST 是否已修、也无从知道挂在哪一步**。F 重启后 updates/udma.ko
+（ab09cb65）仍加载、ubdevshm 需手动 modprobe 后 ACL 正常；npu_bridge 未加载；
+node3 未改。另：整机失联比 P3-27（软锁可 sysrq）更严重。**
+
+**外部判断（dev）**：P3-28 仅改了 phys_sg 分域解析（remote 用 r_tid 域、local
+用 l_tid 域），编译/加载/符号均正常；整机无响应且无日志，说明故障发生在进入
+`urma_register_seg` 之后（可能 iommu_map/UMUU、或注册成功后第一次远端 WR
+数据面），且自重启保护不足。**在拿到现场日志前不再盲跑 -M npu**。下一步 =
+先建带外/可落盘日志与快速重启保护，再做「register-only 探针」把“注册阶段”
+与“数据面阶段”切开。已给 udma 加阶段日志（map begin/ok，带 tid/domain）。
+
+### 指令 2026-12-28 #144：批次 P3-29（带外日志 + 分阶段隔离：先 register-only 探针，再数据面）
+
+**背景**：P3-28 E 段整机失联且日志全丢，无法判断挂点。本批目标：
+① 把内核日志抓到机器外/落盘；② 只做「注册 + 注销」的最小探针（不做任何
+URMA 数据收发），定位故障是否在 udma/UMUU 映射阶段；③ 视结果再决定是否跑
+完整 -M npu。**node3 只读（可作 netconsole 接收端，不改配置）；node5 可动
+（当前已加载 P3-28 版 udma.ko，本批覆盖为带阶段日志的新版）。**
+
+**A. 先建取证手段（不跑业务）**：
+```bash
+# A1 只读盘点：
+cat /proc/cmdline; cat /proc/consoles
+ls -l /dev/ttyS* /dev/ttyAMA* 2>/dev/null
+ls -la /sys/fs/pstore/ 2>/dev/null; ls /sys/module/ramoops 2>/dev/null || echo no-ramoops
+systemctl is-active kdump 2>/dev/null || echo kdump-inactive
+ls /sys/class/watchdog/ 2>/dev/null; cat /sys/class/watchdog/watchdog*/timeout 2>/dev/null
+cat /proc/sys/kernel/panic /proc/sys/kernel/panic_on_warn /proc/sys/kernel/softlockup_panic \
+    /proc/sys/kernel/hung_task_panic /proc/sys/kernel/hung_task_timeout_secs
+ip -br a | grep -v lo; modinfo netconsole 2>/dev/null | head -3
+# （若有 BMC/串口 可用，也回报一下是什么）
+```
+```bash
+# A2 首选：netconsole 把内核日志实时发到 node3（UDP）
+#   node3: nohup nc -u -l -p 6666 > /root/p329_netconsole.log 2>&1 &
+#   node5: 查 node3 有线口的 MAC（或 netconsole 允许省略 mac），按实际网卡名 ethX：
+#   modprobe netconsole netconsole="6666@<node5_ip>/<ethX>,6666@<node3_ip>/"
+#   验证：echo p329-netconsole-test > /dev/kmsg，node3 日志应出现该行。
+# A3 同时：磁盘实时落 dmesg + 周期 sync（重启后 journal 回放可保留）：
+rm -f /root/p329_dmesg_live.log
+nohup stdbuf -oL -o0 dmesg -w 2>&1 | while IFS= read -r l; do echo "$l" >> /root/p329_dmesg_live.log; done &
+nohup sh -c 'while true; do sync; sleep 0.5; done' >/dev/null 2>&1 &
+# A4 缩短失联时长（运行时生效，重启自动失效；panic_on_warn 保持 0）：
+sysctl -w kernel.softlockup_panic=1 kernel.hung_task_panic=1 \
+           kernel.hung_task_timeout_secs=30 kernel.panic=15
+dmesg > /root/p329_dmesg_before.txt
+```
+A2 若因网络/模块原因配不通，至少保证 A3 + A4 生效，并回报 A1/A2 结果。
+
+**B. 覆盖带阶段日志的 udma.ko**：
+```bash
+# git pull 到最新；全量覆盖源码；核对：
+rm -rf /root/sp5_udma_p2p && cp -a <spdk仓库>/doc/agents/sp5_udma_p2p /root/sp5_udma_p2p
+cd /root/sp5_udma_p2p/udma
+md5sum udma_common.c udma_common.h udma_segment.c udma_main.c
+# 预期：9b93f9c42bec3e21a8504b55afc10aa8 udma_common.c（新增 map begin/ok 日志）
+#       7261301e8f92453638217660271efa61 udma_common.h
+#       48f522b57d7051a7a00c61c89837be92 udma_segment.c
+#       077093b6be5a9a914141b10342b80f18 udma_main.c
+rm -f *.o *.ko Module.symvers modules.order
+make -k -C /lib/modules/$(uname -r)/build M=$PWD CONFIG_UB_UDMA=m \
+     NV_P2P_HEADER_PATH=/root/npu_bridge modules 2>&1 | tee /root/p329_build.log
+echo RC=${PIPESTATUS[0]}
+# 有错停报；无错：
+cp udma.ko /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a
+rmmod udma_npu_bridge 2>/dev/null; rmmod uburma 2>/dev/null; rmmod udma 2>/dev/null
+modprobe udma && modprobe uburma && modprobe ubdevshm
+dmesg | tail -10; grep -w udma_register_gpu_p2p_ops /proc/kallsyms
+# 确认 ACL 正常（aclrtSetDevice=0）后再继续；重编加载 bridge：
+cd /root/npu_bridge && make clean >/dev/null 2>&1
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p329_bridge_build.log
+insmod udma_npu_bridge.ko
+dmesg | tail -5 | grep -E "GPU P2P ops registered|registered NPU HBM"
+```
+
+**C. E0：register-only 最小探针（不做任何 URMA 连接/收发）**：
+- 写小 C 程序 `/root/p329_reg_probe.c`（可参考 SPDK
+  `lib/nvme/nvme_urma_common.c` 的 device open/register 流程，头/库用 node5
+  编译 SPDK 时同一套 CCDK 兼容头 + `/usr/lib64/liburma`）：
+```c
+// 伪流程（按实际 CCDK 头/API 适配）：
+// 1) aclInit(NULL); aclrtSetDevice(0); aclrtCreateContext(&ctx,0);
+// 2) aclrtMalloc(&hbm, 65536, ACL_MEM_MALLOC_HUGE_FIRST);   // 记录 hbm（64KB 对齐）
+// 3) urma_init(NULL); urma_get_device_list(&n); 选 "udmac0d1e2"；
+//    urma_create_context(dev, 6);
+// 4) 填 urma_seg_cfg_t cfg：
+//    cfg.va=(uint64_t)hbm; cfg.len=65536;
+//    cfg.token_value.token=SPDK_URMA_DEFAULT_TOKEN(或0xACFE);
+//    cfg.flag.bs.token_policy=URMA_TOKEN_NONE; cacheable=URMA_NON_CACHEABLE;
+//    cfg.flag.bs.access=URMA_ACCESS_READ|URMA_ACCESS_WRITE;
+//    is_gpu_seg=1（若 CCDK 头有该字段；没有就用 0，靠内核自动回退）
+//    printf 各参数（unbuffered）后：
+//    seg = urma_register_seg(urma_ctx, &cfg); printf("register rc=%p errno=%d\n", seg, errno);
+// 5) 成功后 urma_unregister_seg(seg); printf("unregister done\n");
+// 6) urma_delete_context / urma_free_device_list；aclrtFree/aclFinalize；
+```
+```bash
+# 编译（include/库路径按 node5 现有 SPDK 编译环境）
+# 运行（timeout 30；stdout 实时落盘）：
+timeout 30 stdbuf -oL -o0 ./p329_reg_probe 2>&1 | tee /root/p329_e0.log
+echo RC=$?
+dmesg | tail -50 > /root/p329_e0_dmesg.txt
+```
+**判读**：
+- dmesg 应依次出现：`[GPU-TRACE] GPU P2P pin + SG build OK ...`
+  → `UDMA: GPU phys_sg map begin tid=<r_tid> domain=...`
+  → `UDMA: GPU phys_sg map ok tid=<r_tid> ...`
+  → `UDMA: GPU phys_sg map begin tid=<l_tid> domain=...`
+  → `UDMA: GPU phys_sg map ok tid=<l_tid> ...`
+  → 用户态 `register rc=<非NULL>` → `unregister done`。
+- **若 E0 通过**（节点存活、日志清楚）：再接着做 D。
+- **若 E0 失联/重启**：重启后从 `/root/p329_dmesg_live.log`（及 node3
+  `/root/p329_netconsole.log`）取最后 50 行，回报「最后到达的阶段」，本批结束。
+  （若 `p329_dmesg_live.log` 最后只有 GPU-TRACE 没有 map ok → 挂在该 tid 的
+  iommu_map；若两个 map ok 都出现 → 挂在 unregister/其他。）
+
+**D. E1：仅当 E0 通过才跑完整 -M npu**（node3 target 就绪：4420、eid_index=6、aio0）：
+```bash
+pgrep -af "nvmf_tgt|urma_perf" || true
+timeout 30 stdbuf -oL -o0 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10 2>&1 | tee /root/p329_e1.log
+echo RC=$?
+dmesg | tail -60 > /root/p329_e1_dmesg.txt
+```
+- 通过判据同前：无 WARNING/无 -17/map ok 两次 → 预检 passed + completed/errors；
+- 若再次失联：重启后取 live log/netconsole 尾行，回报最后阶段；**不要 rmmod**。
+
+**E. 收尾/回传**：A 盘点结果（netconsole/kdump/串口/watchdog 是否可用）；
+B 编译加载/ACL；C E0 输出 + 关键 dmesg 行（含两个 tid 的 map begin/ok）；
+若做 D 则全部数字/日志；异常则给 live log 尾 50 行 + 是否 netconsole 收到。
+注明「批次 P3-29 完毕」。
