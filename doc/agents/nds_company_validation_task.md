@@ -11475,3 +11475,75 @@ $P -M cpu        -T 1 -b 8 -o 4096  -t 10           | tee /root/p333_w5.log
 - 每条带回完整 `latency_us` 行（avg/min/p50/p99/p99.9/p99.99/max）；全成功不必列 completed/errors；
   有任何 errors/预检失败/dmesg 异常则单独回报并停止。
 - 每条后 dmesg 检查；结束停 target；保持 node5 直通态。注明「批次 P3-33 完毕」。
+
+### 回执导入 2026-12-28 #P333（批次 P3-33：-l 262144 未消除长尾；读写 p99.99 补齐；12 条全通）
+
+**判定：** A 直通态沿 P3-31/32（urma_perf 含 p99.99）；B 读方向 `-l 262144` 7 条 + C 写方向
+p99.99 5 条全部通过（预检 passed、errors=0、dmesg 无新异常，运行期 map 518/518 成对）。
+- 读 -l 262144（avg/p50/p99/p99.9/p99.99/max us）：
+  * l1 npu T1 b1 4K：109.708/80.960/350.720/399.360/8232.960/24186.410（r1:94.258/259.840/6840.320）
+  * l2 npu T1 b8 4K：163.707/153.600/236.800/417.280/16220.160/505357.320（r2 p99.99 8355.84）
+  * l3 npu T1 b1 64K：99.649/89.600/337.920/419.840/7987.200/24369.000
+  * l4 npu T1 b8 64K：182.321/174.080/234.240/463.360/18186.240/512790.950
+  * l5 npu T4 b8 64K：504.576/409.600/808.960/8478.720/28508.160/2175667.240
+  * l6 staged T1 b8 64K：195.667/185.600/293.120/4136.960/8437.760/32517.670
+  * l7 cpu T1 b8 4K：167.566/158.720/258.560/1064.960/16220.160/24162.510
+- 写方向（默认 write）p99.99：
+  * w1 npu T1 b1 4K：85.240/80.640/106.880/353.280/8192.000/23251.560
+  * w2 npu T1 b8 64K：182.360/172.800/232.960/627.200/12206.080/513685.890
+  * w3 同 w2 + -l262144：182.156/172.800/231.680/680.960/12206.080/512315.680（与 w2 一致）
+  * w4 staged T1 b8 64K：189.677/168.960/322.560/4177.920/16220.160/24268.330
+  * w5 cpu T1 b8 4K：160.376/154.240/217.600/450.560/12451.840/24621.390
+- 判读：-l 262144 未消除长尾（p99.99 仍 8~28ms、T1 max 24~32ms、T4 max 2.17s），
+  且比 -l 0 略差；写 w2/w3 完全一致；**-M cpu 同样存在** → 与 HBM 直通无关，也不是 36MB 盘开头慢区。
+  p99.99 数值呈阶梯（8192/12206/16220，histogram 桶量化），对应偶发单次大停顿（T1 ~24ms）。
+  → 长尾是共享路径（initiator/URMA transport/target/SSD/CPU 调度）现象。
+
+### 指令 2026-12-28 #149：批次 P3-34（长尾初步分层：initiator CPU 调度/换核 vs 共享路径）
+
+**背景**：P3-33 证明 -l 偏移、HBM 直通、盘开头慢区都不是长尾原因；`-M cpu` 同样有
+p99.99 8~16ms、max 24ms。怀疑点在共享路径：node5 initiator 进程/CPU 调度、URMA 传输、
+node3 target/SSD。本批做最便宜的**换核 + 重复性 + 目标侧只读采样**，先把
+"initiator CPU 调度干扰"这一假设证实/证伪。**node3 只读（只跑现有 target + 只读采样）；
+node5 直通态不变（不重编模块/urma_perf）。**
+
+**A. 起 target（p308_tgt.json；141.61.84.149:4420；aio0=/dev/nvme0n1；eid_idx=6）**
+
+**B. node5 基线只读**：
+```bash
+cat /proc/cmdline; nproc; cat /proc/loadavg
+ps -eo pid,psr,pcpu,stat,comm --sort=-pcpu | head -15
+# 记下默认 DPDK 用的核（T1 默认 core0）上是否有其它线程/中断
+awk '/^CPU[0-9]+/ {print $1, $2, $NF}' /proc/interrupts | head -8
+```
+
+**C. 换核 + 重复性（T1 b1 4KB read，最短 10s）**：
+```bash
+P=./build/examples/urma_perf/urma_perf
+# C1 默认核（core0）重复两次：
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read | tee /root/p334_c1.log
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read | tee /root/p334_c2.log
+# C2 换核（urma_perf -m 核心掩码；先试 0x10=core4，若报 core 不够/失败再试 0x100=core8）：
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read -m 0x10 | tee /root/p334_c3.log
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read -m 0x100 | tee /root/p334_c4.log
+# C3 对照（默认核）：
+$P -M cpu -T 1 -b 1 -o 4096 -t 10 -w read | tee /root/p334_c5.log
+```
+（每条只需 `latency_us` 行与是否成功；若 `-m` 用法/核不可用报错，记录原文跳过。）
+
+**D. 目标侧只读采样（node3，跑 C 期间起后台循环，不改任何配置）**：
+```bash
+# node3 上（只读）：每 2s 记录一次 target 进程 CPU/PSR + load + 盘 busy
+( for i in $(seq 1 10); do
+    date +%T; cat /proc/loadavg
+    ps -eo pid,psr,pcpu,stat,comm | grep -E "nvmf_tgt" | grep -v grep
+    cat /proc/stat | grep "^cpu[0-9]" | head -2
+    sleep 2
+  done ) > /root/p334_node3_sampler.log 2>&1 &
+```
+（node3 若愿意可另看 `smart-log`/温度等只读字段；无则不勉强。）
+
+**E. 收尾判读**：
+- 若换核后 p99.99/max 明显下降（且默认核重复两次都高）→ 长尾=node5 CPU 调度/IRQ 干扰；
+- 若换核后仍 8~16ms → 长尾在共享路径（URMA/target/SSD），下一步再往 target 侧挖；
+- 带回 C1~C5 的完整 `latency_us` 行 + node5 B 摘要 + node3 D 采样关键行。注明「批次 P3-34 完毕」。
