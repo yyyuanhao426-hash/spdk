@@ -340,9 +340,9 @@ int udma_ioummu_map(struct mm_struct *mm, uint32_t l_tid, uint32_t r_tid,
 		    int prot, uint64_t addr, struct sg_table *sgt);
 void udma_ioummu_unmap(struct mm_struct *mm, uint32_t l_tid, uint32_t r_tid,
 		       uint64_t addr, size_t size);
-int udma_ioummu_map_phys_sg(struct udma_context *ctx, int prot,
-			    uint64_t addr, struct sg_table *sgt);
-void udma_ioummu_unmap_phys_sg(struct udma_context *ctx, uint64_t addr,
+int udma_ioummu_map_phys_sg(u32 l_tid, u32 r_tid, int prot, uint64_t addr,
+			    struct sg_table *sgt);
+void udma_ioummu_unmap_phys_sg(u32 l_tid, u32 r_tid, uint64_t addr,
 			       size_t size);
 struct udma_umem *udma_umem_get(struct udma_umem_param *param);
 void udma_umem_release(struct udma_umem *umem, bool is_kernel, bool dirty);

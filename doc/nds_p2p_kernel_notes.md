@@ -156,6 +156,35 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 - 编译产物校验：`nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_gpu_pin_seg_pages|udma_ioummu_map_phys_sg"`、
   `grep gpu_p2p Module.symvers`。
 
+### 3.8 iommu_map -17 (EEXIST) + WARN：remote/local 两次 map 必须打在不同 tid 域（P3-27 发现，P3-28 修复）
+
+- 现象（P3-27）：自动回退、GPU pin/SG 均成功
+  （`gpu_va=0x120000010000 mapped_size=0x10000 entries=1 first_pa=0xa00356810000`），
+  但随后在 `udma_iommu_local_map` 里 `iommu_map()` 返回 -17（EEXIST）：
+  `WARNING ... io-pgtable-arm.c:367 arm_lpae_init_pte` → `UMMU: tid 141 map_pages failed ret=-17`；
+  约 20s 后出现 CPU0 soft lockup（kworker deactivate_slab），rmmod bridge 挂起，sysrq 重启恢复。
+- 根因：标准 host 路径对同一段注册会做两次映射，但落在**两个不同的 tid 域**：
+  - remote map：`udma_ioummu_map(ctx->mm, UMMU_INVALID_TID, tid, ...)` → 域由 **r_tid=tid**
+    （token 的 tid，`ummu_core_get_device(global_core_device, tid)`）解析；
+  - local map：`udma_ioummu_map(ctx->mm, ctx->tid, UMMU_INVALID_TID, ...)` → 域由
+    **l_tid=ctx->tid**（`ctx->ummu_dev`，`ummu_core_alloc_separate_tdev()` 的独立 tdev）解析；
+  - 两域不同（host -M cpu 路径正常即证明，否则 host 路径也会 EEXIST）。
+  - 我们的自实现 `udma_ioummu_map_phys_sg(ctx,...)` 图省事对 remote/local 都用了
+    `iommu_get_domain_for_dev(ctx->ummu_dev)` → remote 成功、local 同域同 iova → EEXIST。
+- 修复（镜像 GDR 内核 `ummu_sva_matt_map_phys_sg` 与 `ummu_sva_matt_map`）：
+  - `udma_common.c`：`MODULE_IMPORT_NS(UMMU_CORE_INTERNAL);` +
+    `extern struct ummu_core_device *global_core_device;`；
+    `udma_gpu_get_domain(tid)` = `ummu_core_get_device(global_core_device, tid)` →
+    `iommu_get_domain_for_dev`（用 `ummu_core_put_device` 配对）；
+    `udma_ioummu_map_phys_sg(u32 l_tid, u32 r_tid, prot, addr, sgt)` /
+    `udma_ioummu_unmap_phys_sg(u32 l_tid, u32 r_tid, addr, size)`：
+    l 先映射、r 后映射（r 失败回滚 l）；每域内逐 sg 用 `iommu_map` +
+    `(prot & ~IOMMU_CACHE) | IOMMU_MMIO`；日志带 tid。
+  - `udma_segment.c`：remote map/unmap 用 `(UMMU_INVALID_TID, tid)`，
+    local map/unmap 用 `(ctx->tid, UMMU_INVALID_TID)`（与 host 路径调用完全同构）。
+- 备注：no-panic 风险提示——若下次仍见 `WARNING/io-pgtable-arm` 不要 rmmod，直接重启取证；
+  soft lockup 疑为该异常路径连带副作用（先看消除 EEXIST 后是否消失）。
+
 ---
 
 ## 4. 修改文件清单（相对 SP5 官方 udma）
@@ -213,4 +242,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-26 | P3-23 | SP4 源码编译 | 失败：缺 ummu `_phys_sg` + ubus trace 头 → 改 SP5 官方 udma 基线 |
 | 2026-12-26 | P3-24 | SP5 源码编译 | 停 `HW_CAP_CONT_HINT` 未声明（SP5 12-18 新增；node5 较旧）→ #ifdef 置 false |
 | 2026-12-26 | P3-25 | make -k | 18/20 过；剩 `ubase_post_mbox_over_cmdq`、`CTP_RQE` 两处 → 恢复 safe_mode + 去 CTP |
-| 2026-12-26 | P3-27 | ubase 兼容 + IOMMU_MMIO 对齐后复编/加载/验证 | ⏳ 待回执 |
+| 2026-12-26 | P3-27 | ubase 兼容 + IOMMU_MMIO 对齐后复编/加载/验证 | 编过、udma+ npu_bridge 加载成功；自动回退 + GPU pin/SG 成功；iommu_map -17 EEXIST（remote/local 同域 bug）+ WARN/soft lockup 已重启恢复；-M cpu 回归 483030/0 |
+| 2026-12-28 | P3-28 | phys_sg 按 l_tid/r_tid 分域映射修复（ummu_core_get_device(global_core_device, tid)）+ 重编/替换/验证 | ⏳ 待回执 |

@@ -10800,3 +10800,142 @@ npu-smi info > /root/p327_npusmi_before.txt 2>&1 || true
 **F. 收尾/回传**：失败附 dmesg 时间窗、p327_build.log、urma_perf stderr；
 结束 `rmmod udma_npu_bridge`；回报 node5 最终模块态 + ACL 正常 + 是否保留
 新 udma.ko。注明「批次 P3-27 完毕」。
+
+### 回执导入 2026-12-28 #P327（批次 P3-27：udma.ko + npu_bridge 全链路到 E 段；自动回退与 GPU pin 成功；iommu_map -17 EEXIST + WARN/soft lockup）
+
+**判定：A 源码同步经 git cat-file 原字节打包后 md5 全一致；B 编译通过（不带
+KBUILD_EXTRA_SYMBOLS 时 rc=0；带内核 symvers 会报 21314 条 exported twice）；
+udma.ko 12,380,952B，导出 udma_register_gpu_p2p_ops（crc 0x2f4d3495）等；
+C 替换加载成功（updates/udma.ko、modprobe udma rc=0、kallsyms 有符号）；
+D npu_bridge 编译/加载成功（hal_syms.symvers 行尾需 tab 作 namespace 列；
+insmod 后 dmesg "UDMA: GPU P2P ops registered by udma_npu_bridge" +
+"npu_bridge: registered NPU HBM peer-memory provider"）；E 段：**
+- **自动回退成功**：`UDMA: host pin failed (-22), retry as peer-memory via gpu_p2p provider`；
+- **GPU pin + SG 成功**：`[GPU-TRACE] GPU P2P pin + SG build OK: gpu_va=0x120000010000 mapped_size=0x10000 entries=1 first_pa=0xa00356810000`；
+- **iommu_map 失败 -17 (EEXIST)**：`WARNING ... io-pgtable-arm.c:367 arm_lpae_init_pte`
+  （栈：udma_ioummu_map_phys_sg → udma_iommu_local_map → udma_pin_pages_and_ioummu_map → udma_register_seg）
+  → `UMMU: tid 141 map_pages failed ... ret = -17` → `UDMA: GPU phys_sg iommu_map failed entry=0 iova=0x120000010000 pa=0x0000a00356810000 len=0x10000 ret=-17`
+  → 注册失败（Verification WRITE failed）。
+- 副作用：约 20s 后 watchdog soft lockup（CPU0 kworker deactivate_slab/___slab_alloc）持续 484s+，
+  rmmod udma_npu_bridge 挂起 → sysrq 强制重启恢复。重启后 udma 从 updates/ 加载、
+  modprobe ubdevshm 后 ACL 正常（aclrtMalloc ptr=0x120000018000）；-M cpu 回归通过
+  （483030/0，188.68 MiB/s）；npu_bridge 重启后未加载；node3 未改。
+
+**外部根因判定（dev）**：**我们自己把 remote/local 两次 map 打到了同一个域**。
+标准 host 路径对同一段做两次映射：
+- remote map：`udma_ioummu_map(ctx->mm, UMMU_INVALID_TID, tid, ...)` → 域按 **r_tid=tid**
+  （token 的 tid，`ummu_core_get_device(global_core_device, tid)`）解析；
+- local map：`udma_ioummu_map(ctx->mm, ctx->tid, UMMU_INVALID_TID, ...)` → 域按
+  **l_tid=ctx->tid**（`ctx->ummu_dev`，`ummu_core_alloc_separate_tdev()` 的独立 tdev）解析；
+两者是**不同域**（-M cpu 正常即证明；若相同 host 路径也会 EEXIST）。
+我们自实现的 `udma_ioummu_map_phys_sg(ctx,...)` 图省事对 remote/local 都用了
+`iommu_get_domain_for_dev(ctx->ummu_dev)` → 第一次 remote map 成功，第二次 local map
+在同一域同一 iova 上 EEXIST（-17），触发 arm_lpae WARN。soft lockup 疑为该异常路径
+（WARN/错误页表状态）的连带副作用，先消除 EEXIST 再观察。
+
+**外部已修（doc/agents/sp5_udma_p2p/udma/）**：`udma_ioummu_map_phys_sg/unmap_phys_sg`
+改为按 tid 解析域（镜像 GDR 内核 `ummu_sva_matt_map_phys_sg` 与
+`ummu_sva_matt_map` 的 l_tid/r_tid 两个域）：
+- `#include <linux/ummu_core.h>`（已有）+ `MODULE_IMPORT_NS(UMMU_CORE_INTERNAL);`
+  + `extern struct ummu_core_device *global_core_device;`
+- 新增 `udma_gpu_get_domain(tid)`：`ummu_core_get_device(global_core_device, tid)` →
+  `iommu_get_domain_for_dev(dev)` → `ummu_core_put_device`；
+- `udma_gpu_map_one/unmap_one`：`(prot & ~IOMMU_CACHE) | IOMMU_MMIO`、sg 校验/回滚不变，
+  日志带 tid；公开接口签名改为
+  `udma_ioummu_map_phys_sg(u32 l_tid, u32 r_tid, int prot, uint64_t addr, sgt)` /
+  `udma_ioummu_unmap_phys_sg(u32 l_tid, u32 r_tid, uint64_t addr, size_t size)`；
+  l 映射成功、r 失败时回滚 l；
+- `udma_segment.c` 调用点改为与 host 路径相同的 tid 组合：
+  remote map/unmap `(UMMU_INVALID_TID, tid)`；local map/unmap `(ctx->tid, UMMU_INVALID_TID)`。
+
+### 指令 2026-12-28 #143：批次 P3-28（phys_sg 按 tid 分域映射修复 → 重编/替换/验证 -M npu）
+
+**背景**：P3-27 已确认自动回退 + GPU pin/SG 成功，只剩 iommu_map -17（remote/local
+两次 map 打在同一域）。已改为按 tid 分域（同 GDR 内核 + SP5 host 路径），并在
+`Module.symvers` 所需 `global_core_device`/`ummu_core_get_device/put_device` 稍作前提检查。
+**node3 只读；node5 可动（保持 PCIe+token 补丁态；当前 updates/udma.ko 仍是 P3-27 版，
+本批覆盖为新版；npu_bridge 需重载）。**
+
+**A. 前提 + 源码同步**：
+```bash
+# 1) 查 ummu_core 符号（新版 udma 依赖）：
+grep -wE "global_core_device|ummu_core_get_device|ummu_core_put_device" /lib/modules/$(uname -r)/build/Module.symvers
+#   期待 3 行都在（看第 5 列 namespace，预期 UMMU_CORE_INTERNAL）；
+#   若 global_core_device 不在 → 停下回报（不要继续编）。
+# 2) 全量 cp 仓库最新 sp5_udma_p2p（git pull 后）：
+rm -rf /root/sp5_udma_p2p
+cp -a <spdk仓库>/doc/agents/sp5_udma_p2p /root/sp5_udma_p2p
+cd /root/sp5_udma_p2p/udma
+md5sum udma_common.c udma_common.h udma_segment.c udma_main.c
+# 预期：
+#   118ecbd59e55dd8ffa51e5eabd7e9a22 udma_common.c
+#   7261301e8f92453638217660271efa61 udma_common.h
+#   48f522b57d7051a7a00c61c89837be92 udma_segment.c
+#   077093b6be5a9a914141b10342b80f18 udma_main.c
+```
+
+**B. 重编 udma.ko**（不带 KBUILD_EXTRA_SYMBOLS，M= 自动读内核 symvers）：
+```bash
+cd /root/sp5_udma_p2p/udma
+rm -f *.o *.ko Module.symvers modules.order
+make -k -C /lib/modules/$(uname -r)/build M=$PWD CONFIG_UB_UDMA=m \
+     NV_P2P_HEADER_PATH=/root/npu_bridge modules 2>&1 | tee /root/p328_build.log
+echo RC=${PIPESTATUS[0]}
+grep -nE "error:|错误：" /root/p328_build.log | head -40
+# 有错 → 停下回报；无错 → 核对：
+ls -l udma.ko && nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_ioummu_map_phys_sg|udma_gpu_pin_seg_pages"
+modinfo udma.ko | grep -E "^(vermagic|depends)"
+```
+
+**C. 替换加载**（注意：先卸 bridge，再卸 uburma/udma；重载后把 uburma 带回来）：
+```bash
+mkdir -p /root/p328_backup
+lsmod > /root/p328_backup/lsmod_before.txt
+pgrep -af "nvmf_tgt|urma_perf" || echo none
+cp /root/sp5_udma_p2p/udma/udma.ko /lib/modules/$(uname -r)/updates/udma.ko
+depmod -a && modinfo -F filename udma
+rmmod udma_npu_bridge 2>/dev/null; rmmod uburma 2>/dev/null; rmmod udma
+modprobe udma 2>&1 | tee /root/p328_reload.log
+modprobe uburma          # P3-27 教训：不会随 udma 自动加载
+modprobe ubdevshm 2>/dev/null || true
+dmesg | tail -30
+grep -w udma_register_gpu_p2p_ops /proc/kallsyms
+# 确认 ACL 正常（aclrtSetDevice=0）后再继续
+```
+失败/UB/CRC 不匹配 → 停下回报；回滚：`rm -f updates/udma.ko; depmod -a;
+rmmod udma; modprobe udma; modprobe uburma`（或重启）。
+
+**D. 重装 npu_bridge**（udma Module.symvers 更新后需重编）：
+```bash
+cd /root/npu_bridge && make clean >/dev/null 2>&1
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p328_bridge_build.log
+insmod udma_npu_bridge.ko
+dmesg | tail -10   # 期待 npu_bridge: registered NPU HBM peer-memory provider
+```
+
+**E. 验证 -M npu（注意安全）**：
+```bash
+npu-smi info > /root/p328_npusmi_before.txt 2>&1 || true
+pgrep -af "nvmf_tgt|urma_perf" || true   # 确认无残留进程
+timeout 30 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10
+echo RC=$?
+dmesg | tail -40 > /root/p328_dmesg_after_run.txt
+```
+- **判据**：dmesg 出现
+  `host pin failed (-22), retry as peer-memory via gpu_p2p provider`
+  → `[GPU-TRACE] GPU P2P pin + SG build OK ...`
+  → **无 `WARNING` / 无 `io-pgtable-arm` / 无 `-17` / 无 `map_pages failed`**
+  → urma_perf 预检 `Preflight NPU WRITE+READ verification passed` + completed/errors。
+- 通过 → 再跑 `-T 1 -b 8 -o 4096 -t 10` 与 `-o 65536`（记录 completed/errors/带宽/IOPS/avg/p99），
+  并做 `-M cpu -T 1 -b 8 -o 4096 -t 10` 回归。
+- **安全红线**：一旦出现 `WARNING`/`BUG`/卡住（>20s 无输出）→ 立即停止后续步骤，
+  尽量保存 dmesg（`/root/p328_dmesg_*.txt`）；**不要执行 rmmod udma_npu_bridge/udma**
+  （P3-27 曾挂起）；直接重启（`echo b > /proc/sysrq-trigger` 或 watchdogs）并在回执说明。
+  重启后记得 `modprobe ubdevshm` 再验 ACL。
+
+**F. 收尾/回传**：dmesg 时间窗（UDMA/npu_bridge/ummu/io-pgtable 相关行）、
+urma_perf 全部输出/数字；失败附 p328_build.log/bridge_build.log 关键错误；
+回报 node5 最终模块态（updates/udma.ko 版本 md5、lsmod、ACL、npu_bridge 是否加载）。
+注明「批次 P3-28 完毕」。

@@ -462,7 +462,7 @@ static int udma_iommu_local_map(struct ubcore_device *ub_dev,
 
 	if (pageList.head->length == PAGE_ALIGN(seg->length)) {
 		if (udma_seg_is_gpu(seg))
-			ret = udma_ioummu_map_phys_sg(ctx, prot, seg->addr,
+			ret = udma_ioummu_map_phys_sg(ctx->tid, UMMU_INVALID_TID, prot, seg->addr,
 						      &(seg->umem->append.sgt));
 		else
 			ret = udma_ioummu_map(ctx->mm, ctx->tid, UMMU_INVALID_TID, prot,
@@ -532,7 +532,7 @@ static int udma_pin_pages_and_ioummu_map(struct ubcore_device *ub_dev, struct ud
 
 	if (!local_only) {
 		if (udma_seg_is_gpu(seg))
-			ret = udma_ioummu_map_phys_sg(ctx, prot, seg->addr,
+			ret = udma_ioummu_map_phys_sg(UMMU_INVALID_TID, tid, prot, seg->addr,
 						      &(seg->umem->append.sgt));
 		else
 			ret = udma_ioummu_map(ctx->mm, UMMU_INVALID_TID, tid, prot,
@@ -555,7 +555,7 @@ static int udma_pin_pages_and_ioummu_map(struct ubcore_device *ub_dev, struct ud
 err_ioummu_local_map:
 	if (!local_only) {
 		if (udma_seg_is_gpu(seg))
-			udma_ioummu_unmap_phys_sg(ctx, seg->addr,
+			udma_ioummu_unmap_phys_sg(UMMU_INVALID_TID, tid, seg->addr,
 						  PAGE_SIZE * udma_cal_npages(seg->addr, seg->length));
 		else
 			udma_ioummu_unmap(ctx->mm, UMMU_INVALID_TID, tid, seg->addr,
@@ -577,7 +577,7 @@ static void udma_unpin_pages_and_unioummu_map(struct udma_context *ctx, struct u
 
 	if (!local_only) {
 		if (udma_seg_is_gpu(seg))
-			udma_ioummu_unmap_phys_sg(ctx, seg->addr,
+			udma_ioummu_unmap_phys_sg(UMMU_INVALID_TID, tid, seg->addr,
 						  PAGE_SIZE * udma_cal_npages(seg->addr, seg->length));
 		else
 			udma_ioummu_unmap(ctx->mm, UMMU_INVALID_TID, tid, seg->addr,
@@ -589,7 +589,7 @@ static void udma_unpin_pages_and_unioummu_map(struct udma_context *ctx, struct u
 	current_node = pageList.head;
 	while (current_node != NULL) {
 		if (udma_seg_is_gpu(seg))
-			udma_ioummu_unmap_phys_sg(ctx, current_node->start,
+			udma_ioummu_unmap_phys_sg(ctx->tid, UMMU_INVALID_TID, current_node->start,
 						  PAGE_SIZE * udma_cal_npages(current_node->start,
 						  current_node->length));
 		else
