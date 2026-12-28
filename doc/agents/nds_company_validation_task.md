@@ -11355,3 +11355,61 @@ timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 8 -o 65536 -
 timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu-staged -T 1 -b 8 -o 65536 -t 20 -w read | tee /root/p331_10.log
 ```
 （若某条读用例异常/失败，记录日志并照常汇报。）
+
+### 回执导入 2026-12-28 #P331（批次 P3-31：直通稳定性/回归矩阵全通；持续 DMA 无降频；rmmod/insmod 干净）
+
+**判定：**
+- A sysctl 已复位 0/0/0/120；直通态模块在位（udma_npu_bridge/udma(updates, md5 d9278b46…)/uburma/ubdevshm/netconsole）；ACL 通过。
+- B node3 p308_tgt.json（aio0=/dev/nvme0n1、eid_index=6、listener **141.61.84.149**:4420——任务书误写 .89，以后按 .149 写）；urma_perf 实际路径 **build/examples/urma_perf/urma_perf**（以后按此写）。
+- C 矩阵（全部 RC=0、errors=0、预检 passed；dmesg 无新 WARNING/Oops/refcount/iommu/hung）：
+  * C1 npu T1 b1 o4096 t20：completed 246,047；avg/p99 = 80.906/97.920 us
+  * C2 npu T1 b8 o4096 t20：953,641；159.288/215.040 us；accel/fallback/fail 7/7/0
+  * C3 npu T1 b1 o65536 t10：105,541；94.374/322.560 us
+  * C4a npu T1 b8 o65536 t20：872,258；175.918/227.840 us
+  * C4b 同上复测：865,350；177.374/229.120 us（4a/4b 偏差 0.8%）
+  * C5 npu T4 b8 o65536 t10：835,693；352.056/478.720 us（4 worker 全 0 err）
+  * C6a npu-staged T1 b8 o65536 t20：466,712；184.005/311.040 us
+  * C6b npu-staged T4 b8 o65536 t10：622,673；294.187/478.720 us
+  * C7 cpu T1 b8 o4096 t10：491,312；156.046/213.760 us
+  * 注：本批未执行 #146 补充的 `-w read` 读方向 3 条（C8/C9/C10 缺失）→ 下一批补。
+- D NPU 频率/功耗（`npu-smi info -t common -i 0`）：空闲 curFreq 100MHz / Power 200W / 51C；
+  负载下 Power 246→257W（+~45W）、Temp 51-52C、Aicore Usage 0%、curFreq 大部分 100MHz（DMA 不经 AICore）
+  → 无降频/降功耗；证明 HBM/DMA 通路满载搬运，无 GDR 式“直写被判空闲降频”风险。
+- E rmmod udma_npu_bridge rc=0、insmod rc=0、无残留引用；整批 dmesg map begin/ok 184/184 成对；
+  仅启动期固有 soft lockup CPU#21（非本批引入）。node5 保留直通态。
+
+### 指令 2026-12-28 #147：批次 P3-32（读方向 -w read 矩阵 + 完整时延字段）
+
+**背景**：P3-31 矩阵是写方向（默认 `-w write`）；#146 补充的读方向未执行。用户关注时延，
+本批补齐**读方向（SSD→node5 HBM / staged）**时延数据，并带回完整 `latency_us` 行
+（avg/min/p50/p99/p99.9/max，µs）。**node3 只读；node5 直通态不变。**
+
+**A. 确认状态**（沿用 P3-31 最终态，不需重编/重载）：
+```bash
+lsmod | grep -E "udma|uburma|ubdevshm|npu_bridge"; modinfo -F filename udma
+cat /proc/sys/kernel/softlockup_panic /proc/sys/kernel/hung_task_panic
+modprobe ubdevshm 2>/dev/null || true
+# ACL 自检通过后，按原流程起 node3 target（p308_tgt.json，
+# aio0=/dev/nvme0n1，eid_index=6，listener 141.61.84.149:4420）
+# node5: SPDK_URMA_EID_INDEX=6 + source ascend_cann.sh
+# 日志落盘/采样继续保留
+```
+
+**B. 读方向矩阵**（可执行路径 `build/examples/urma_perf/urma_perf`；每条带 `-w read`）：
+```bash
+P=./build/examples/urma_perf/urma_perf
+$P -M npu        -T 1 -b 1 -o 4096  -t 10 -w read | tee /root/p332_r1.log
+$P -M npu        -T 1 -b 8 -o 4096  -t 20 -w read | tee /root/p332_r2.log
+$P -M npu        -T 1 -b 1 -o 65536 -t 10 -w read | tee /root/p332_r3.log
+$P -M npu        -T 1 -b 8 -o 65536 -t 20 -w read | tee /root/p332_r4.log
+$P -M npu        -T 4 -b 8 -o 65536 -t 10 -w read | tee /root/p332_r5.log
+$P -M npu-staged -T 1 -b 8 -o 65536 -t 20 -w read | tee /root/p332_r6.log
+$P -M npu-staged -T 4 -b 8 -o 65536 -t 10 -w read | tee /root/p332_r7.log
+$P -M cpu        -T 1 -b 8 -o 4096  -t 10 -w read | tee /root/p332_r8.log
+```
+- 每条记录：completed / errors / 完整 `latency_us` 行（avg/min/p50/p99/p99.9/max）/
+  预检结果 / accel-fallback-fail；每条后 `dmesg | tail -20` 确认无新异常；
+- 任一条出现 WARNING/Oops/err 立即停止，保存 dmesg 与日志，不要 rmmod，重启取 live log。
+
+**C. 收尾**：停 target；回报 A/B 全部数据与 dmesg 检查结果；保持 node5 直通态。
+注明「批次 P3-32 完毕」。

@@ -283,8 +283,14 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 - 全程 dmesg 干净（map begin/ok 36/36 成对，无 refcount/回调/WARN/Oops/iommu 错误）。
 - 状态：updates/udma.ko（md5 d9278b46…）已加载；npu_bridge 需手工 insmod（重启后不自动）；
   ubdevshm 需手工 modprobe 才 ACL 正常。
-- 下一步（P3-31）：复位运行时 panic sysctl；直通稳定性/回归矩阵；直写 vs 中转同参数对照；
-  持续 DMA 下 NPU 频率抽查；rmmod/insmod 干净性验证。
+- P3-31 补充结果（写方向矩阵，全部零错误/预检 passed）：
+  - T1 b1 4KB avg/p99 = 80.906/97.920 us；T1 b8 4KB = 159.288/215.040 us；
+  - T1 b1 64KB = 94.374/322.560 us；T1 b8 64KB = 175.918/227.840 us（复测 177.374/229.120）；
+  - T4 b8 64KB = 352.056/478.720 us（4 worker 零错误）；npu-staged T1/T4 b8 64KB = 184.005/311.040、294.187/478.720 us；
+  - -M cpu T1 b8 4KB = 156.046/213.760 us；
+  - 持续 DMA：功耗 200→246~257W、温度 51-52C、Aicore Usage 0%（DMA 不经 AICore）、无降频；
+  - rmmod/insmod udma_npu_bridge 干净；dmesg map begin/ok 184/184。
+- 下一步（P3-32）：补读方向（-w read）时延矩阵与完整 latency_us 字段。
 - 兜底基线：`-M npu-staged` 真盘两节点 T4 64KB **3865 MiB/s**。
 
 ---
@@ -304,4 +310,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-28 | P3-28 | phys_sg 按 l_tid/r_tid 分域映射修复 + 重编/替换/验证 | 编译/加载/bridge 注册全通过；跑 -M npu 后 node5 整机失联约 8 分钟自重启，日志全丢、挂点未知 |
 | 2026-12-28 | P3-29 | 带外日志 + 阶段日志 + register-only 探针隔离 | 探针注册/注销成功、两次 map ok（-17 已修）；暴露 64KB 越界 pin → hal refcount underflow + 回调 UAF → ubase Oops/panic |
 | 2026-12-28 | P3-30 | 4KB 精确 pin + npu_bridge 4KB 页/回调加固 → 重编重载 → E0 复测 → E1 -M npu | ✅ E0 干净通过（entries=16、精确范围）；-M npu 全通过：b8 64KB 2589 MiB/s、41.4k IOPS、零错误；-M cpu 回归正常；无 WARN/Oops |
-| 2026-12-28 | P3-31 | 复位 sysctl + 稳定性/回归矩阵 + 直写 vs 中转同参数对照 + NPU 频率抽查 + rmmod/insmod 验证 | ⏳ 待回执 |
+| 2026-12-28 | P3-31 | 复位 sysctl + 写方向稳定性/回归矩阵 + 直写 vs 中转对照 + NPU 频率抽查 + rmmod/insmod | 全部零错误/预检通过；dmesg 干净（map 184/184）；持续 DMA 功耗 +45W、温度 51-52C、无降频；rmmod/insmod 干净 |
+| 2026-12-28 | P3-32 | 读方向（-w read）时延矩阵 + 完整 latency_us 字段 | ⏳ 待回执 |
