@@ -311,4 +311,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-28 | P3-29 | 带外日志 + 阶段日志 + register-only 探针隔离 | 探针注册/注销成功、两次 map ok（-17 已修）；暴露 64KB 越界 pin → hal refcount underflow + 回调 UAF → ubase Oops/panic |
 | 2026-12-28 | P3-30 | 4KB 精确 pin + npu_bridge 4KB 页/回调加固 → 重编重载 → E0 复测 → E1 -M npu | ✅ E0 干净通过（entries=16、精确范围）；-M npu 全通过：b8 64KB 2589 MiB/s、41.4k IOPS、零错误；-M cpu 回归正常；无 WARN/Oops |
 | 2026-12-28 | P3-31 | 复位 sysctl + 写方向稳定性/回归矩阵 + 直写 vs 中转对照 + NPU 频率抽查 + rmmod/insmod | 全部零错误/预检通过；dmesg 干净（map 184/184）；持续 DMA 功耗 +45W、温度 51-52C、无降频；rmmod/insmod 干净 |
-| 2026-12-28 | P3-32 | 读方向（-w read）时延矩阵 + 完整 latency_us 字段 | ⏳ 待回执 |
+| 2026-12-28 | P3-32 | 读方向（-w read）时延矩阵 + p99.99 | 8 条全通零错误/预检 passed；读 avg 92~177us（T1），T4 502us；p99.99 长尾 5~8ms（-M cpu 也有 → 非直通特有，疑盘开头慢区） |
+| 2026-12-28 | P3-33 | 读 -l 262144 跳过盘慢区复测 + 写方向补 p99.99 | ⏳ 待回执 |

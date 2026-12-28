@@ -11421,3 +11421,57 @@ $P -M cpu        -T 1 -b 8 -o 4096  -t 10 -w read | tee /root/p332_r8.log
   确认输出行里出现 `p99.99=` 再跑读方向矩阵。
 - 回执只需带回时延行（avg/p50/p99/p99.9/p99.99，µs）与预检/错误情况；
   全部成功时可不列 completed/errors。
+
+### 回执导入 2026-12-28 #P332（批次 P3-32：读方向 -w read 矩阵 8 条全通，含 p99.99，无异常）
+
+**判定：** 更新并重编 urma_perf（源码 @ f4f0456，md5 82ad23ef…；重编需
+`OBJS='urma_perf.o urma_perf_npu.o'`，二进制 5,717,176B 含 p99.99）；A 直通态沿 P3-31。
+B 读方向矩阵 8 条全通（operation=read，预检全 passed，全部 errors=0）：
+- r1 npu T1 b1 o4096 t10：avg 94.258 / p50 78.400 / p99 259.840 / p99.9 280.320 / p99.99 6840.320 / max 24248.900 us
+- r2 npu T1 b8 o4096 t20：160.403 / 152.960 / 226.560 / 396.800 / 8355.840 / 507692.120 us
+- r3 npu T1 b1 o65536 t10：92.310 / 90.240 / 112.000 / 216.320 / 5365.760 / 21187.700 us
+- r4 npu T1 b8 o65536 t20：177.402 / 171.520 / 230.400 / 540.160 / 8232.960 / 510177.020 us
+- r5 npu T4 b8 o65536 t10：502.118 / 401.920 / 752.640 / 8314.880 / 26378.240 / 2166360.450 us
+- r6 npu-staged T1 b8 o65536 t20：192.422 / 188.160 / 285.440 / 778.240 / 4485.120 / 20642.710 us
+- r7 npu-staged T4 b8 o65536 t10：408.591 / 384.000 / 716.800 / 4403.200 / 16957.440 / 43598.510 us
+- r8 cpu T1 b8 o4096 t10：159.247 / 152.960 / 243.200 / 391.680 / 8273.920 / 24267.450 us
+- 全部 errors=0；r2/r4 accel/fallback 7/7，r5 31/31，其余 0/0/0。
+- 每条后 dmesg 无新 WARNING/Oops/refcount/iommu/hung；整批 map begin/ok 384/384 成对；
+  仅启动期固有 soft lockup CPU#21。
+- 观察：读 p99.99 达 5~8ms（T4 26ms）、max 数十~数百 ms；**-M cpu 同样 p99.99 8.27ms /
+  max 24ms** → 长尾不是 HBM 直通特有，疑似 node3 盘开头慢区（GDR 参考：每块 7T 盘开头
+  ~36MB 慢区；我们 -l 默认 0 会打到）或 target/存储侧；T4 读 avg 502us 高于 staged 408us。
+
+### 指令 2026-12-28 #148：批次 P3-33（读长尾定位：-l 跳过盘开头慢区；补写方向 p99.99）
+
+**背景**：P3-32 读方向全通，但 p99.99/max 长尾大（-M cpu 也有，排除直通特有）。
+GDR 资料提示 7T NVMe 盘开头约 36MB 是慢区（36MB/512B=73728 LBA），我们 -l 默认 0。
+本批用 `-l 262144`（128MB 偏移）复测读，看长尾是否消失；并补写方向的 p99.99 数据。
+**node3 只读；node5 直通态不变（无需重编模块，urma_perf 已含 p99.99）。**
+
+**A. 确认状态 + 起 target（p308_tgt.json；aio0=/dev/nvme0n1；eid_index=6；listener 141.61.84.149:4420）**
+
+**B. 读方向 -l 262144 偏移矩阵（与 P3-32 同参数对比）**：
+```bash
+P=./build/examples/urma_perf/urma_perf
+$P -M npu        -T 1 -b 1 -o 4096  -t 10 -w read -l 262144 | tee /root/p333_l1.log
+$P -M npu        -T 1 -b 8 -o 4096  -t 20 -w read -l 262144 | tee /root/p333_l2.log
+$P -M npu        -T 1 -b 1 -o 65536 -t 10 -w read -l 262144 | tee /root/p333_l3.log
+$P -M npu        -T 1 -b 8 -o 65536 -t 20 -w read -l 262144 | tee /root/p333_l4.log
+$P -M npu        -T 4 -b 8 -o 65536 -t 10 -w read -l 262144 | tee /root/p333_l5.log
+$P -M npu-staged -T 1 -b 8 -o 65536 -t 20 -w read -l 262144 | tee /root/p333_l6.log
+$P -M cpu        -T 1 -b 8 -o 4096  -t 10 -w read -l 262144 | tee /root/p333_l7.log
+```
+
+**C. 写方向 p99.99 补测（默认 write；--start-lba 可选）**：
+```bash
+$P -M npu        -T 1 -b 1 -o 4096  -t 10           | tee /root/p333_w1.log
+$P -M npu        -T 1 -b 8 -o 65536 -t 20           | tee /root/p333_w2.log
+$P -M npu        -T 1 -b 8 -o 65536 -t 20 -l 262144 | tee /root/p333_w3.log
+$P -M npu-staged -T 1 -b 8 -o 65536 -t 20           | tee /root/p333_w4.log
+$P -M cpu        -T 1 -b 8 -o 4096  -t 10           | tee /root/p333_w5.log
+```
+
+- 每条带回完整 `latency_us` 行（avg/min/p50/p99/p99.9/p99.99/max）；全成功不必列 completed/errors；
+  有任何 errors/预检失败/dmesg 异常则单独回报并停止。
+- 每条后 dmesg 检查；结束停 target；保持 node5 直通态。注明「批次 P3-33 完毕」。
