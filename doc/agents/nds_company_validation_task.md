@@ -11340,3 +11340,18 @@ timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M cpu -T 1 -b 8 -o 4096 -t
   （若 rmmod 挂住 → 记录并跳过，不强杀；重启后回报）。
 - 回传：A 状态、B target 就绪、C 全部数据表（含 4a/4b、6a/6b 对照）、D 频率抽查、
   E rmmod/insmod 结果、dmesg 异常检查。注明「批次 P3-31 完毕」。
+
+**#146 补充（2026-12-28，指令不变，追加两项）**：
+1. **回执请带回完整 `latency_us` 行**（urma_perf 会打印
+   `avg/min/p50/p99/p99.9/max`，单位 µs）；另请注明每条用例的
+   `operation=...`（默认是 write；读要显式 `-w read`）。
+2. 增加**读方向**用例（之前 P3-30 四条都是默认 write 写负载）：
+```bash
+# 8) 4KB 并发读：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 8 -o 4096 -t 20 -w read | tee /root/p331_8.log
+# 9) 64KB 并发读（直写对照同参数）：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 8 -o 65536 -t 20 -w read | tee /root/p331_9.log
+# 10) 64KB 并发读中转对照：
+timeout 40 ./build/examples/nvme/urma_perf/urma_perf -M npu-staged -T 1 -b 8 -o 65536 -t 20 -w read | tee /root/p331_10.log
+```
+（若某条读用例异常/失败，记录日志并照常汇报。）
