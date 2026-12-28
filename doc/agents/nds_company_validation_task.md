@@ -11413,3 +11413,11 @@ $P -M cpu        -T 1 -b 8 -o 4096  -t 10 -w read | tee /root/p332_r8.log
 
 **C. 收尾**：停 target；回报 A/B 全部数据与 dmesg 检查结果；保持 node5 直通态。
 注明「批次 P3-32 完毕」。
+
+**#147 补充 2（2026-12-28，生效）**：
+- `examples/nvme/urma_perf/urma_perf.c` 的 `latency_us` 行已增加 **p99.99** 字段
+  （commit 8c50e7b49，打印 `avg/min/p50/p99/p99.9/p99.99/max`）。
+  执行 #147 前先 `git pull` 到最新并**重编 urma_perf**（按 node5 既有构建流程），
+  确认输出行里出现 `p99.99=` 再跑读方向矩阵。
+- 回执只需带回时延行（avg/p50/p99/p99.9/p99.99，µs）与预检/错误情况；
+  全部成功时可不列 completed/errors。
