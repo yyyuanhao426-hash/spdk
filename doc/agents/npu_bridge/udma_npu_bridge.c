@@ -16,11 +16,10 @@
  *   - hal returns 4KB-granular physical pages (p2p_page_info.pa)
  *   - must be paired with hal_kernel_p2p_put_pages()
  *
- * The udma core requires page_table->page_size == NVIDIA_P2P_PAGE_SIZE_64KB
- * and uses 64KB SG elements. This bridge therefore groups the hal 4KB pages
- * into 64KB physically-contiguous chunks and rejects non-contiguous groups
- * with -EINVAL (NPU allocations backed by >=64KB device pages always
- * satisfy this; the SPDK NPU provider allocates 64KB-aligned).
+ * This bridge exposes native 4KB hal pages (NVIDIA_P2P_PAGE_SIZE_4KB) so udma
+ * pins exactly the 4KB-aligned range of the HBM allocation (no 64KB rounding:
+ * aclrtMalloc bases can be 4KB-only aligned; over-ranging breaks asdrv_svm
+ * p2p page refcounting, P3-29). udma_gpu_p2p accepts both 4KB and 64KB.
  */
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -50,16 +49,27 @@ extern int hal_kernel_p2p_put_pages(struct hal_p2p_page_table *page_table);
 
 #define NPU_PAGE_SHIFT		12	/* hal granularity: device 4KB */
 #define NPU_PAGE_SIZE		(1u << NPU_PAGE_SHIFT)
-#define BRIDGE_PAGE_SHIFT	16	/* udma core requires 64KB */
-#define BRIDGE_PAGE_SIZE	(1u << BRIDGE_PAGE_SHIFT)
-#define BRIDGE_PAGES_PER	(BRIDGE_PAGE_SIZE >> NPU_PAGE_SHIFT)
 
 /* per-registration state, hung off page_table->data */
 struct npu_bridge_state {
 	struct hal_p2p_page_table *hal_pt;
 	u64 va;
 	u64 len;
+	bool force_freed;
 };
+
+/*
+ * asdrv_svm p2p release callback. We pass our own state (not udma's seg,
+ * which is freed before the provider callback may fire). If the memory is
+ * freed while still pinned, mark force_freed so put_pages skips hal_put.
+ */
+static void npu_hal_free_cb(void *data)
+{
+	struct npu_bridge_state *st = data;
+
+	if (st)
+		WRITE_ONCE(st->force_freed, true);
+}
 
 static int npu_get_pages(uint64_t va, uint64_t len,
 			 struct nvidia_p2p_page_table **page_table,
@@ -69,16 +79,25 @@ static int npu_get_pages(uint64_t va, uint64_t len,
 	struct nvidia_p2p_page_table *pt = NULL;
 	struct nvidia_p2p_page **pages = NULL;
 	struct npu_bridge_state *st = NULL;
-	u64 npu_page_size, n, i, j;
+	u64 npu_page_size, n, i;
 	int ret;
 
+	(void)free_callback;
+	(void)data;
+
 	if (!page_table || !len || (va & (NPU_PAGE_SIZE - 1)) ||
-	    (len & (BRIDGE_PAGE_SIZE - 1)))
+	    (len & (NPU_PAGE_SIZE - 1)))
 		return -EINVAL;
 
-	ret = hal_kernel_p2p_get_pages(va, len, free_callback, data, &hal_pt);
-	if (ret)
+	st = kzalloc(sizeof(*st), GFP_KERNEL);
+	if (!st)
+		return -ENOMEM;
+
+	ret = hal_kernel_p2p_get_pages(va, len, npu_hal_free_cb, st, &hal_pt);
+	if (ret) {
+		kfree(st);
 		return ret;
+	}
 
 	npu_page_size = hal_pt->page_size ? hal_pt->page_size : NPU_PAGE_SIZE;
 	if (npu_page_size != NPU_PAGE_SIZE) {
@@ -88,10 +107,10 @@ static int npu_get_pages(uint64_t va, uint64_t len,
 		goto err_hal;
 	}
 
-	n = len >> BRIDGE_PAGE_SHIFT;
-	if (!hal_pt->pages_info || hal_pt->page_num < n * BRIDGE_PAGES_PER) {
+	n = len >> NPU_PAGE_SHIFT;
+	if (!hal_pt->pages_info || hal_pt->page_num < n) {
 		pr_err("npu_bridge: short page list page_num=%llu need=%llu\n",
-		       hal_pt->page_num, n * BRIDGE_PAGES_PER);
+		       hal_pt->page_num, n);
 		ret = -EINVAL;
 		goto err_hal;
 	}
@@ -105,44 +124,27 @@ static int npu_get_pages(uint64_t va, uint64_t len,
 
 	for (i = 0; i < n; i++) {
 		struct nvidia_p2p_page *pg = kzalloc(sizeof(*pg), GFP_KERNEL);
-		u64 base = hal_pt->pages_info[i * BRIDGE_PAGES_PER].pa;
 
 		if (!pg) {
 			ret = -ENOMEM;
 			goto err_alloc;
 		}
-		for (j = 0; j < BRIDGE_PAGES_PER; j++) {
-			u64 expect = base + ((u64)j << NPU_PAGE_SHIFT);
-
-			if (hal_pt->pages_info[i * BRIDGE_PAGES_PER + j].pa !=
-			    expect) {
-				pr_err("npu_bridge: 64KB chunk %llu not "
-				       "physically contiguous\n", i);
-				kfree(pg);
-				ret = -EINVAL;
-				goto err_alloc;
-			}
-		}
-		pg->physical_address = base;
+		pg->physical_address = hal_pt->pages_info[i].pa;
 		pg->valid = 1;
 		pages[i] = pg;
 	}
 
-	st = kzalloc(sizeof(*st), GFP_KERNEL);
-	if (!st) {
-		ret = -ENOMEM;
-		goto err_alloc;
-	}
 	st->hal_pt = hal_pt;
 	st->va = va;
 	st->len = len;
+	WRITE_ONCE(st->force_freed, false);
 
 	pt->version = 0;
-	pt->page_size = NVIDIA_P2P_PAGE_SIZE_64KB;
+	pt->page_size = NVIDIA_P2P_PAGE_SIZE_4KB;
 	pt->entries = n;
 	pt->pages = pages;
 	pt->callback = free_callback;
-	pt->data = data;
+	pt->data = st;
 
 	*page_table = pt;
 	return 0;
@@ -156,19 +158,17 @@ err_alloc:
 	kfree(pt);
 err_hal:
 	hal_kernel_p2p_put_pages(hal_pt);
+	/* keep st alive for a possible late asdrv_svm callback (same as release) */
 	return ret;
 }
 
-static int npu_put_pages(uint64_t va, struct nvidia_p2p_page_table *page_table)
+static void npu_release(struct nvidia_p2p_page_table *page_table)
 {
 	struct npu_bridge_state *st;
 	u64 i;
 
-	if (!page_table)
-		return -EINVAL;
-
 	st = page_table->data;
-	if (st && st->hal_pt)
+	if (st && st->hal_pt && !READ_ONCE(st->force_freed))
 		hal_kernel_p2p_put_pages(st->hal_pt);
 
 	if (page_table->pages) {
@@ -176,30 +176,29 @@ static int npu_put_pages(uint64_t va, struct nvidia_p2p_page_table *page_table)
 			kfree(page_table->pages[i]);
 		kfree(page_table->pages);
 	}
-	kfree(st);
+	/*
+	 * st is intentionally not freed here: asdrv_svm may still invoke the
+	 * release callback with st as data after put_pages (seen in P3-29 on
+	 * abrupt process exit). Keep this small state alive to avoid UAF.
+	 */
 	kfree(page_table);
+}
+
+static int npu_put_pages(uint64_t va, struct nvidia_p2p_page_table *page_table)
+{
+	if (!page_table)
+		return -EINVAL;
+
+	npu_release(page_table);
 	return 0;
 }
 
 static int npu_free_page_table(struct nvidia_p2p_page_table *page_table)
 {
-	struct npu_bridge_state *st;
-	u64 i;
-
 	if (!page_table)
 		return -EINVAL;
 
-	st = page_table->data;
-	if (st && st->hal_pt)
-		hal_kernel_p2p_put_pages(st->hal_pt);
-
-	if (page_table->pages) {
-		for (i = 0; i < page_table->entries; i++)
-			kfree(page_table->pages[i]);
-		kfree(page_table->pages);
-	}
-	kfree(st);
-	kfree(page_table);
+	npu_release(page_table);
 	return 0;
 }
 

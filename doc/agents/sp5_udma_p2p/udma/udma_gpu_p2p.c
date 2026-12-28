@@ -45,6 +45,7 @@
 #define dev_fmt(fmt) "UDMA: " fmt
 
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/scatterlist.h>
@@ -172,17 +173,19 @@ static void udma_gpu_p2p_ops_put(const struct udma_gpu_p2p_ops *ops)
 }
 
 /*
- * GPU兼容测试补丁: 将用户 [va, va+len) 映射长度对齐到 64KB 边界
- * @addr: cfg->va（可非对齐，函数内部会 mask）
- * @len:  cfg->len
- * 返回: 从 (addr & MASK) 到向上对齐 end 的字节数
+ * Page size bytes advertised by the provider. NVIDIA uses 64KB; the NPU
+ * peer-memory bridge returns native 4KB device pages (hal granularity).
  */
-static uint64_t udma_gpu_align_len(uint64_t addr, uint64_t len)
+static uint64_t udma_gpu_pt_page_size(const struct nvidia_p2p_page_table *pt)
 {
-	uint64_t end;
-
-	end = (addr + len + UDMA_GPU_P2P_PAGE_SIZE - 1) & UDMA_GPU_P2P_PAGE_MASK;
-	return end - (addr & UDMA_GPU_P2P_PAGE_MASK);
+	switch (pt->page_size) {
+	case NVIDIA_P2P_PAGE_SIZE_4KB:
+		return 4096;
+	case NVIDIA_P2P_PAGE_SIZE_64KB:
+		return 65536;
+	default:
+		return 0;
+	}
 }
 
 /*
@@ -198,11 +201,12 @@ static int udma_gpu_build_sg_table(struct nvidia_p2p_page_table *page_table,
 				   struct sg_table *sgt)
 {
 	struct scatterlist *sg;
-	uint64_t page_size = UDMA_GPU_P2P_PAGE_SIZE;
+	uint64_t page_size;
 	uint32_t i;
 	int ret;
 
-	if (page_table->page_size != NVIDIA_P2P_PAGE_SIZE_64KB)
+	page_size = udma_gpu_pt_page_size(page_table);
+	if (!page_size || !page_table->entries)
 		return -EINVAL;
 
 	ret = sg_alloc_table(sgt, page_table->entries, GFP_KERNEL);
@@ -304,9 +308,17 @@ int udma_gpu_pin_seg_pages(struct udma_dev *dev, struct udma_segment *seg,
 		return -EINVAL;
 	}
 
-	/* GPU兼容测试补丁: gpu_va 向下对齐 64KB，作为 NV pin 起始地址 */
-	gpu_va = cfg->va & UDMA_GPU_P2P_PAGE_MASK;
-	mapped_size = udma_gpu_align_len(cfg->va, cfg->len);
+	/* Pin exactly the 4KB-aligned range covering [cfg->va, cfg->va+len).
+	 * Do NOT round to 64KB: the NPU HBM allocation base returned by
+	 * aclrtMalloc may be only 4KB aligned, and over-ranging beyond the
+	 * allocation breaks asdrv_svm p2p page refcounting (P3-29).
+	 */
+	if (cfg->va > U64_MAX - cfg->len) {
+		dev_err(dev->dev, "GPU seg va/len overflow\n");
+		return -EINVAL;
+	}
+	gpu_va = cfg->va & PAGE_MASK;
+	mapped_size = ALIGN(cfg->va + cfg->len, PAGE_SIZE) - gpu_va;
 	if (mapped_size == 0) {
 		dev_err(dev->dev, "invalid GPU seg len, va=0x%llx len=0x%llx\n",
 			cfg->va, cfg->len);
@@ -337,9 +349,15 @@ int udma_gpu_pin_seg_pages(struct udma_dev *dev, struct udma_segment *seg,
 		return ret;
 	}
 
-	if (!page_table->entries || page_table->page_size != NVIDIA_P2P_PAGE_SIZE_64KB) {
+	if (!page_table->entries || !udma_gpu_pt_page_size(page_table)) {
 		dev_err(dev->dev, "unsupported GPU page_table entries=%u page_size=%u\n",
 			page_table->entries, page_table->page_size);
+		ret = -EINVAL;
+		goto err_put_pages;
+	}
+	if ((uint64_t)page_table->entries * udma_gpu_pt_page_size(page_table) != mapped_size) {
+		dev_err(dev->dev, "GPU page_table size mismatch entries=%u page_size=%llu mapped=0x%llx\n",
+			page_table->entries, udma_gpu_pt_page_size(page_table), mapped_size);
 		ret = -EINVAL;
 		goto err_put_pages;
 	}

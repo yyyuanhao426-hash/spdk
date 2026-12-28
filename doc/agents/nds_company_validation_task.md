@@ -11085,3 +11085,161 @@ dmesg | tail -60 > /root/p329_e1_dmesg.txt
 B 编译加载/ACL；C E0 输出 + 关键 dmesg 行（含两个 tid 的 map begin/ok）；
 若做 D 则全部数字/日志；异常则给 live log 尾 50 行 + 是否 netconsole 收到。
 注明「批次 P3-29 完毕」。
+
+### 回执导入 2026-12-28 #P329（批次 P3-29：register-only 探针成功（两次 map 均 OK、无 EEXIST）→ 发现 hal p2p refcount underflow + ubus/ubase Oops）
+
+**判定（node3 netconsole 抓到完整栈，取证手段全部生效）：**
+- 探针经 node3 中转送到 node5，编译成功（/root/p329_reg_probe 72K）；
+- 用户态：`urma_register_seg` rc=非 NULL（ubva.va=0x120000018000 len=65536 token_id=267520）
+  → `urma_unregister_seg` rc=0 → 进程 RC=0；
+- 内核时序：
+  1. `[GPU-TRACE] GPU P2P pin + SG build OK gpu_va=0x120000010000 mapped_size=0x20000 entries=2`
+  2. `GPU phys_sg map begin/ok tid=1045 domain=ffff0804cf05b800`
+  3. `GPU phys_sg map begin/ok tid=141 domain=ffff0800b378a200`（两域不同，**-17 EEXIST 已消除**）
+  4. 9ms 后 unregister 路径：`refcount_t: underflow; use-after-free` WARNING，
+     栈：`pma_mem_node_put [asdrv_svm] ← hal_kernel_p2p_put_pages [asdrv_svm] ← npu_put_pages
+     [udma_npu_bridge] ← udma_gpu_unpin_seg_pages [udma] ← udma_unpin_pages_and_unioummu_map
+     ← udma_unregister_seg`
+  5. 约 2s 后：`UDMA: GPU seg gpu_va=0x120000010000 force-freed by NVIDIA driver
+     (App freed GPU memory before unregister_seg) — segment now stale`
+     （即 udma_gpu_p2p_free_callback 被 asdrv_svm 异步回调；当时 seg 已被 kfree → UAF 风险）
+  6. 2438.311 Oops（NULL 解引用 0x26a8）：`__ubase_alloc_cmd_mailbox+0x1c [ubase] ← modify_jfr_context
+     [udma] ← udma_modify_jfr_to_error ← udma_destroy_jfr_batch ← ubcore_delete_jfr_batch
+     ← uburma_free_jfr_batch ← uburma_cleanup_uobjs ← uburma_mmu_release_sync ← uburma_mmu_release
+     ← __mmu_notifier_release ← exit_mmap ← mmput ← svm_task_ctx_release [asdrv_svm]
+     ← apm_task_exit_notify_handle ← apm_task_exit_work [asdrv_dpa] (kworker/225:1)`
+     → Kernel panic → kdump 启动；node5 处于 crashkernel 尚未恢复。
+- 其他：探针未做 urma_delete_context 清理；node5 重启后仍需 modprobe ubdevshm 才能 ACL。
+
+**外部根因判定（dev）：**
+1. **pin 范围按 64KB 取整，超出 aclrtMalloc 实际分配**：探针 HBM 分配是
+   [0x120000018000, 0x120000028000)（4KB 对齐，非 64KB 对齐）；udma_gpu_pin_seg_pages
+   仍沿用 NVIDIA 的 64KB 对齐，向下取整到 0x120000010000、长度取整到 0x20000，
+   让 hal_kernel_p2p_get_pages 钉了 [0x120000010000, 0x120000030000) 共 128KB——
+   前后各越界 32KB。asdrv_svm 内部 pma 节点 refcount 随之失衡 →
+   `hal_kernel_p2p_put_pages` 触发 `pma_mem_node_put` refcount underflow；
+   并导致 task 退出时 asdrv_svm 以回调通知“内存被释放”，而 udma 的 seg 已释放。
+2. **回调 data 用 udma seg（生命周期短）**：udma_gpu_p2p_free_callback 拿 seg 指针，
+   seg 在 unregister_seg 里就 kfree 了；asdrv_svm 晚到的回调去读已释放 seg。
+3. 第 6 步 ubase Oops 疑似是上述 refcount UAF/内存破坏的连带结果（另：探针未调
+   urma_delete_context，退出走 uburma mm-release 清理残留 JFR；下次探针要正常销毁 context）。
+
+**外部已修（doc/agents/）：**
+- `sp5_udma_p2p/udma/udma_gpu_p2p.c`：
+  * pin 对齐从 64KB 改为 **4KB 精确范围**：
+    `gpu_va = cfg->va & PAGE_MASK; mapped_size = ALIGN(cfg->va + cfg->len, PAGE_SIZE) - gpu_va;`
+  * 支持 provider 的 4KB/64KB page_size（`udma_gpu_pt_page_size()`；
+    `udma_gpu_build_sg_table()` 用动态 page_size；校验
+    `entries * page_size == mapped_size`）；加 `#include <linux/mm.h>`；
+  * `udma_gpu_pin_seg_pages` 日志仍打印 entries/first_pa。
+- `npu_bridge/udma_npu_bridge.c`：
+  * 改为 4KB 原生页：`pt->page_size = NVIDIA_P2P_PAGE_SIZE_4KB`、
+    `entries = len/4KB`、每页 `pages_info[i].pa`（不再做 64KB 分组/连续性检查）；
+  * hal 回调改为桥接自己的 `npu_hal_free_cb` + 自己的 `st`（不再把 udma seg 当
+    data 传；`force_freed` 时 put_pages 跳过 hal_put）；`st` 不在 release 里释放
+    （防 asdrv_svm 晚到回调 UAF，单次注册 ~40B 泄漏，测试阶段可接受）；
+  * 释出共用 `npu_release()`。
+
+### 指令 2026-12-28 #145：批次 P3-30（4KB 精确 pin + 回调加固 → 重编/重载 → E0 探针复测 → 过则 E1 -M npu）
+
+**背景**：P3-29 已证明分域映射/注册/注销链路通了；新问题是 64KB 取整越界 pin +
+回调 UAF。已改 4KB 精确 pin（npu_bridge 4KB 页 + udma 接受 4KB page_table）并
+加固回调生命周期。本批：等 node5 恢复 → 同步新码重编/重载 → 先重跑 E0 探针
+（应干净退出、无 underflow/Oops）→ 过则直接跑 E1 完整 -M npu。**node3 只读。**
+
+**A. node5 恢复后准备**（如 P3-29 的 kdump 已完成/重启）：
+```bash
+# 1) 确认节点恢复、记录（vmcore 有则顺手 ls /var/crash 记录文件名）
+uptime; uname -r; ls -l /var/crash 2>/dev/null | tail -5
+# 2) ACL 前提 + 模块现状：
+modprobe ubdevshm 2>/dev/null || true
+lsmod | grep -E "udma|uburma|npu_bridge|ubdevshm"
+modinfo -F filename udma
+# 3) 重建取证手段（P3-29 已证明有效，照做）：
+#    node3: nohup nc -u -l -p 6666 > /root/p330_netconsole.log 2>&1 &
+#    node5: modprobe netconsole netconsole="6666@<node5_ip>/<ethX>,6666@<node3_ip>/"
+#           echo p330-netconsole-test > /dev/kmsg  # 验证
+rm -f /root/p330_dmesg_live.log
+nohup stdbuf -oL -o0 dmesg -w 2>&1 | while IFS= read -r l; do echo "$l" >> /root/p330_dmesg_live.log; done &
+nohup sh -c 'while true; do sync; sleep 0.5; done' >/dev/null 2>&1 &
+sysctl -w kernel.softlockup_panic=1 kernel.hung_task_panic=1 \
+           kernel.hung_task_timeout_secs=30 kernel.panic=15
+dmesg > /root/p330_dmesg_before.txt
+```
+
+**B. 覆盖源码（4KB 精确 pin + 回调加固）并核对 md5**：
+```bash
+# git pull 到最新（含本批改动）
+cp -a /root/npu_bridge/hal_syms.symvers /root/hal_syms.symvers.bak 2>/dev/null || true
+rm -rf /root/sp5_udma_p2p /root/npu_bridge
+cp -a <spdk仓库>/doc/agents/sp5_udma_p2p /root/sp5_udma_p2p
+cp -a <spdk仓库>/doc/agents/npu_bridge /root/npu_bridge
+cp -a /root/hal_syms.symvers.bak /root/npu_bridge/hal_syms.symvers 2>/dev/null || true
+cd /root/sp5_udma_p2p/udma
+md5sum udma_gpu_p2p.c udma_common.c udma_common.h udma_segment.c udma_main.c
+# 预期：
+#   cfd345ddf0df859c10411b756e0ac332 udma_gpu_p2p.c
+#   9b93f9c42bec3e21a8504b55afc10aa8 udma_common.c
+#   7261301e8f92453638217660271efa61 udma_common.h
+#   48f522b57d7051a7a00c61c89837be92 udma_segment.c
+#   077093b6be5a9a914141b10342b80f18 udma_main.c
+md5sum /root/npu_bridge/udma_npu_bridge.c /root/npu_bridge/Makefile
+# 预期：
+#   94344c5dd5382b393e843b2e2e5f1bc2 udma_npu_bridge.c
+#   f25fb66136c811dd09371738c753e825 Makefile
+# （/root/npu_bridge/hal_syms.symvers 若被删，按 P3-27 方法重建：两行、
+#   0x42cfdd81 hal_kernel_p2p_get_pages、0xb603dc95 hal_kernel_p2p_put_pages，
+#   每行 5 列用 tab 分隔、第 5 列空也要保留 tab）
+```
+
+**C. 重编/重载 udma.ko 与 npu_bridge**：
+```bash
+cd /root/sp5_udma_p2p/udma && rm -f *.o *.ko Module.symvers modules.order
+make -k -C /lib/modules/$(uname -r)/build M=$PWD CONFIG_UB_UDMA=m \
+     NV_P2P_HEADER_PATH=/root/npu_bridge modules 2>&1 | tee /root/p330_build.log
+echo RC=${PIPESTATUS[0]}   # 有错停报
+nm udma.ko | grep -E "udma_register_gpu_p2p_ops|udma_ioummu_map_phys_sg|udma_gpu_pin_seg_pages"
+cp udma.ko /lib/modules/$(uname -r)/updates/udma.ko && depmod -a
+rmmod udma_npu_bridge 2>/dev/null; rmmod uburma 2>/dev/null; rmmod udma 2>/dev/null
+modprobe udma && modprobe uburma && modprobe ubdevshm
+dmesg | tail -5; grep -w udma_register_gpu_p2p_ops /proc/kallsyms
+# ACL 自检（aclrtSetDevice=0）后编 bridge：
+cd /root/npu_bridge && make clean >/dev/null 2>&1
+make KDIR=/lib/modules/$(uname -r)/build \
+     N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers \
+     UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers 2>&1 | tee /root/p330_bridge_build.log
+insmod udma_npu_bridge.ko
+dmesg | tail -5
+```
+
+**D. E0 探针复测（关键判据）**：
+- 把 `/root/p329_reg_probe.c` 补上正常清理（若尚未）：在 `urma_unregister_seg` 之后
+  调 `urma_delete_context(urma_ctx)`、`urma_free_device_list(devs)`，再
+  `aclrtFree(hbm)` / `aclrtDestroyContext` / `aclFinalize`（顺序：先注销段 →
+  delete_context → 释放 HBM/ACL）。重新编译 `/root/p330_reg_probe`。
+```bash
+timeout 30 stdbuf -oL -o0 /root/p330_reg_probe 2>&1 | tee /root/p330_e0.log; echo RC=$?
+dmesg | tail -60 > /root/p330_e0_dmesg.txt
+```
+- **期望**（与 P3-29 对比）：
+  * `GPU P2P pin + SG build OK: gpu_va=0x120000018000 mapped_size=0x10000 entries=16 first_pa=...`
+    （4KB 页、范围正好等于 64KB 分配，不再越界到 0x10000/0x20000）
+  * 两次 `GPU phys_sg map begin/ok`（tid=1045 与 141）
+  * 用户态 `urma_register_seg` 成功 → `urma_unregister_seg` rc=0 → 退出 RC=0
+  * **不得出现**：`refcount_t: underflow`、`force-freed` 回调日志、`Oops`、`panic`、
+    `WARNING`。
+- 若 E0 干净通过 → 直接做 E1；若仍出现 underflow/回调/WARN/Oops → 停下回报日志，
+  本批结束。
+
+**E1. 完整 -M npu（仅 E0 干净通过后）**：
+```bash
+# node3 target 就绪（4420、eid_index=6、aio0）
+npu-smi info > /root/p330_npusmi_before.txt 2>&1 || true
+timeout 30 stdbuf -oL -o0 ./build/examples/nvme/urma_perf/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10 2>&1 | tee /root/p330_e1.log; echo RC=$?
+dmesg | tail -80 > /root/p330_e1_dmesg.txt
+```
+通过 → `-b 8 -o 4096 -t 10`、`-o 65536`；`-M cpu -b 8 -o 4096` 回归；记录全部数字。
+异常 → 重启后取 live log/netconsole 尾行，**不要 rmmod**；回报最后阶段。
+
+**F. 收尾/回传**：A 状态、B md5、C 编译加载、D E0 输出 + dmesg 关键行（确认
+entries=16/精确范围/无 underflow/无 Oops）、E1 全部数字或失败日志；注明「批次 P3-30 完毕」。

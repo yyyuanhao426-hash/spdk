@@ -203,6 +203,31 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
      与"数据面阶段"切开；E0 过才跑完整 -M npu；
   4. 再次异常时不要 rmmod，直接重启后从 live log / netconsole 尾行判读最后阶段。
 
+### 3.10 P3-29 探针成功后的新问题：64KB 取整越界 pin → hal refcount underflow + 回调 UAF
+
+- 现象（P3-29 E0，register-only 探针，成功注册/注销后崩溃）：
+  - `[GPU-TRACE] GPU P2P pin + SG build OK gpu_va=0x120000010000 mapped_size=0x20000 entries=2`
+    而探针 aclrtMalloc 的 64KB 实际在 `[0x120000018000, 0x120000028000)`（仅 4KB 对齐）；
+  - 两次 `phys_sg map begin/ok`（tid=1045 / tid=141）成功、域不同 → -17 EEXIST 已修复；
+  - unregister 时 `refcount_t: underflow; use-after-free`：`pma_mem_node_put [asdrv_svm]
+    ← hal_kernel_p2p_put_pages ← npu_put_pages ← udma_gpu_unpin_seg_pages ← udma_unregister_seg`；
+  - 2s 后 asdrv_svm 异步回调 udma 的 free_callback（seg 已被 kfree → UAF 读）；
+  - 随后 Oops：`__ubase_alloc_cmd_mailbox+0x1c`（NULL+0x26a8）← modify_jfr_context ←
+    udma_modify_jfr_to_error ← udma_destroy_jfr_batch ← uburma_free_jfr_batch ←
+    uburma_mmu_release ← exit_mmap ← svm_task_ctx_release [asdrv_svm]（kworker）→ panic。
+- 根因：
+  1. udma_gpu_pin_seg_pages 沿用 NVIDIA 的 64KB 对齐，把 pin 范围扩成 128KB，
+     前后各越界 32KB（超出 aclrtMalloc 分配）→ asdrv_svm pma 节点 refcount 失衡；
+  2. udma 把 seg 指针作为 hal 回调 data，而 seg 在 unregister_seg 就 kfree 了；
+  3. ubase Oops 疑似 refcount UAF/内存破坏的连带结果（探针也未删 urma context）。
+- 修复（doc/agents/）：
+  - `udma_gpu_p2p.c`：pin 改 **4KB 精确范围**（`PAGE_MASK`/`ALIGN(...PAGE_SIZE)`）；
+    provider 页大小支持 4KB（`NVIDIA_P2P_PAGE_SIZE_4KB`）与 64KB；
+    `entries*page_size == mapped_size` 校验。
+  - `udma_npu_bridge.c`：暴露 4KB 原生页（entries=len/4KB，pages_info[i].pa）；
+    hal 回调改为桥接自己的 `npu_hal_free_cb` + 自有 state（`force_freed` 时跳过
+    hal_put；state 不在 release 释放防晚到回调 UAF；不把 udma seg 交给 hal）。
+
 ---
 
 ## 4. 修改文件清单（相对 SP5 官方 udma）
@@ -262,4 +287,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-26 | P3-25 | make -k | 18/20 过；剩 `ubase_post_mbox_over_cmdq`、`CTP_RQE` 两处 → 恢复 safe_mode + 去 CTP |
 | 2026-12-26 | P3-27 | ubase 兼容 + IOMMU_MMIO 对齐后复编/加载/验证 | 编过、udma+ npu_bridge 加载成功；自动回退 + GPU pin/SG 成功；iommu_map -17 EEXIST（remote/local 同域 bug）+ WARN/soft lockup 已重启恢复；-M cpu 回归 483030/0 |
 | 2026-12-28 | P3-28 | phys_sg 按 l_tid/r_tid 分域映射修复 + 重编/替换/验证 | 编译/加载/bridge 注册全通过；跑 -M npu 后 node5 整机失联约 8 分钟自重启，日志全丢、挂点未知 |
-| 2026-12-28 | P3-29 | 带外日志（netconsole+落盘+panic 缩短）+ 阶段日志 + register-only 探针隔离 | ⏳ 待回执 |
+| 2026-12-28 | P3-29 | 带外日志 + 阶段日志 + register-only 探针隔离 | 探针注册/注销成功、两次 map ok（-17 已修）；暴露 64KB 越界 pin → hal refcount underflow + 回调 UAF → ubase Oops/panic |
+| 2026-12-28 | P3-30 | 4KB 精确 pin + npu_bridge 4KB 页/回调加固 → 重编重载 → E0 复测 → 过则 E1 -M npu | ⏳ 待回执 |
