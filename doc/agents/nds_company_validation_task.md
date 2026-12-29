@@ -12953,3 +12953,44 @@ dmesg 无新 WARN/Oops。注明「批次 P3-52 完毕」。
 
 **B. 带回**：两条完整 `DISK read ... avg/min/p50/p99/p99.9/p99.99/max`、iters、errors、OUTLIER_COUNTS 行；
 node3 dmesg 只读（不改系统、不杀他人进程，如看到异常 URMA 日志仅记录）。收尾：确认无 probe 残留。注明「批次 P3-53 完毕」。
+
+### 回执导入 2026-12-29 #P353（批次 P3-53：node3 裸盘 O_DIRECT 单在途 64KB avg 21.341µs、128KB avg 33.768µs、4KB 对照 10.222µs，errors=0）
+
+**判定：**
+- A node3 裸盘（p339，只读，单在途，errors=0；µs，avg/min/p50/p99/p99.9/p99.99/max）：
+  * 65536（10s，iters 467220）：21.341 / 20.089 / 21.079 / 23.080 / 131.247 / 186.235 / 5924.006
+    （OUTLIER_COUNTS gt_500us=9 gt_1ms=4 gt_4ms=1）
+  * 131072（10s，iters 295604）：33.768 / 29.869 / 32.949 / 67.718 / 184.145 / 258.444 / 572.655
+    （gt_500us=3 gt_1ms=0）
+  * 4096（对照，5s，iters 486221）：10.222 / 9.049 / 9.219 / 57.449 / 67.568 / 69.348 / 628.134
+    （gt_500us=2）
+- node3 环境：nproc 308，loadavg 5.70 6.13 5.20，uptime 465137s（同一 boot）。无 probe 残留；未改系统。
+- node3 dmesg：Oops/BUG/panic/Call trace/refcount 计数 4（开机期历史）；尾部仍有 URMA import-jetty 失败行
+  （failed to import jetty, dev_name udmac0d1e2 eid_idx:1 jetty_id:2，时间戳 465137.18~.21 ≈19:31），与本批 probe
+  （仅 O_DIRECT，不用 URMA）无关，仅记录未处理。node5 本批未动。
+- C 判读：裸盘本底序列 4KB 10.2 → 64KB 21.3 → 128KB 33.8 → 4MB 912.6 → 8MB 1324.9µs；与 NDS（P3-52）128KB：
+  client 108.7µs vs 裸盘 33.8µs（软件+线 +74.9µs，+2.2×）；64KB NDS 尚无同配置数据。
+
+### 指令 2026-12-29 #169：批次 P3-54（同配置补齐小/中 IO 对照：P3-51 startup 流程起 node3 target（DUMP_SEC=5）；node5 跑 `-M npu` 4KB / 64KB / 128KB 各 1 格 t10）
+
+**背景**：已得裸盘本底 4KB 10.2 / 64KB 21.3 / 128KB 33.8 / 4MB 912.6 / 8MB 1324.9µs；NDS 侧已有 4KB（P3-43 旧配置 87.6~92.6）、
+128KB（P3-52 新配置 108.7）、4MB/8MB（P3-51 新配置 1170/1687）。为把“裸盘 vs NDS”各档软件开销做成同口径一张表，
+本批在**P3-51 同款 target 配置（startup RPC + iobuf 8MiB 池 + max_io_size 8388608）**下补 4KB/64KB/128KB 三格。
+**不改代码/配置；node3 起 target；node5 跑 3 格。**
+
+**A. node3：按 P3-51 流程起 target（含 DUMP_SEC=5）**
+1) 确认 core17/49 busy=0.0%、hugepages 足够；
+2) 起：`-m [17,49] -r /tmp/p308_rpc.sock --wait-for-rpc`（环境加 `SPDK_URMA_TARGET_DUMP_SEC=5`，不加 TRACE/SLOW_US，无 -c）；
+3) RPC：`iobuf_set_options --small-pool-count 8192 --small-bufsize 8192 --large-pool-count 1024 --large-bufsize 8388608`
+   → `framework_start_init` → `load_config -j run/p308_tgt.json`（保留 max_io_size 8388608）；确认 4420 LISTEN、
+   RPC max_io_size 8388608、bdev aio0 /dev/nvme0n1。
+
+**B. node5 三格（均 `-M npu -T 1 -b 1 -w read -t 10`，带 `SPDK_URMA_MAX_IO_SIZE=8388608`，unset SPDK_URMA_TRACE）**：
+1) `-o 4096`
+2) `-o 65536`
+3) `-o 131072`
+每条带回完整 latency 行（avg/min/p50/p90/p99/p99.9/p99.99/max）、Preflight/errors、RC；三条完成后带回 target 日志中
+对应时段的 breakdown 块（或全部 dump block 的 TOTAL/W9/push/rsp/parse 行）；每条后 dmesg 无新 WARN/Oops。
+
+**C. 收尾**：停 target、释放 4420；node3 dmesg 只读（他人 URMA import-jetty 日志仅记录）；node5 直通态保持、无残留。
+注明「批次 P3-54 完毕」。
