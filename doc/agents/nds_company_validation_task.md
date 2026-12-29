@@ -13084,3 +13084,42 @@ fill/注册耗时、页面落点、verify 抽样；是否改动了探针（给�
 
 **C. 口径注明**：回执中注明 N、卷大小、node1 free、实际 wrap_count、fill 耗时与是否与 P3-48（N=134,200/524.2GiB）不同；
 其余配置/流程不变（探针 md5 1b9a60a2146835cc2e28b96968d092c2，57058B；两端一致；无新 WARN/Oops；收尾回收内存）。
+
+### 回执导入 2026-12-29 #P355（批次 P3-55：NDR 4MB 1/1 补两条路线——host 目的 seq 97.890 / rand 97.894µs（比 HBM 直连 +12µs/+14%）；staged 读 97.6~98.1µs + aclrtMemcpy H2D 457~1480µs（波动大），total 555~1578µs；12 轮全 verify=ok）
+
+**判定：**
+- A 探针：`p346_ndr_keys_probe.c` md5 1b9a60a2146835cc2e28b96968d092c2（57058B），两端一致、gcc rc=0（75152B）；
+  原 `--local-mem host` 支持（修了 verify hostbuf==buf 自拷贝）；新增 `--staged`（host 4MB posix_memalign 接收 + aclrtMalloc
+  4MB HBM 目标；每笔 READ 后同步 aclrtMemcpy H2D，分段输出 `NDR read ...`、`NDR staged_copy ...`、`NDR staged_total ...`）；
+  verify 不进计时（preflight+首末抽样 memcmp；staged 另做 1 次 HBM D2H 抽样校验）。
+- A2 留档：N=134,200 起 server 在 fill 阶段 OOM（node1 free 520.5GiB < 524.2GiB+余量；他人 mooncake_client RSS≈130GiB），
+  按 #170 补充改 N=125,000。
+- B server（node3，`numactl --cpunodebind=1 --membind=1 --num-keys 125000 --fill-children 32 --alloc-anon --rounds 12`）：
+  vol 524,288,000,000 B = 488.28 GiB；fill_sec 5.723；mem Δ≈489.6 GiB；numa_maps buf_range N1=128,000,000 页（全落 N1）；
+  move_pages N1=64/64；register_seg ok len=524288000000；rounds 12 全 hello/recv done。
+- B1 host 路线（`--local-mem host`，6 轮 seq/rand 交替 ×60s，verify=ok，wrap=4）：µs（avg/p50/p90/p99/p99.9/p99.99/max）
+  * seq r0 98.073/98.157/99.117/100.268/103.927/107.727/136.236；r2 97.709/97.708/98.857/99.938/103.427/106.957/150.716；
+    r4 97.888/97.908/99.018/100.147/103.637/107.407/145.885 → **3 轮均值 avg 97.890**，p50 97.908 / p90 99.018 /
+    p99 100.147 / p99.9 103.637 / p99.99 107.407（中位数）
+  * rand r1 98.003/98.067/99.107/100.187/103.837/108.207/146.396；r3 97.678/97.578/98.868/99.947/102.977/106.647/133.677；
+    r5 98.000/98.017/99.137/100.287/103.427/106.497/144.206 → **3 轮均值 avg 97.894**，p50 98.017 / p90 99.107 /
+    p99 100.187 / p99.9 103.427 / p99.99 106.647
+- B2 staged 路线（`--staged --local-mem host`，6 轮；read 均 verify=ok wrap=0）：
+  * r6 seq：read 98.052；copy avg 1479.656（min 1135.558, p50 1510.645, p99 1562.586, max 2344.270）；total avg 1577.708
+    （min 1233.643, p50 1608.482, p90 1644.174, p99 1661.261, p99.9 2096.437, p99.99 2264.733, max 2441.977）；iters 38020
+  * r7 rand：read 98.072；copy 861.963；total 960.034（p99.99 1184.777, max 1902.585）；iters 62480
+  * r8 seq：read 97.832；copy 901.673；total 999.505（p99.99 1293.504, max 1415.440）；iters 60014
+  * r9 rand：read 97.870；copy 457.206（min 188.905, p50 458.647, p99 661.042, max 1269.275）；total 555.076
+    （min 287.372, p50 556.314, p90 694.570, p99 759.508, p99.9 831.596, p99.99 887.165, max 1367.982）；iters 108054
+  * r10 seq：read 97.902；copy 832.964；total 930.866（p99.99 1168.237, max 1421.082）；iters 64438
+  * r11 rand：read 97.592；copy 472.862；total 570.454（p99.99 916.334, max 1233.879）；iters 105140
+  → **read 稳定 97.59~98.07µs（与 host 路线一致）；copy avg 457.2~1479.7µs（seq 3 轮均值 1071.4 / rand 597.3；
+    6 轮中位 847.5）；total avg 555.1~1577.7µs（seq 均值 1169.4 / rand 均值 695.2；6 轮中位 945.5）**；
+  staged_copy 轮间波动大（与 iters 反向），原因未验证。
+- C 收尾：node3 无残留、18650 未 LISTEN、内存回收（available 2209 GiB；node1 free 554.9GiB）；/tmp/p355_srv_all.log 保留；
+  node3 dmesg 计数 5 = 4 条开机历史 + 1 条 Call trace（OOM 那次），正式 12 轮无新增；node5 无残留、直通态、无新 WARN。
+- D 判读：NDR 4MB 1/1 三路线：
+  * HBM 直连（P3-48，N=134,200）：seq 85.635 / rand 85.969µs
+  * host 目的（P3-55，N=125,000）：seq 97.890 / rand 97.894µs（比 HBM 直连 +~12µs / +14%，原因未单独验证）
+  * staged（P3-55）：read ≈97.6~98.1µs + copy 457~1480µs（H2D aclrtMemcpy 4MB，波动大）→ total 555~1578µs
+  * 口径差异：N 134,200→125,000（524.2→488.3GiB）因 node3 内存压力（按 #170 补充），其余同 P3-48。

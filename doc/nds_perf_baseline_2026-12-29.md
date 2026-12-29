@@ -6,7 +6,10 @@
 
 ## 0. 一句话结论
 
-- **NDR（裸 URMA，4MB 1/1）**：seq avg **85.635µs** / rand avg **85.969µs**（p99.99 92.8 / 93.3µs）≈ 400G 线速 98%（4MiB/50GB/s=83.9µs 传输下限 + ~1.7µs）。
+- **NDR（裸 URMA，4MB 1/1）**：
+  - HBM 直连（P3-48）：seq avg **85.635µs** / rand avg **85.969µs**（p99.99 92.8 / 93.3µs）≈ 400G 线速 98%；
+  - host 目的（P3-55）：seq **97.890** / rand **97.894µs**（比 HBM 直连 +~12µs/+14%）；
+  - staged（P3-55）：读 97.6~98.1µs + aclrtMemcpy H2D 4MB copy 457~1480µs（波动大）→ total 555~1578µs。
 - **NDS（裸 SPDK，4MB 1/1）**：avg **1168.6µs**，其中单盘 SSD 裸读就 **912.6µs**，软件+线仅 **+256µs（+28%）**；8MB 同理 1324.9 → 1687（+362µs）。
 - **与 GDR 旧“裸 SPDK 4MB 213/168.7µs”不可直比**：168.7µs≈24.8GB/s 只能是 5 盘 RAID0+strip128 口径（HANDOVER E3-BO）；我们 node3 是单盘 `/dev/nvme0n1`。
 - **NDS 小/中 IO（4KB~128KB）软件开销几乎固定 ~+68~80µs**（P3-54 同配置：4KB 90.290 / 64KB 89.188 / 128KB 103.426µs；target 内 22/28/39µs，client−target ~61~68µs）。
@@ -74,6 +77,16 @@ wrap_count=5/轮；verify=ok（preflight+首末抽样，不计入计时）。
 
 逐轮极值参考：3 轮 seq avg 85.622/85.640/85.642；rand avg 85.807/85.792/86.309；max ≤333µs（seq r2）、≤116µs（rand）。
 **≈400G 线速 98%**（4MiB/85.6µs≈49GB/s）。
+
+### 3.3 NDR 4MB 1/1 三条本地目的路线对照（P3-48 / P3-55；GDR 3 轮均值/中位数口径；µs）
+
+| 路线 | 口径/数据源 | seq avg（P50/P99/P99.9/P99.99） | rand avg（P50/P99/P99.9/P99.99） | 备注 |
+|---|---|---|---|---|
+| HBM 直连（peer-memory） | P3-48：私有 anon，N=134,200（524.2GiB），N1，3 轮×60s | **85.635**（85.627/85.958/87.047/92.808） | **85.969**（85.797/86.188/87.128/93.297） | 400G 线速 98% |
+| host DRAM 目的 | P3-55：同上但 `--local-mem host`，N=125,000（488.3GiB），3 轮×60s，wrap 4 | **97.890**（97.908/100.147/103.637/107.407） | **97.894**（98.017/100.187/103.427/106.647） | 比 HBM 直连 +~12µs（+14%），原因未单独验证 |
+| staged（读入 host → H2D 到 HBM） | P3-55：`--staged --local-mem host`，N=125,000，6 轮（seq 3 + rand 3）×60s | read 97.59~98.07（稳定）；copy avg 457.2~1479.7（seq 均值 1071.4 / rand 597.3）；total avg 555.1~1577.7（seq 均值 1169.4 / rand 695.2） | 同左 | `aclrtMemcpy` 4MB H2D 轮间波动大（与 iters 反向），原因未验证；p99.99 total 887~2265 |
+
+口径说明：P3-55 因 node3 他人进程（mooncake_client ≈130GiB）占内存，node1 free 520.5GiB < 524.2GiB 数据集而 OOM，按 #170 补充把 N 缩为 125,000（488.3GiB），仍 `--membind=1` 全落 node1（numa_maps/move_pages 证实）；其余同 P3-48。
 
 **124µs 偏差的归因（P3-46/47）**：
 | 组别 | avg（µs） | 说明 |
@@ -202,6 +215,8 @@ client avg 108.732 / p50 99.200 / p99.99 803.840 / max 1056.210。
 5. **node3 dmesg 他人的 URMA import-jetty 失败行**（12 条，19:24 与 19:31，`Failed to import jetty ex.`，含 udmac0d1e2/udmac1d1e2 eid_idx:1 jetty_id:2；target 日志 0 错，停 target 后仍出现）→ 非本侧进程，未验证，仅记录。
 6. **node5 周期性 UB port6 link down + mami RAS 日志**（何时起：早于 86526s；未影响时延）→ 未验证，仅记录。
 7. GDR 同层裸 GPU peermem 数字未取得（见 §5）。
+8. NDR 4MB host 目的比 HBM 直连 +~12µs（+14%）原因未验证；staged 的 `aclrtMemcpy` 4MB H2D copy 轮间波动大（457~1480µs）原因未验证；NDR 8MB 未测。
+9. NDS 随机读（urma_perf shuffle LBA）、client−target ~61~68µs（小 IO）拆解，均待定优先级。
 
 ## 8. 批次与提交索引
 | 批次 | 内容 | 提交（spdk-urma `nds_v2`） |
@@ -211,3 +226,4 @@ client avg 108.732 / p50 99.200 / p99.99 803.840 / max 1056.210。
 | P3-35~P3-37 | NDR 探针打通 + npu_bridge 2MB/16MB HAL 大页 | 7fb890036 等 |
 | P3-45/46/47/48 | NDR 4MB 1/1 GDR 口径定稿（私有 anon、shuffle_seed、3 轮） | f6ab4a3ce / 99ecb34a3 / 7ea6856f5 / db1541793 |
 | P3-49/50/51/52/53/54 | NDS 4MB/8MB 打通（max_io_size + iobuf 8MiB）+ 拆解 + 裸盘本底 + 小/中 IO 同配置对照 | af9b07745 / aa35375ce / 271233f9c / eebc63ee5 / ba904a75a / e7ece487a |
+| P3-55 | NDR 4MB 1/1 host 目的 + staged 两条路线 | b192fa696 后回执 |
