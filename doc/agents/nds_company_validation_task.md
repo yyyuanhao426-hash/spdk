@@ -13123,3 +13123,79 @@ fill/注册耗时、页面落点、verify 抽样；是否改动了探针（给�
   * host 目的（P3-55，N=125,000）：seq 97.890 / rand 97.894µs（比 HBM 直连 +~12µs / +14%，原因未单独验证）
   * staged（P3-55）：read ≈97.6~98.1µs + copy 457~1480µs（H2D aclrtMemcpy 4MB，波动大）→ total 555~1578µs
   * 口径差异：N 134,200→125,000（524.2→488.3GiB）因 node3 内存压力（按 #170 补充），其余同 P3-48。
+
+### 指令 2026-12-29 #171：批次 P3-56（Mooncake NPU 适配 phase 1：应用 npu-adapt 补丁、编译 `USE_UB+USE_ASCEND` 版、跑通 a 场景 4MB 1/1 直读冒烟）
+
+**背景**：`doc/mooncake_npu_feasibility_2026-12-29.md` 评估完成；phase 1（a 场景：远端内存 → NPU HBM 直读）代码已写好，
+补丁在 `doc/agents/patches/mooncake-npu/0001-feat-npu-Ascend-NPU-support-for-UB-gdr-peermem-path-.patch`
+（基于 Mooncake `origin/nof-urma-v2-bench-merge` 提交 `523256d`；改 4 文件：`ub_allocator.cpp`、`ub_transport.cpp`、
+`stress_cluster_bench.cpp`、`stress_bench_validation.h`）。本批目标：**先把 Mooncake 在 node5 编起来、把补丁打上、
+跑通 a 场景 1 格（4MB、1/1、顺序）**；这是 Mooncake 首次上我们的 node5，构建/环境问题预计较多，遇阻如实带回、
+不要改代码/装系统包/改系统配置（需额外权限或装包先上报）。
+
+**A. 取源码 + 打补丁（node5；GitHub 不可达则经 node3 中转或已有 mirror）**
+```bash
+git clone https://github.com/LeeJace993/Mooncake.git ~/mooncake-npu
+cd ~/mooncake-npu
+git checkout 523256d        # origin/nof-urma-v2-bench-merge
+git submodule update --init --recursive   # yalantinglibs 等；若 ghost-pin 失败按 Mooncake 文档处理并记录
+# 把 spdk-urma/doc/agents/patches/mooncake-npu/0001-*.patch 传到 node5（去后缀 scp → mv 恢复）
+git apply --check <patch> && git apply <patch> && echo PATCH_OK
+```
+记录：Mooncake commit、patch 应用后 `git diff --stat`、submodule 状态。
+
+**B. 环境盘点 + 编译（node5）**
+1) 记录：`source /etc/profile.d/ascend_cann.sh` 后 `ASCEND_HOME_PATH`/`ASCEND_PATH`、`ls /usr/local/Ascend`、
+   找 `acl/acl_rt.h` 与 `libascendcl.so` 的实际路径、找含 `is_gpu_seg` 的 `urma_api.h` 所在 UMDK 树（`grep -rn is_gpu_seg`）
+   与对应 `liburma.so`（记录路径/md5；node5 上若无 UMDK 头文件树，从 node3 或 spdk-urma 依赖里取，记录来源）。
+2) cmake（a 场景不需要 NoF / CUDA；**不要开 USE_NOF_GPU_DIRECT/USE_CUDA**）：
+```bash
+cd ~/mooncake-npu
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_UB=ON -DUSE_ASCEND=ON -DUSE_CUDA=OFF \
+  -DUSE_NOF=OFF -DUSE_NOF_URMA=OFF -DUSE_NOF_GPU_DIRECT=OFF \
+  -DUMDK_ROOT=<含 urma_api.h 的 UMDK 树>
+```
+- 确认 cmake 日志出现 `URMA headers expose urma_seg_cfg_t::is_gpu_seg; gdr-peermem enabled`（没有 → UMDK_ROOT 不对，
+  记录并回报）；记录 cmake 全部关键输出（USE_ASCEND/USE_UB、ASCEND_INCLUDE_DIR/ASCEND_LIB_DIR、MPI/HCCL 探测等）。
+- `cmake --build build --target stress_cluster_bench mooncake_master -j$(nproc)`（两个都编：node3 要 master；
+  若只需先验证 node5 可只编 stress_cluster_bench，记录）。
+- 若失败（常见嫌疑：`ascend_transport` 依赖 HCCL/MPI::MPI、yalantinglibs submodule、acl 头路径、
+  `USE_ASCEND` 的 `ascendcl/hccl` 链接、`USE_UB` 的 `liburma`），**原文带回完整报错（含 cmake 日志末 60 行/编译命令）**，
+  不要自行改源码或装系统包；把卡点列清楚等 dev 处理。
+3) 记录产出二进制路径/md5、`ldd` 中 ascendcl/liburma 指向、`--help` 里 `--gpu_mode` 是否含 npu-peermem（或 gdr-peermem）。
+
+**C. a 场景冒烟（编译通过后；按 GDR 文档 `docs/yin/mooncake_nof_deployment.md` 阶段 5/7/8 与
+`docs/yin/Deployment/mooncake_deployment_gdr.md` §5 的 a 场景流程，替换为我们的 node3<->node5）**
+- node3（141.61.84.149）：起 metadata + `mooncake_master`（`--port 50051 --metrics_port 9003`）+ memory provider
+  （`--global_segment_size 4GB --protocol ub`，设备 `udmac0d1e2`）；若 node3 无 Mooncake 构建，把 node5 编出的
+  `mooncake_master` 拷过去（或 node3 也按 B 编译，二选一，记录）；node3 运行期需要含 `is_gpu_seg` 的 `liburma.so`
+  （`LD_LIBRARY_PATH` 指向）与 `MC_EID_INDEX=6`、`MC_UB_DEVICE_NAME`/`--device_name=udmac0d1e2`（按 config/env 实际名）。
+- node3 预填：用 bench 写 100~1000 keys 进 memory segment（`--value_size=4194304 --batch_size=1 --num_threads=1`，
+  按 GDR a 场景 prefill 方式；记录**实际命令行**）。
+- node5 读端（reader）：
+```bash
+export LD_LIBRARY_PATH=<UMDK lib>:$LD_LIBRARY_PATH
+export MC_EID_INDEX=6
+export MC_UB_GPU_MODE=gdr-peermem   # 或 --gpu_mode=npu-peermem
+source /etc/profile.d/ascend_cann.sh
+./build/mooncake-store/benchmarks/stress_cluster_bench \
+  --scenario=segment_read --role=reader \
+  --local_hostname=<node5 ip> \
+  --metadata_server=http://141.61.84.149:8080/metadata \
+  --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 \
+  --gpu_mode=npu-peermem --gpu_device=0 \
+  --value_size=4194304 --batch_size=1 --num_threads=1 \
+  --num_keys=<与 prefill 一致> --warmup_keys=45 --verify=true \
+  --duration=10 --statis_interval=1
+```
+（若参数名/环境名与实际 bench 不符，按 `--help`/源码修正并记录实际值；`--gpu_mode` 别名 npu-peermem 会归一化成
+ gdr-peermem，日志里显示 gdr-peermem 属预期。）
+- **判据**：reader 日志出现 `UbTransport GPU mode: gdr-peermem`、`registerLocalMemory ... is_gpu_seg=1`（或
+  `[ub_gdr] registering GPU region` / `direct transfer gpu_va=`）；`verify` 通过；node5 dmesg 出现
+  `npu_bridge` / `GPU P2P pin + SG build OK`（peer-memory 生效）且无 WARN/Oops；带回完整本次运行输出
+  （avg/p50/p99 等）与耗时。若失败：带回完整日志、dmesg、`--help` 相关行，不要反复试错。
+
+**D. 收尾**：停 master/provider/reader 等残留进程；node3/node5 不留残留进程；记录所有新增路径/二进制 md5/构建产物位置；
+注明「批次 P3-56 完毕」（若编译卡住，同样按此标记并带回卡点）。

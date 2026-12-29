@@ -1,0 +1,433 @@
+From 2e62d18cb8e40ba47c3804e11938047f8c62dfae Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Tue, 29 Dec 2026 20:58:04 +0800
+Subject: [PATCH] feat(npu): Ascend NPU support for UB gdr-peermem path (phase
+ 1: scenario a)
+
+---
+ .../benchmarks/stress_bench_validation.h      |  8 +-
+ .../benchmarks/stress_cluster_bench.cpp       | 85 ++++++++++++++++---
+ .../kunpeng_transport/ub_allocator.cpp        | 75 +++++++++++++++-
+ .../kunpeng_transport/ub_transport.cpp        | 35 ++++++--
+ 4 files changed, 179 insertions(+), 24 deletions(-)
+
+diff --git a/mooncake-store/benchmarks/stress_bench_validation.h b/mooncake-store/benchmarks/stress_bench_validation.h
+index cd550a0..0674b83 100644
+--- a/mooncake-store/benchmarks/stress_bench_validation.h
++++ b/mooncake-store/benchmarks/stress_bench_validation.h
+@@ -17,6 +17,7 @@ struct GpuPathOptions {
+     bool nof_replicas = false;
+     bool require_direct = false;
+     bool cuda_build = false;
++    bool npu_build = false;
+     bool ub_build = false;
+     bool nof_gpu_build = false;
+     bool nof_gpu_available = false;
+@@ -28,8 +29,9 @@ inline std::string ValidateGpuPath(const GpuPathOptions& options) {
+         return options.require_direct ? "--require_gpu_direct needs a GPU buffer"
+                                       : "";
+     }
+-    if (!options.cuda_build || !options.ub_build) {
+-        return "GPU buffers require USE_CUDA=ON and USE_UB=ON";
++    if ((!options.cuda_build && !options.npu_build) || !options.ub_build) {
++        return "GPU/NPU buffers require USE_CUDA=ON or USE_ASCEND=ON, and "
++               "USE_UB=ON";
+     }
+     if (options.memory_replicas && options.mode == "gdr-peermem" &&
+         options.protocol != "ub") {
+@@ -42,7 +44,7 @@ inline std::string ValidateGpuPath(const GpuPathOptions& options) {
+     if (options.nof_replicas &&
+         (!options.nof_gpu_build || !options.nof_gpu_available)) {
+         return "NoF GPU buffers require USE_NOF_URMA=ON, "
+-               "USE_NOF_GPU_DIRECT=ON and an available CUDA device";
++               "USE_NOF_GPU_DIRECT=ON and an available accelerator device";
+     }
+     return "";
+ }
+diff --git a/mooncake-store/benchmarks/stress_cluster_bench.cpp b/mooncake-store/benchmarks/stress_cluster_bench.cpp
+index 42b27e3..53a9d29 100644
+--- a/mooncake-store/benchmarks/stress_cluster_bench.cpp
++++ b/mooncake-store/benchmarks/stress_cluster_bench.cpp
+@@ -27,6 +27,9 @@
+ #include "gflags/gflags.h"
+ #include "glog/logging.h"
+ #include "cuda_alike.h"
++#if defined(USE_ASCEND)
++#include <acl/acl_rt.h>
++#endif
+ #include "device/accelerator_registry.h"
+ #include "master_client.h"
+ #include "mooncake_logging.h"
+@@ -381,10 +384,11 @@ DEFINE_uint64(shuffle_seed, 0,
+               "(0 = disabled)");
+ 
+ DEFINE_string(gpu_mode, "",
+-              "GPU link mode: gdr-peermem | staging. Empty/host = CPU buffer. "
+-              "Supported for both roles: reader gets into the GPU buffer; "
++              "GPU/NPU link mode: gdr-peermem | staging "
++              "(aliases: npu-peermem | npu-staging). Empty/host = CPU buffer. "
++              "Supported for both roles: reader gets into the device buffer; "
+               "writer (and segment_write/remove prefill) puts from it "
+-              "(GPU-source writes).");
++              "(device-source writes).");
+ DEFINE_int32(gpu_device, 0,
+              "GPU device index for gpu_mode (gdr-peermem/staging). Default 0. "
+              "Ignored when gpu_mode is empty/host.");
+@@ -403,6 +407,13 @@ struct GpuRuntimeConfig {
+ static GpuRuntimeConfig ResolveGpuConfig() {
+     GpuRuntimeConfig cfg;
+     cfg.mode = FLAGS_gpu_mode.empty() ? "host" : FLAGS_gpu_mode;
++    // Ascend NPU aliases: both map onto the same is_gpu_seg=1 direct path /
++    // host-staging path as the CUDA modes.
++    if (cfg.mode == "npu-peermem") {
++        cfg.mode = "gdr-peermem";
++    } else if (cfg.mode == "npu-staging") {
++        cfg.mode = "staging";
++    }
+     if (cfg.mode == "gdr-direct" || cfg.mode == "proxy") {
+         LOG(FATAL) << "gpu_mode=" << cfg.mode
+                    << " is not yet implemented (reserved for future GDR types)";
+@@ -429,8 +440,21 @@ static void ValidateGpuDevice(const GpuRuntimeConfig& cfg) {
+     if (cudaSetDevice(FLAGS_gpu_device) != cudaSuccess) {
+         LOG(FATAL) << "cudaSetDevice(" << FLAGS_gpu_device << ") failed";
+     }
++#elif defined(USE_ASCEND)
++    uint32_t count = 0;
++    if (aclrtGetDeviceCount(&count) != ACL_SUCCESS || count == 0) {
++        LOG(FATAL) << "gpu_mode requires an Ascend NPU device, none available";
++    }
++    if (FLAGS_gpu_device < 0 ||
++        static_cast<uint32_t>(FLAGS_gpu_device) >= count) {
++        LOG(FATAL) << "gpu_device=" << FLAGS_gpu_device
++                   << " out of range [0," << count << ")";
++    }
++    if (aclrtSetDevice(FLAGS_gpu_device) != ACL_SUCCESS) {
++        LOG(FATAL) << "aclrtSetDevice(" << FLAGS_gpu_device << ") failed";
++    }
+ #else
+-    LOG(FATAL) << "gpu_mode requires a USE_CUDA build";
++    LOG(FATAL) << "gpu_mode requires a USE_CUDA or USE_ASCEND build";
+ #endif
+ }
+ 
+@@ -761,7 +785,7 @@ class StressBenchmark {
+ 
+         buffer_size_ = FLAGS_batch_size * FLAGS_value_size;
+         if (gpu_config_.use_gpu_buffer) {
+-#if defined(USE_CUDA) && defined(USE_UB)
++#if (defined(USE_CUDA) || defined(USE_ASCEND)) && defined(USE_UB)
+             size_t gpu_alloc_size = buffer_size_;
+             if (gpu_config_.mode == "gdr-peermem") {
+                 gpu_alloc_size = (1 + FLAGS_num_threads) * buffer_size_;
+@@ -770,18 +794,18 @@ class StressBenchmark {
+                 mooncake::ub_allocate_gpu_hbm(gpu_alloc_size,
+                                               FLAGS_gpu_device));
+             if (!buffer_) {
+-                LOG(ERROR) << "Failed to allocate GPU buffer of "
++                LOG(ERROR) << "Failed to allocate device buffer of "
+                            << gpu_alloc_size << " bytes";
+                 return -1;
+             }
+             buffer_is_gpu_ = true;
+-            VLOG(1) << "[bench] GPU buffer allocated mode="
++            VLOG(1) << "[bench] device buffer allocated mode="
+                     << gpu_config_.mode << " device=" << FLAGS_gpu_device
+                     << " addr=" << buffer_ << " alloc_size=" << gpu_alloc_size
+                     << " buf_size=" << buffer_size_
+                     << " is_gpu=" << buffer_is_gpu_;
+ #else
+-            LOG(FATAL) << "gpu_mode requires USE_CUDA and USE_UB build";
++            LOG(FATAL) << "gpu_mode requires USE_CUDA/USE_ASCEND and USE_UB build";
+ #endif
+         } else {
+             buffer_ = reinterpret_cast<char*>(numa_alloc_local(buffer_size_));
+@@ -2227,6 +2251,17 @@ class StressBenchmark {
+                         << " dst=" << destination;
+             }
+         }
++#elif defined(USE_ASCEND)
++        if (buffer_is_gpu_) {
++            const aclError err =
++                aclrtMemcpy(destination, FLAGS_value_size, shadow.data(),
++                            FLAGS_value_size, ACL_MEMCPY_HOST_TO_DEVICE);
++            if (err != ACL_SUCCESS) {
++                LOG(ERROR) << "FillBuffer H2D (ACL) copy failed: aclError "
++                           << static_cast<int>(err);
++                std::exit(EXIT_FAILURE);
++            }
++        }
+ #endif
+     }
+ 
+@@ -2250,6 +2285,19 @@ class StressBenchmark {
+             }
+             compare_data = shadow.data();
+         }
++#elif defined(USE_ASCEND)
++        if (buffer_is_gpu_) {
++            shadow.resize(size);
++            const aclError err =
++                aclrtMemcpy(shadow.data(), size, data, size,
++                            ACL_MEMCPY_DEVICE_TO_HOST);
++            if (err != ACL_SUCCESS) {
++                LOG(ERROR) << "CheckBuffer D2H (ACL) copy failed: aclError "
++                           << static_cast<int>(err);
++                std::exit(EXIT_FAILURE);
++            }
++            compare_data = shadow.data();
++        }
+ #endif
+         return mooncake::bench::CheckPattern(compare_data, size, FLAGS_value_size,
+                                              seed);
+@@ -2997,7 +3045,7 @@ class StressBenchmark {
+             thread_buffers_[t].numa_node = node;
+             thread_buffers_[t].is_gpu = gpu_config_.use_gpu_buffer;
+             if (gpu_config_.use_gpu_buffer) {
+-#if defined(USE_CUDA) && defined(USE_UB)
++#if (defined(USE_CUDA) || defined(USE_ASCEND)) && defined(USE_UB)
+                 if (gpu_config_.mode == "gdr-peermem") {
+                     thread_buffers_[t].ptr = buffer_ + (1 + t) * per_buf_size;
+                 } else {
+@@ -3006,12 +3054,12 @@ class StressBenchmark {
+                                                       FLAGS_gpu_device));
+                 }
+                 if (!thread_buffers_[t].ptr) {
+-                    LOG(ERROR) << "Failed to allocate GPU buffer for thread "
++                    LOG(ERROR) << "Failed to allocate device buffer for thread "
+                                << t << " size=" << per_buf_size;
+                     return -1;
+                 }
+ #else
+-                LOG(FATAL) << "gpu_mode requires USE_CUDA and USE_UB build";
++                LOG(FATAL) << "gpu_mode requires USE_CUDA/USE_ASCEND and USE_UB build";
+ #endif
+             } else {
+                 thread_buffers_[t].ptr = reinterpret_cast<char*>(
+@@ -3163,6 +3211,11 @@ int main(int argc, char* argv[]) {
+ #else
+         build_flags += " USE_CUDA=OFF";
+ #endif
++#if defined(USE_ASCEND)
++        build_flags += " USE_ASCEND=ON";
++#else
++        build_flags += " USE_ASCEND=OFF";
++#endif
+ #if defined(USE_UB)
+         build_flags += " USE_UB=ON";
+ #else
+@@ -3232,6 +3285,9 @@ int main(int argc, char* argv[]) {
+ #if defined(USE_CUDA)
+     path.cuda_build = true;
+ #endif
++#if defined(USE_ASCEND)
++    path.npu_build = true;
++#endif
+ #if defined(USE_UB)
+     path.ub_build = true;
+ #endif
+@@ -3287,8 +3343,13 @@ int main(int argc, char* argv[]) {
+     LOG(INFO) << "Requested memory path: " << FLAGS_protocol << "/"
+               << gpu_config.mode;
+     if (FLAGS_nof_replica_num > 0) {
++#if defined(USE_ASCEND)
++        const char* device_domain_label = "urma/npu-domain";
++#else
++        const char* device_domain_label = "urma/cuda-domain";
++#endif
+         LOG(INFO) << "Requested NoF path: "
+-                  << (gpu_config.use_gpu_buffer ? "urma/cuda-domain" : "host");
++                  << (gpu_config.use_gpu_buffer ? device_domain_label : "host");
+     }
+ 
+     if (FLAGS_replica_num == 0 && FLAGS_nof_replica_num == 0) {
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
+index 1a90e48..9b08cbe 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
+@@ -9,6 +9,9 @@
+ #include <numa.h>
+ 
+ #include "cuda_alike.h"
++#if defined(USE_ASCEND)
++#include <acl/acl_rt.h>
++#endif
+ #include "ub_allocator.h"
+ 
+ namespace mooncake {
+@@ -19,7 +22,7 @@ struct UbStoreMemRange {
+ std::mutex g_ub_store_mem_mutex;
+ std::vector<UbStoreMemRange> g_ub_store_mem_ranges;
+ 
+-#if defined(USE_CUDA)
++#if defined(USE_CUDA) || defined(USE_ASCEND)
+ std::mutex g_ub_gpu_hbm_mutex;
+ std::unordered_map<void*, int> g_ub_gpu_hbm_devices;
+ #endif
+@@ -148,9 +151,45 @@ void* ub_allocate_gpu_hbm(size_t total_size, int device_id) {
+             << " (requested " << total_size << "), device " << device_id
+             << ", addr " << ptr;
+     return ptr;
++#elif defined(USE_ASCEND)
++    // Ascend NPU: aclrtMalloc returns 64KB-aligned device VA; pad the size to
++    // 64KB so urma_register_seg(is_gpu_seg=1) always satisfies the NPU P2P
++    // bridge page granularity, matching the CUDA branch above.
++    constexpr size_t kGpuHbmAlign = 64 * 1024;
++    if (total_size > std::numeric_limits<size_t>::max() - (kGpuHbmAlign - 1)) {
++        LOG(ERROR) << "UB GPU HBM: allocation size overflow";
++        return nullptr;
++    }
++    const size_t alloc_size =
++        (total_size + kGpuHbmAlign - 1) & ~(kGpuHbmAlign - 1);
++    int32_t old_device = -1;
++    const bool had_old_device = (aclrtGetDevice(&old_device) == ACL_SUCCESS);
++    if (aclrtSetDevice(device_id) != ACL_SUCCESS) {
++        LOG(ERROR) << "UB GPU HBM: failed to set NPU device " << device_id;
++        return nullptr;
++    }
++    void* ptr = nullptr;
++    // ACL_MEM_MALLOC_HUGE_FIRST: prefer huge pages (same as our URMA/NPU tests).
++    aclError acl_ret =
++        aclrtMalloc(&ptr, alloc_size, ACL_MEM_MALLOC_HUGE_FIRST);
++    if (had_old_device && old_device != device_id) {
++        (void)aclrtSetDevice(old_device);
++    }
++    if (acl_ret != ACL_SUCCESS || ptr == nullptr) {
++        LOG(ERROR) << "UB GPU HBM: aclrtMalloc failed for size " << alloc_size
++                   << ", aclError=" << static_cast<int>(acl_ret);
++        return nullptr;
++    }
++    {
++        std::lock_guard<std::mutex> gdr_lock(g_ub_gpu_hbm_mutex);
++        g_ub_gpu_hbm_devices[ptr] = device_id;
++    }
++    VLOG(1) << "UB NPU HBM: allocated size " << alloc_size << " (requested "
++            << total_size << "), device " << device_id << ", addr " << ptr;
++    return ptr;
+ #else
+     (void)device_id;
+-    LOG(ERROR) << "UB GPU HBM allocation requires USE_CUDA build";
++    LOG(ERROR) << "UB GPU HBM allocation requires USE_CUDA or USE_ASCEND build";
+     return nullptr;
+ #endif
+ }
+@@ -188,15 +227,43 @@ void ub_free_gpu_hbm(void* ptr) {
+     g_ub_gpu_hbm_devices.erase(it);
+     gdr_lock.unlock();
+     VLOG(1) << "UB GPU HBM: freed bytes at " << ptr;
++#elif defined(USE_ASCEND)
++    std::unique_lock<std::mutex> gdr_lock(g_ub_gpu_hbm_mutex);
++    auto it = g_ub_gpu_hbm_devices.find(ptr);
++    if (it == g_ub_gpu_hbm_devices.end()) {
++        LOG(ERROR) << "UB NPU HBM: pointer " << ptr
++                   << " not found in NPU HBM allocation table";
++        return;
++    }
++    const int device_id = it->second;
++    int32_t old_device = -1;
++    const bool had_old_device = (aclrtGetDevice(&old_device) == ACL_SUCCESS);
++    if (aclrtSetDevice(device_id) != ACL_SUCCESS) {
++        LOG(ERROR) << "UB NPU HBM: failed to set device " << device_id
++                   << " for free";
++        return;
++    }
++    const aclError acl_ret = aclrtFree(ptr);
++    if (had_old_device && old_device != device_id) {
++        (void)aclrtSetDevice(old_device);
++    }
++    if (acl_ret != ACL_SUCCESS) {
++        LOG(ERROR) << "UB NPU HBM: aclrtFree failed for " << ptr
++                   << ", aclError=" << static_cast<int>(acl_ret);
++        return;
++    }
++    g_ub_gpu_hbm_devices.erase(it);
++    gdr_lock.unlock();
++    VLOG(1) << "UB NPU HBM: freed memory at " << ptr;
+ #else
+     (void)ptr;
+-    LOG(ERROR) << "UB GPU HBM free requires USE_CUDA build";
++    LOG(ERROR) << "UB GPU HBM free requires USE_CUDA or USE_ASCEND build";
+ #endif
+ }
+ 
+ bool ub_is_gpu_hbm(void* ptr) {
+     if (!ptr) return false;
+-#if defined(USE_CUDA)
++#if defined(USE_CUDA) || defined(USE_ASCEND)
+     std::lock_guard<std::mutex> gdr_lock(g_ub_gpu_hbm_mutex);
+     return g_ub_gpu_hbm_devices.find(ptr) != g_ub_gpu_hbm_devices.end();
+ #else
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+index dfaf756..2bfaa5d 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+@@ -22,6 +22,9 @@
+ #include <utility>
+ #include "config.h"
+ #include "cuda_alike.h"
++#if defined(USE_ASCEND)
++#include <acl/acl_rt.h>
++#endif
+ #include "memory_location.h"
+ #include <cassert>
+ #include "ub_allocator.h"
+@@ -103,9 +106,12 @@ UbTransport::UbGpuMode UbTransport::gpuMode() const {
+             std::string mode(env);
+             if (mode == "host") {
+                 gpu_mode_ = UbGpuMode::kHost;
+-            } else if (mode == "staging") {
++            } else if (mode == "staging" || mode == "npu-staging") {
+                 gpu_mode_ = UbGpuMode::kStaging;
+-            } else if (mode == "gdr-peermem") {
++            } else if (mode == "gdr-peermem" || mode == "npu-peermem") {
++                // npu-peermem is an alias of gdr-peermem: both register the
++                // device segment with is_gpu_seg=1; the kernel side (udma +
++                // vendor P2P bridge) decides whether it is NVIDIA or NPU.
+                 gpu_mode_ = UbGpuMode::kGdrPeermem;
+             } else {
+                 LOG(WARNING) << "Unknown MC_UB_GPU_MODE=\"" << mode
+@@ -142,7 +148,20 @@ const char* UbTransport::gpuModeName() const {
+ 
+ bool UbTransport::isDevicePointer(const void* ptr) const {
+     if (!ptr) return false;
+-#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
++#if defined(USE_ASCEND)
++    // Fast path: buffers allocated through ub_allocate_gpu_hbm() (ACL).
++    if (ub_is_gpu_hbm(const_cast<void*>(ptr))) {
++        return true;
++    }
++    // Generic path: aclrtPointerGetAttributes, mirroring
++    // AscendAcceleratorDevice::QueryPointer in mooncake-store.
++    aclrtPtrAttributes attributes{};
++    if (aclrtPointerGetAttributes(const_cast<void*>(ptr), &attributes) !=
++        ACL_SUCCESS) {
++        return false;
++    }
++    return attributes.location.type == ACL_MEM_LOCATION_TYPE_DEVICE;
++#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+     defined(USE_COREX)
+     cudaPointerAttributes attributes;
+@@ -207,7 +226,10 @@ int UbTransport::unregisterLogicalDeviceRegion(void* addr) {
+ 
+ bool UbTransport::copyDeviceToHost(void* dst, const void* src,
+                                    size_t size) const {
+-#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
++#if defined(USE_ASCEND)
++    return aclrtMemcpy(dst, size, src, size, ACL_MEMCPY_DEVICE_TO_HOST) ==
++           ACL_SUCCESS;
++#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+     defined(USE_COREX)
+     return cudaMemcpy(dst, src, size, cudaMemcpyDeviceToHost) == cudaSuccess;
+@@ -221,7 +243,10 @@ bool UbTransport::copyDeviceToHost(void* dst, const void* src,
+ 
+ bool UbTransport::copyHostToDevice(void* dst, const void* src,
+                                    size_t size) const {
+-#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
++#if defined(USE_ASCEND)
++    return aclrtMemcpy(dst, size, src, size, ACL_MEMCPY_HOST_TO_DEVICE) ==
++           ACL_SUCCESS;
++#elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+     defined(USE_COREX)
+     return cudaMemcpy(dst, src, size, cudaMemcpyHostToDevice) == cudaSuccess;
