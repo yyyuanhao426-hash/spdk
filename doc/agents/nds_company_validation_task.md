@@ -12481,3 +12481,53 @@ avg/P50/P90/P99/P99.9/P99.99）来评估 NDR。当前 p336 探针只支持 `--si
   60s 内允许回绕 1 次；带回时写明实际 N、卷大小、60s 内回绕次数；
 - 若 `N×4MB` 仍超 node3 可用内存/注册失败：按同公式缩至 T=15s 或 10s（`N=ceil(qps×T×1.15)`，60s 内允许回绕相应次数）并如实注明；
 - 其余（key 模型、shuffle 算法、字段、verify 不进计时等）同 #160 补充 2。
+
+### 回执导入 2026-12-29 #P345（批次 P3-45：探针扩 4MB + 64MB 缓冲 seq/rand——NDR 4MB 1/1 avg 85.6µs ≈49GB/s，p99.99 92.6~94.7µs、无长尾；注：本批执行的仍是补充1 的 64MB/16槽 随机版，不是补充2/3 的 shuffle_seed 版）
+
+**判定：**
+- A 探针：`scripts/p345_ndr_big_probe.c`（31737B，md5 409f732723a612ba463091579360aa9a）两端 md5 一致；
+  node3/node5 gcc rc=0（二进制 74208B）；扩展：`--size 4096|65536|4194304|8388608`、`--pattern seq|rand`（LCG 固定
+  种子 0x9e3779b97f4a7c15、slots=16）、`--buf-len` 64MB（client HBM ptr 64KB 对齐；server 64MB 2MB 对齐注册）、
+  计时只含 post→poll、verify 移出计时循环（preflight+iter_first+iter_last 3 次全 ok）、输出新增 p90。
+- B 结果（node3 DRAM → node5 HBM，`--op read --size 4194304 --local-mem hbm --buf-len 67108864`，1/1，iters=100000，verify ok；µs）：
+  * seq：avg 85.597 / min 85.257 / p50 85.588 / p90 85.697 / p99 85.927 / p99.9 87.188 / p99.99 94.747 / max 110.807（elapsed 8.573s）
+  * rand：avg 85.563 / min 85.187 / p50 85.558 / p90 85.668 / p99 85.907 / p99.9 87.117 / p99.99 92.647 / max 96.007（elapsed 8.570s）
+  * 短跑 4MB seq iters=3000 留证：avg 86.187 / p99.99 99.317 / max 99.317；
+  * 吞吐 ≈49.0 GB/s（≈400G 线速 98%）；4MB 单条 WR（1 SGE len=4MB）直接成功，无拆分。
+  * dmesg：`GPU P2P pin + SG build OK gpu_va=0x12004ce00000 mapped_size=0x4000000 entries=1024` +
+    phys_sg map begin/ok tid=1045 & 141（64KB 切块与 P3-37 一致）；host pin failed(-22) → retry as peer-memory 为既有正常路径。
+  * 口径说明：本批实际按 #160 补充 1（64MB 缓冲 16 槽、LCG rand）执行，**未实现补充 2/3 的 shuffle_seed + N keys 口径**。
+- C 收尾：无残留；node5 直通态保持；dmesg WARN/Oops 无新增（9 条为历史开机项）；观察到 node5 dmesg 有既有周期性
+  UB port6 link down + `[mami RAS] ... LQC_MUXPCS_RAS_INT`（批前即多次出现；本批内 100902/100930 两次，未影响
+  时延，原因未验证，记录待查）。
+- 判读：NDR 4MB 1/1 读 avg/p50 ≈85.6µs、p99.9 87.1~87.2、p99.99 92.6~94.7、max 96.0~110.8µs，无多毫秒长尾；
+  ≈49GB/s 接近 400G 线速（4MiB/50GB/s=83.9µs 传输下限 + ~1.7µs 固定开销）；seq 与 rand 基本一致。
+
+### 指令 2026-12-29 #161：批次 P3-46（P3-45 补做：按 #160 补充 2/3 的 GDR shuffle_seed 口径重测 4MB 1/1 顺序/随机读——N keys 放 node3 DRAM，30s 不回绕）
+
+**背景**：P3-45 实跑的是 #160 补充 1 的 64MB/16 槽 LCG rand 版本（结果可作先验：4MB avg 85.6µs、≈49GB/s、
+p99.99 ≤95µs）；用户要的是 GDR 同款 `shuffle_seed` 随机读 + N keys 数据集（30s 不回绕）。
+**node3/node5 只改用户态探针，不动驱动/模块。**
+
+**A. 探针扩展（在 p345_ndr_big_probe 基础上改；两端 md5 一致）**：
+- 新增 `--num-keys <N>`、`--shuffle-seed <u64>`：
+  * seed==0 → key 0..N-1 顺序；seed≠0 → `std::mt19937_64(seed)` 对 `[0..N-1]` 做一次 `std::shuffle`（GDR 同语义；
+    如 C 实现则自实现 mt19937_64 + Fisher-Yates 并说明）；
+  * 每笔读 key k → server 段 offset = k × 4MB（4MB 对齐、len=4MB）；1/1 单在途；
+- server（node3 DRAM）：分配并注册 `N × 4MB` 连续段（4MB 对齐、触碰/填充后整段 `register_seg`；记录分配/注册耗时、
+  N、卷大小、dmesg 行）；client：HBM 接收缓冲 4MB（或 64MB，注明）；
+- 输出：`NDR read size=4194304 shuffle_seed=.. keys=N iters=.. avg=.. p50=.. p90=.. p99=.. p99.9=.. p99.99=.. max=.. usec
+  verify=ok wrap_count=..`；verify 不进计时循环（首/末抽样，注明）。
+
+**B. N 与时长（按 #160 补充 3）**：
+- 已有 qps 参考：4MB 1/1 avg 85.56µs → qps ≈ 11,669/s（可用新探针 10s 复测确认）；
+- **N = ceil(max_qps × 30 × 1.15) ≈ ceil(11669 × 34.5) ≈ 402,600 keys** → 数据集 ≈ **1.54 TiB（1.69 TB）**；
+  分配前先查 node3 `free -g`/MemAvailable；
+- 若 1.54TiB 分配/注册失败或过大：按同公式缩 T（15s → N≈201,300 keys ≈ 0.77TiB；10s → N≈134,200 keys ≈ 0.51TiB），
+  记录实际 N/T/卷大小/回绕次数（同 GDR half 档处理方式）；只要能容纳，优先满足 **30s 不回绕**；
+- 正式两格各跑 **60s**（`--len 60` 或等价 iters）：`shuffle_seed=0` 顺序、`shuffle_seed=1` 随机；记录 60s 内回绕次数
+  （N 够 30s 不回绕时预期 ≤1 次）。
+
+**C. 带回**：N、卷大小、node3 内存余量、分配/注册耗时与 dmesg 行、两格完整输出行（含 avg/p50/p90/p99/p99.9/p99.99/max、
+verify、wrap_count）、是否触发缩 T 及原因；收尾清理、保持 node5 直通态、dmesg 无 WARN/Oops。
+注明「批次 P3-46 完毕」。

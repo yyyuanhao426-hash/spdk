@@ -380,4 +380,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-42 | 长尾主因取证：reactor 核归属/ctxt_switches + 换空闲核(-m)复测 | ✅ 主因坐实：默认核 -m 0x3 9 条 >500us（1.1~8.1ms，多在 wpush）、t10 max 22053us；空闲核 -m [17,49] 0 条 >500us、max 117.6us、t10 p99.99 389us；nonvoluntary +15k/+24k→+5.3k/+438 → reactor 被 CPU 抢占是 target 侧长尾主因 |
 | 2026-12-29 | P3-43 | 修复确认+干净基线：target 空闲核无 trace 复测矩阵 + node5 initiator 换空闲核对照 | ✅ b1 4K t10 p99.99 273~410us / max 0.44~1.02ms（多 ms 长尾消失）、t30 稳定；-b8 出现 ~510ms 单点（509.68/514.21ms）；initiator 换空闲核 nonvoluntary 大降但尾部不变 |
 | 2026-12-29 | P3-44 | -b8 510ms 单点归因：新增 per-I/O SLOW_IO 日志（target 分阶段+initiator）→ 重编 nvmf_tgt/urma_perf → b8 复测 + TCP 重传计数 | ⏳ 待回执 |
-| 2026-12-29 | P3-45 | NDR 大包口径对齐 GDR：探针扩 4MB/8MB seq/rand → 1/1 读（HBM 直连 vs host 对照）+ 小包回归 | ⏳ 待回执 |
+| 2026-12-29 | P3-45 | NDR 4MB 1/1 顺序/随机读（实际按补充1 64MB/16槽版） | ✅ seq avg 85.597/p99.99 94.747µs；rand avg 85.563/p99.99 92.647µs；≈49GB/s≈400G线速98%；无多ms长尾；4MB 单WR 1SGE 成功 |
+| 2026-12-29 | P3-46 | P3-45 补做：GDR shuffle_seed 口径（mt19937_64 洗牌 N keys，N=ceil(qps×30×1.15)≈402.6k ≈1.54TiB）4MB 1/1 顺序/随机各 60s | ⏳ 待回执 |
