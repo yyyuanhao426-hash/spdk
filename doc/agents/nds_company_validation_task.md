@@ -12438,3 +12438,36 @@ avg/P50/P90/P99/P99.9/P99.99）来评估 NDR。当前 p336 探针只支持 `--si
 - 带回：两格完整输出行 + dmesg 关键注册行（`GPU P2P pin + SG build OK ... mapped_size/entries`）；
   若 4MB 单条 WR 超设备/库上限，按 #160 A 节处理（多 SGE 或拆分，记录原始错误码并说明拆法）；
 - 收尾同 #160（清理进程/端口，保持 node5 直通态，dmesg 无 WARN/Oops）。注明「批次 P3-45 完毕」。
+
+### #160 补充 2（2026-12-29，随机读口径改为 GDR 同款 shuffle_seed，生效）：P3-45 按 GDR 的 key 模型重做 4MB 1/1 顺序/随机读
+
+按用户要求：随机读要与 GDR/GDS 一致——**用 `shuffle_seed` 控制**（`shuffle_seed=0` 顺序，非 0 随机），
+不是 64MB 窗口内的简单随机偏移。具体如下（替代 #160 补充 1 的“64MB 缓冲 rand offset”部分；仍只做 4MB 1/1 读）：
+
+**A. key 模型与数据量（对齐 GDR 口径）**
+- key 数 `N` 与卷大小：GDR 口径 `N = ceil(max_qps_seq_rand × 60s × 1.15)`（60s 内不回绕），
+  key i 对应数据偏移 `i × 4MB`；**dataset 放在 server（node3 DRAM）**：分配并 `register_seg` 一段
+  `N × 4MB` 的 DRAM 区域（4MB 对齐，先 touch 填充再注册）；client（node5）只需 1 个 4MB HBM 接收缓冲
+  （4MB/64MB 均可，读回覆盖写）；
+- 先做 **pilot**（各 10s：`shuffle_seed=0` 顺序、`shuffle_seed=1` 随机）测出 qps，再算
+  `N = ceil(max(qps) × 60 × 1.15)`；申请前先查 node3 `free -g` / MemAvailable；
+- **内存/注册上限保护**：若 `N × 4MB` 申请或 `register_seg` 失败/不可行（记录原始报错/实际可用内存），
+  则按同一公式缩短测试时长 T（先 30s，再 10s）缩小 N（`N = ceil(max_qps × T × 1.15)`）并**如实记录实际 N、T、卷大小**；
+  若仍超可用内存，则用可用内存能容纳的最大 N，并善意报告 60s/T 内是否发生回绕（回绕则该轮说明，不静默）；
+- key 顺序：`shuffle_seed=0` → key 0,1,2,...N-1 顺序；`shuffle_seed≠0` → 用 `std::mt19937_64(seed)`
+  对 `[0..N-1]` 做一次 `std::shuffle`（与 GDR `--shuffle_seed` 同算法/同语义），按打乱后的顺序逐笔读；
+  每笔读 key k → 远端地址 `seg_base + k*4MB`，len=4MB，1/1 单在途。
+
+**B. 探针扩展（两端同源）**
+- 参数：`--size 4194304`、`--num-keys <N>`、`--shuffle-seed <u64>`（0=顺序，非0=随机）、`--len 60`
+  （或 `--iters`，二选一，按 GDR 用 60s 时长更一致；或 iters=N 亦可，注明口径）、`--local-mem hbm`；
+- server 分配 `N × 4MB` 的 DRAM 并注册整段（记录注册耗时/大小/dmesg）；client HBM 接收缓冲 4MB（或 64MB）；
+- 输出沿用 GDR 口径字段：`NDR read size=4194304 shuffle_seed=0|1 keys=N avg=.. p50=.. p90=.. p99=.. p99.9=.. p99.99=.. usec`；
+  计时只含单笔 post→poll 完成；verify 不进计时循环（首/末笔抽样校验并在报告中注明）。
+
+**C. 测试顺序与带回**
+1) pilot：seq 10s、rand(seed=1) 10s（小 N 可先 N_pilot=4096 keys=16GB 或直接按全局 N）→ 算 N；
+2) 正式两格：`shuffle_seed=0` 顺序读（T=60s 或缩后 T）、`shuffle_seed=1` 随机读（同 T）；
+3) 带回：pilot 的 qps/avg/p99、计算出的 N 与卷大小、node3 内存余量、注册 dmesg 行、两格完整输出行；
+   若发生内存不足/注册失败/回绕，原样记录并说明改动；
+4) 收尾同 #160（清理、保持直通态、dmesg 无 WARN/Oops）。注明「批次 P3-45 完毕」。
