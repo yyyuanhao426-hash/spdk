@@ -386,4 +386,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-45 | NDR 4MB 1/1 顺序/随机读（实际按补充1 64MB/16槽版） | ✅ seq avg 85.597/p99.99 94.747µs；rand avg 85.563/p99.99 92.647µs；≈49GB/s≈400G线速98%；无多ms长尾；4MB 单WR 1SGE 成功 |
 | 2026-12-29 | P3-46 | P3-45 补做：GDR shuffle_seed 口径（N=402,600 keys/1.5358TiB）4MB 1/1 顺序/随机各 60s | ✅ seq avg 124.081/p99.99 142.187µs；rand avg 123.555/p99.99 141.066µs；wrap=1；尾部收敛；⚠ 比 P3-45 的 85.6µs 高 45%（min 仍 85.5），待定位 |
 | 2026-12-29 | P3-47 | NDR 4MB 124µs vs 85.6µs 差异定位：NUMA/内存放置归因 | ✅ 主因=server 内存类型：shmem/MAP_SHARED ~118~140µs vs 私有 anon ~85.4~86.0µs（同节点 c4c 85.603 vs c6 140.031）；NUMA 次要 +9µs；HBM 缓冲/数据集大小无关；node3 udmac0d1e2 在 NUMA1 |
-| 2026-12-29 | P3-48 | NDR 正式口径定稿：server 私有 anon 1.54TiB（N=402,600）seq/rand 60s 复测 + 私有 anon local/far NUMA 小对照 | ⏳ 待回执 |
+| 2026-12-29 | P3-48 | NDR 正式口径定稿：私有 anon N/3=134,200 keys/524.2GiB 绑 node1；seq/rand 各 3 轮×60s + local/far anon 小对照 | ✅ seq 3 轮 avg 85.622/85.640/85.642µs；rand 3 轮 85.807/85.792/86.309µs；p99.99 92.7~94.3µs；NUMA<0.2µs；fill 32 线程 6.2s；wrap=5（N/3 口径） |
+| 2026-12-29 | P3-49 | NDS 裸 SPDK 4MB/8MB 1/1 顺序读：npu / npu-staged / cpu（对齐 GDR 裸 SPDK 4MB b1T1） | ⏳ 待回执 |

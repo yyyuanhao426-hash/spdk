@@ -12671,3 +12671,60 @@ dmesg 无 WARN/Oops。注明「批次 P3-48 完毕」。
   `numactl --cpunodebind=1 --membind=1`（或 `--membind 1`）把私有 anon 数据集放到 node1；若分配/OOM 失败则退回默认策略并记录页面落点（move_pages 采样）。
 - 填充继续用**线程（pthread）并行写**（同一进程地址空间，避免 fork COW 的 verify mismatch）；记录 fill/注册耗时。
 - 其余（`--alloc-anon`、`--shuffle-seed`、`--len 60`、verify 不进计时、收尾）同 #163。
+
+### 回执导入 2026-12-29 #P348（批次 P3-48：NDR 正式口径定稿——server 私有 anon + N=134,200 keys/524.2GiB 绑 NUMA node1：seq 3 轮 avg 85.622/85.640/85.642µs，rand 3 轮 85.807/85.792/86.309µs，p99.99 92.7~94.3µs；私有 anon 下 NUMA 影响 <0.2µs）
+
+**判定：**
+- A 探针：`p346_ndr_keys_probe.c` 更新（md5 89edb560a42b6df2ed2809c61c538652，49271B）两端一致；`--alloc-anon` 保持
+  MAP_PRIVATE|MAP_ANONYMOUS；填充改 **pthread 并行**（`--fill-children` 复用为线程数，同地址空间无 fork COW）；
+  新增 `--rounds <N>`（server 循环 accept N 次、复用同一数据集不重写）、`print_memavail()`；两端 gcc rc=0（75120B）。
+- B 正式两格：server `numactl --cpunodebind=1 --membind=1 --num-keys 134200 --fill-children 32 --alloc-anon
+  --rounds 6`；client `--num-keys 134200 --shuffle-seed <0|1> --len 60 --local-mem hbm --hbm-len 4194304`；
+  seq/rand 交替 6 轮（各 3 轮 × 60s），全部 verify=ok、wrap_count=5（µs，avg/min/p50/p90/p99/p99.9/p99.99/max）：
+  * r0 seq ：85.622/85.247/85.608/85.757/85.937/87.098/92.808/131.866（iters 700150）
+  * r1 rand：85.807/85.277/85.797/85.948/86.188/87.118/93.297/115.987（698617）
+  * r2 seq ：85.640/85.267/85.627/85.767/85.958/87.047/92.678/333.160（699998）
+  * r3 rand：85.792/85.277/85.778/85.937/86.187/87.128/93.118/114.417（698746）
+  * r4 seq ：85.642/85.258/85.628/85.768/85.977/86.928/94.257/154.356（699968）
+  * r5 rand：86.309/85.768/86.288/86.457/86.898/88.068/94.188/113.886（694586）
+- 资源/落点：卷 562,875,596,800 B = 0.5119TiB（524.2GiB），4MB 对齐；alloc_mode=anon_private；pthread 32 线程
+  fill 6.192s；MemAvailable 2316480000→1765444536 kB（Δ≈525.4GiB）；numa_maps 缓冲区间 **N1=524.2GiB 全在 node1**
+  （N0/N2/N3=0；move_pages 64/64 N1）；register_seg ok len=562875596800；alloc→listening <40s；每轮 wall 63.6~65.5s。
+- C 小格（私有 anon，N=1024=4GiB，各 10s，pthread 32）：
+  * local（numactl --cpunodebind=1 --membind=1）：avg 85.658 / p99.9 86.848 / p99.99 91.228 / max 97.557（N1 全落）
+  * far（--cpunodebind=2 --membind=2）：avg 85.839 / p99.9 87.797 / p99.99 94.767 / max 205.194（N2 全落）
+  → 私有 anon 下 NUMA 影响 <0.2µs（远小于 shmem 的 +9.1µs）。
+- D 判读：正式口径（server 私有 anon）定稿：4MB 1/1 **seq avg ≈85.6µs（3 轮 85.622/85.640/85.642）**、
+  **rand avg ≈85.8~86.3µs（85.807/85.792/86.309）**；p99.99 92.7~94.3、max ≤333µs；seq/rand 差 <0.8µs；
+  与 P3-45（64MB/16 槽 85.6µs）完全一致 → 私有 anon 下数据集 4GiB→524GiB、单/多 NUMA、HBM 缓冲 4/64MB
+  均不影响，85.6µs 为可复现稳态值。wrap_count=5/轮为补充 2 口径（N/3 + 60s）已知，如实记录。
+- E 收尾：无残留；node3 内存完全回收（free 2162 / available 2208 GiB）；node5 直通态保持；dmesg 无新 WARN/Oops。
+
+### 指令 2026-12-29 #164：批次 P3-49（NDS 裸 SPDK 4MB/8MB 1/1 顺序读：npu / npu-staged / cpu，对齐 GDR「裸 SPDK 4MB b1T1」口径）
+
+**背景**：NDR 裸 URMA 4MB 1/1 正式口径已定（P3-48：seq ≈85.6µs、rand ≈85.8~86.3µs，p99.99 ~93µs，≈400G 线速 98%）。
+下一步补齐 **NDS（裸 SPDK `urma_perf` + `nvmf_tgt`）的 4MB/8MB 1/1 读**，凑齐三层对照（裸 URMA / 裸 SPDK /
+GDR Mooncake）。GDR 旧“裸 SPDK”参考：4MB b1T1 `-M cpu` avg 213.26µs（旧盘组）/ 168.7µs（全 N0 + strip128），
+口径为顺序读。本批先做**顺序读**（`urma_perf` 目前只支持从 `-l` 起顺序 LBA 读；随机 LBA 模式后续再改代码）。
+**node3 起 target（绑空闲核，无 trace）；node5 跑 urma_perf（不重编）。**
+
+**A. node3 起 target（沿用 P3-43 干净基线启动，先用 [17,49] 前确认仍 0% busy）**：
+```bash
+sudo -n env LD_LIBRARY_PATH=/home/l00955908/nds_work/deps/usr/lib64:/usr/lib64 \
+  setsid nohup ./build/bin/nvmf_tgt -m [17,49] -c /home/l00955908/nds_work/run/p308_tgt.json \
+  -r /tmp/p308_rpc.sock > /tmp/p349_tgt.log 2>&1 < /dev/null &
+```
+确认 4420 LISTEN、reactor psr∈{17,49}；**不带** SPDK_URMA_TRACE/DUMP_SEC。
+
+**B. node5 读矩阵（1/1：`-T 1 -b 1`，均 `-w read -t 10`，环境沿用 P3-43：`SPDK_URMA_EID_INDEX=6`、
+`SPDK_URMA_DEV_NAME=udmac0d1e2`、source ascend_cann.sh、`LD_LIBRARY_PATH=/root/nds_work/deps/usr/lib64`；
+二进制 `./build/examples/urma_perf`）**：
+1) `-M npu -o 4194304 -t 10 -w read`，重复 2 次；
+2) `-M npu -o 8388608 -t 10 -w read`（若报 max io 超限，尝试 `SPDK_URMA_MAX_IO_SIZE=8388608` 并记录；
+   仍失败则原文带回跳过，不改代码/配置）；
+3) `-M npu-staged -o 4194304 -t 10 -w read`；
+4) `-M cpu -o 4194304 -t 10 -w read`；
+5) `-M cpu -o 8388608 -t 10 -w read`（同 2 的失败处理）。
+每条带回完整 `latency_us` 行、预检/errors；每条后 dmesg 检查（无新 WARN/Oops）。
+
+**C. 收尾**：停 target；保持 node5 直通态；dmesg 无异常；带回全部时延行与判读。注明「批次 P3-49 完毕」。
