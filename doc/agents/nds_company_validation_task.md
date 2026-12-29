@@ -12994,3 +12994,32 @@ node3 dmesg 只读（不改系统、不杀他人进程，如看到异常 URMA �
 
 **C. 收尾**：停 target、释放 4420；node3 dmesg 只读（他人 URMA import-jetty 日志仅记录）；node5 直通态保持、无残留。
 注明「批次 P3-54 完毕」。
+
+### 回执导入 2026-12-29 #P354（批次 P3-54：新配置同口径补齐小/中 IO——4KB avg 90.290µs / 64KB 89.188µs / 128KB 103.426µs；target TOTAL 22/28/39µs；client−target ~61~68µs 固定；新配置未改变小 IO 结果）
+
+**判定：**
+- A node3：core17/49 busy 0.0%；hugepages Total 8192 / Free 8184；loadavg 5.39；pid 1111240；
+  RPC 三步 RC=0（iobuf 8192/8192 + 1024×8388608 → framework_start_init → load_config）；4420 LISTEN；
+  max_io_size 8388608；p308_tgt.json md5 f6a275d2… 未改。
+- B node5 三格（`-M npu -T 1 -b 1 -w read -t 10`，`SPDK_URMA_MAX_IO_SIZE=8388608`，unset trace；全部 Preflight passed、
+  errors=0、failures=0、dmesg 无新 WARN；µs：avg/min/p50/p99/p99.9/p99.99/max）：
+  * 4096：90.290 / 72.090 / 78.080 / 343.040 / 360.960 / 409.600 / 480.510（completed 110291）
+  * 65536：89.188 / 81.930 / 88.320 / 108.160 / 250.880 / 264.960 / 3824.720（111648）
+  * 131072：103.426 / 92.670 / 99.200 / 332.800 / 514.560 / 814.080 / 1916.660（96335）
+- C target breakdown（DUMP_SEC=5，累积 block；n=110294/111651/96338）：
+  * 4KB：TOTAL 22µs，W9 12.710µs（57.3%）、push 2.160（9.7%）、W10 7.020（31.7%）、parse 8.6%
+  * 64KB：TOTAL 28µs，W9 18.080（62.5%）、push 3.530（12.2%）、W10 7.000（24.2%）、parse 6.5%
+  * 128KB：TOTAL 39µs，W9 27.530（69.8%）、push 4.800（12.2%）、W10 6.810（17.3%）、parse 4.8%
+  → client−target：4KB ~68µs、64KB ~61µs、128KB ~64µs（固定 ~61~68µs）。
+- D 收尾：target 停、4420 释放；p308_tgt.json 保留（f6a275d2…）；/tmp/p352_tgt.log 502 行无 error；
+  node3 dmesg 他人 URMA import-jetty 失败行（19:35）仅记录；node5 无残留、直通态保持、无新 WARN/Oops。
+- E 判读（同口径总表 µs）：
+  * 4KB：裸盘 10.222 → NDS 90.290（+80.07，8.8×）
+  * 64KB：裸盘 21.341 → NDS 89.188（+67.85，4.2×）
+  * 128KB：裸盘 33.768 → NDS 103.426（+69.66，3.1×）
+  * 4MB：裸盘 912.572 → NDS 1168.619（+256.0，1.28×）
+  * 8MB：裸盘 1324.920 → NDS 1686.859（+362.0，1.27×）
+  → 小/中 IO NDS 时延几乎与尺寸无关（90/89/103µs），约 +65~80µs 固定成本（协议/往返/完成路径；
+  target 内 22/28/39µs + client−target 61~68µs）；target 内 W9 随尺寸线性（12.7→27.5µs）、rsp 固定 ~7µs、push 2.2→4.8µs。
+  与 P3-43 旧配置 4K（87.6~92.6µs）一致 → 新 iobuf/max_io_size 配置未改变小 IO 结果。
+- 待 dev 决策：是否拆「client−target ~65µs 固定开销」或按现状收口做总表（dev：已收口进基线总表；拆 client 侧需 dev 加打点，待用户定优先级）。
