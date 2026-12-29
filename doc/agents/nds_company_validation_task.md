@@ -12426,3 +12426,15 @@ avg/P50/P90/P99/P99.9/P99.99）来评估 NDR。当前 p336 探针只支持 `--si
 - 每格带回完整输出行 + 关键 dmesg 行（`GPU P2P pin + SG build OK ... mapped_size/entries`）；若失败原样报错。
 
 **C. 收尾**：清理探针进程/端口；保持 node5 直通态；dmesg 无 WARN/Oops。注明「批次 P3-45 完毕」。
+
+### #160 补充（2026-12-29，范围收窄，生效）：P3-45 只测 **4MB 1/1 顺序读 / 随机读（NDR HBM 主路径）**
+
+按用户指示，本批先只做最小集合（9 档 IO size 矩阵、8MB、host 对照、write 均暂不做）：
+- 只测主路径：node3 DRAM server → node5 HBM（`--local-mem hbm`，64MB 缓冲），**`--size 4194304`**，1/1 单在途；
+- 两格：`--pattern seq` 读 1 条、`--pattern rand` 读 1 条（固定随机种子并记录；iters ≥ 1000 或按 10s 左右自定时）；
+- 探针扩展按 #160 A 节：新增 `--size 4194304`、`--pattern seq|rand`，输出字段含
+  `avg/p50/p90/p99/p99.9/p99.99`（µs），verify 移出计时循环（可首/末笔抽样校验并在报告注明）；
+- 本批不要求 4KB/64KB/8MB 回归格与 host 对照；
+- 带回：两格完整输出行 + dmesg 关键注册行（`GPU P2P pin + SG build OK ... mapped_size/entries`）；
+  若 4MB 单条 WR 超设备/库上限，按 #160 A 节处理（多 SGE 或拆分，记录原始错误码并说明拆法）；
+- 收尾同 #160（清理进程/端口，保持 node5 直通态，dmesg 无 WARN/Oops）。注明「批次 P3-45 完毕」。
