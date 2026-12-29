@@ -12855,3 +12855,63 @@ python3 scripts/rpc.py -s /tmp/p308_rpc.sock load_config -j <run/p308_tgt.json �
 （8MB 若仍被其他限制拦或挂起，记录原文并跳过，不要改代码；4MB 能通继续。）
 
 **C. 收尾**：停 target、释放 4420、保留改后的 p308_tgt.json；node3/node5 无残留、node5 直通态；注明「批次 P3-51 完毕」。
+
+### 回执导入 2026-12-29 #P351（批次 P3-51：startup RPC 路线成功，6 格全通零错误；NDS 4MB 1/1 读 avg≈1170~1180µs，8MB avg≈1687~1713µs；与 GDR 裸 SPDK 4MB 213/168.7µs、NDR 裸 URMA 85.6µs 差距大，待拆解）
+
+**判定：**
+- A node3：hugepages Free 8183/8192（16GiB 充足）；target `-m [17,49] -r /tmp/p308_rpc.sock --wait-for-rpc`（无 -c）pid 974273；
+  RPC `iobuf_set_options --small-pool-count 8192 --small-bufsize 8192 --large-pool-count 1024 --large-bufsize 8388608`
+  → `framework_start_init` → `load_config -j run/p308_tgt.json`（保留 max_io_size 8388608，md5 f6a275d2…）全部 RC=0；
+  4420 LISTEN；reactor 17/49；RPC max_io_size 8388608 / dev udmac0d1e2 / eid 6；bdev aio0（512，/dev/nvme0n1）；
+  iobuf 生效：URMA registered iobuf pool chunk len=268435456（32×8MiB，共 32 chunk=1024×8MiB）；
+  iobuf_get_stats nvmf_URMA small cache 42/4096、large cache 43741/512；core17/49 起前 busy 0.0%。
+- B node5 6 格（均 `SPDK_URMA_MAX_IO_SIZE=8388608`、`-T 1 -b 1 -w read -t 10`、unset trace；全部 Preflight passed、
+  errors=0、无新 WARN/Oops；µs）：
+  * b1 `-M npu -o 4194304`：avg 1170.631 / min 771.760 / p50 1136.640 / p99 1546.240 / p99.9 1689.600 /
+    p99.99 2119.680 / max 2109.880（completed 8539）
+  * b2 `-M npu -o 4194304`（第 2 次）：1175.978 / 761.260 / 1141.760 / 1536.000 / 1658.880 / 1720.320 / 1710.120（8500）
+  * b3 `-M npu -o 8388608`：1686.859 / 1376.220 / 1689.600 / 1894.400 / 1966.080 / 4710.400 / 4703.180（5927）
+  * b4 `-M npu-staged -o 4194304`：1179.185 / 771.090 / 1141.760 / 1546.240 / 1710.080 / 2007.040 / 2000.510（6456）；
+    另 staged_copy HtoD（post-read）n=6459 avg_us=367.862 total_ms=2376.020
+  * b5 `-M cpu -o 4194304`：1180.016 / 788.310 / 1146.880 / 1536.000 / 1689.600 / 1935.360 / 1930.530（8471）
+  * b6 `-M cpu -o 8388608`：1712.979 / 1388.420 / 1710.080 / 1914.880 / 1976.320 / 2007.040 / 1997.140（5836）
+  * 备注（未验证）：client breakdown capsule submit avg≈8.6µs、completion_wait avg≈14µs，而 TOTAL avg≈1179µs（4MB）/
+    1699µs（8MB），两项之和不等于 TOTAL，差额未定位。
+- C 收尾：target 停、4420 释放、rpc sock 删；保留 p308_tgt.json（md5 f6a275d2…，备份 p349bak md5 4d9b9d0d…）；
+  /tmp/p351_tgt.log 237 行无 error；node3/node5 无残留、直通态保持、dmesg 无新增。
+- D 判读：配置路线成功，证实 iovcnt!=1 → -ENOTSUP 是 P3-50 唯一阻塞点（6/6 通过、verify ok）。
+  4MB 1/1：avg 1170.6~1180.0µs（npu/npu-staged/cpu 三类几乎一致），p99.99 1.72~2.12ms；
+  8MB 1/1：avg 1686.9（npu）/ 1713.0（cpu），npu p99.99/max≈4.71/4.70ms（单点长尾）。
+  与 GDR 裸 SPDK 4MB b1T1（213.26/168.7µs）差 ~5.5~7×，与 NDR 裸 URMA 85.6µs 差 ~13.7×；
+  差额来源本批未拆解（未验证）。另：4MB→8MB avg 差 ~517µs（倍增量），推得固定项≈650µs + 增量≈7.7GB/s，
+  可能存在非 SSD 带宽的固定开销，待 breakdown 证实。
+
+### 指令 2026-12-29 #167：批次 P3-52（拆解 NDS 4MB 1170µs 的来源：① 裸盘 4MB/8MB O_DIRECT 单在途时延；② target 计时 breakdown；③ 128KB 回归）
+
+**背景**：P3-51 拿到 NDS 4MB 1/1 avg 1170.6~1180µs、8MB 1686.9~1713.0µs，远高于 GDR 旧裸 SPDK 4MB 213/168.7µs 与 NDR
+85.6µs。本批先拆两问：**SSD 本体 4MB/8MB 单在途有多快**（裸盘楼板），以及 **target 内部各阶段各占多少**
+（parse/buf/import/reg/post/jfc/exec/bdev wait/push/rsp）。**node3 起 target + 裸盘探针；node5 跑 1~2 格；不改代码/配置。**
+
+**A. node3 裸盘 O_DIRECT 读（复用 /tmp/p339_disk_probe，sudo -n，只读、单在途）**：
+- `sudo -n /tmp/p339_disk_probe --dev /dev/nvme0n1 --size 4194304 --start-lba 0 --seconds 10`
+- `sudo -n /tmp/p339_disk_probe --dev /dev/nvme0n1 --size 8388608 --start-lba 0 --seconds 10`
+- （若 p339 探针对大 size 分配/参数有问题，原文带回并跳过；也可先确认其 --size 是否支持 4MB/8MB。）
+带回完整 `DISK read ... avg/min/p50/p99/p99.9/p99.99/max` 与 OUTLIER 行、错误数；这给出 SSD 在 4MB/8MB 单笔下的
+地板时延与带宽上限（对照 4MB 1170µs）。
+
+**B. node3 target 带计时 breakdown（同 P3-51 startup 流程 + DUMP_SEC）**：
+1) 先确认 core17/49 busy 0.0%；hugepages 够；
+2) 起 target（同 P3-51 命令：`--wait-for-rpc`），环境加 **`SPDK_URMA_TARGET_DUMP_SEC=5`**（不加 SPDK_URMA_TRACE
+   或 SLOW_US）；RPC 三步同 P3-51（iobuf_set_options small 8192/8192, large 1024×8388608 → framework_start_init
+   → load_config -j run/p308_tgt.json）；确认 4420 LISTEN、max_io_size 8388608；
+3) node5 跑 1 格：`-M npu -T 1 -b 1 -o 4194304 -t 10 -w read`（带 SPDK_URMA_MAX_IO_SIZE=8388608，unset trace）；
+   停 target 前等日志出现 breakdown 块（若 DUMP_SEC 没打 breakdown，则带 `SPDK_URMA_TRACE=1` 再跑一轮 5s 留证）；
+4) 带回 target 日志中 breakdown 块原文（parse/buf/import/reg/post/jfc/exec/push/rsp/release % 与 avg），以及
+   `/tmp/p352_tgt.log` 中可用的 rx trace 行（若有）。
+
+**C. 128KB 回归（同 target 配置、同 startup 流程下；只为确认新 iobuf 池没让中等 IO 变差）**：
+- node5 `-M npu -T 1 -b 1 -o 131072 -t 10 -w read`（SPDK_URMA_MAX_IO_SIZE=8388608）
+带回完整 latency 行（对照 P3-50 诊断的 101.184µs 单次 5s）。
+
+**D. 收尾**：停 target、释放 4420；保留 p308_tgt.json（f6a275d2…）；node3/node5 无残留、node5 直通态；
+dmesg 无新 WARN/Oops。注明「批次 P3-52 完毕」。
