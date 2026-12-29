@@ -344,6 +344,7 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   空闲核（core8/16）nonvoluntary +1186→+9~+128/6s 但尾部不变（p99.99 422~440us）→ initiator 抢占非残余主因。
   🆕 新问题：-b8 4K/64K 出现 ~510ms 单点（509.68/514.21ms，p99.99 仅 443/532us）；历史 b8/T4 max 也是 505~513ms。
 - 完整长尾排查与修复记录（P3-32→P3-43）：`doc/nds_long_tail_fix_2026-12-29.md`（根因/时间线/修复约定/前后数据/踩坑/未决）。
+- 性能基线总表（截至 2026-12-29）：`doc/nds_perf_baseline_2026-12-29.md`（NDR 裸URMA / NDS 裸SPDK / 裸盘本底 / GDR 对照边界 / 口径与坑 / 未决）。
 - P3-44 插桩（lib/nvmf/urma.c + lib/nvme/nvme_urma.c）：SPDK_URMA_SLOW_US 阈值触发 per-I/O SLOW_IO 打印
   （target 带 w4/w9/wpost/wpush/w10；initiator 带 total/submit_to_sendend）→ 归因 510ms 单点 + TCP RetransSegs 计数。
 - P3-45（NDR 大包口径对齐 GDR）：探针扩 4MB/8MB + seq/rand，1/1，HBM 直连 vs host 对照，字段
