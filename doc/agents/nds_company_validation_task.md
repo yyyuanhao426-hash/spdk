@@ -12531,3 +12531,71 @@ p99.99 ≤95µs）；用户要的是 GDR 同款 `shuffle_seed` 随机读 + N key
 **C. 带回**：N、卷大小、node3 内存余量、分配/注册耗时与 dmesg 行、两格完整输出行（含 avg/p50/p90/p99/p99.9/p99.99/max、
 verify、wrap_count）、是否触发缩 T 及原因；收尾清理、保持 node5 直通态、dmesg 无 WARN/Oops。
 注明「批次 P3-46 完毕」。
+
+### 回执导入 2026-12-29 #P346（批次 P3-46：GDR shuffle_seed 口径 4MB 1/1 完成——N=402,600 keys/1.5358TiB，seq avg 124.081µs、rand avg 123.555µs；比 P3-45 的 85.6µs 高 45%，待查）
+
+**判定：**
+- A 探针：`scripts/p346_ndr_keys_probe.c`（42428B，md5 fe050ae72e04f4e427629a672f5f363f）两端一致；node3/node5
+  gcc rc=0（74568B）；新增 `--num-keys N`、`--shuffle-seed`（0=顺序；非0=自实现 MT19937-64 + Fisher-Yates，GDR 同语义）、
+  每笔 key k→offset k×4MB、len=4MB、1/1 单在途、local SGE 固定指 HBM 4MB 缓冲；server mmap 4MB 对齐 + **64 子进程
+  填充** + 整段 register_seg；`--len` 定时；输出 avg/min/p50/p90/p99/p99.9/p99.99/max + verify + wrap_count；
+  verify 只在 preflight/首笔/末笔 3 次、不进计时循环。
+- B 资源：node3 free -g total 2261 / used 52 / free 2162 / available 2209 GiB（MemAvailable≈2.16TiB）；
+  N=402,600 keys（=ceil(11669×30×1.15)）；卷 = 1,688,626,790,400 B = **1.5358 TiB**（未缩 T，满足 30s 不回绕）；
+  mmap 分配 0s；64 子进程填充 596.058s / 597.497s（另一次尝试 538.165s）；register_seg ok len=1.6886e12
+  is_gpu=0（耗时约 4.5~5min，未精确打点）；fill 期间 node3 shared 峰值 1575GiB、available 降至 632GiB，
+  server 退出后 2~3min 回收。
+- C 两格正式（60s，1/1 单在途，verify ok；µs，avg/min/p50/p90/p99/p99.9/p99.99/max）：
+  * seq（shuffle_seed=0）：iters=483,254（60.000s，≈8054/s），124.081/85.868/124.437/131.147/132.557/134.036/
+    142.187/165.466，wrap_count=1（N 够 ~50s 不回绕）
+  * rand（shuffle_seed=1）：iters=485,297（≈8088/s），123.555/85.488/123.097/130.856/132.276/134.026/
+    141.066/165.655，wrap_count=1
+  * 小规模自检 N=1024 keys（4GiB，iters=20000）：seq avg 123.550 / p99.99 141.746 / max 156.356 wrap=19；
+    rand avg 124.716 / p99.99 151.556 / max 168.865 wrap=19
+  * 一次失败尝试（如实记录）：首次 formal_seq 等待脚本提前终止，残留 client 抢先建连 → server send hello
+    后收到 byte=0 退出 → 正式 client 报 `recv hello failed magic=0x0`（rc=1）；重跑 formal_seq2 正常。
+  * node5 dmesg：`GPU P2P pin + SG build OK gpu_va=0x12004ce00000 mapped_size=0x400000 entries=64`、
+    phys_sg map ok tid=1045 size=0x400000（4MB HBM buffer，64KB 切块）。
+- D 收尾：无残留；node5 直通态保持；dmesg 无新 WARN/Oops（9 条历史）；node3 dmesg 仅既有平台 UB 事件（port1）。
+- 判读：尾部很收敛（p99.99 141~142、max 165µs），无多 ms 长尾；seq≈rand（124.081 vs 123.555；p99.99
+  142.187 vs 141.066）。⚠️ **avg 124µs 比 P3-45 的 85.6µs 高约 45%（p99.99 141 vs 93~95；min 85.5 仍接近 85.6）**；
+  P3-46 自己 N=1024（4GiB）也 ~123.5µs → 不是数据集大小本身；候选差异：①p346 用 mmap+64 子进程填充
+  （页面按各子进程 NUMA 分布）vs p345 单线程 64MB 分配（可能全落单 NUMA/近 UB 设备）；②client HBM 缓冲
+  4MB vs P3-45 64MB；③探针代码差异。原因未验证。
+
+### 指令 2026-12-29 #162：批次 P3-47（NDR 4MB 124µs vs 85.6µs 差异定位：内存放置/NUMA 归因 + 同二进制对照）
+
+**背景**：P3-46 已按 GDR shuffle_seed 口径完成（1.54TiB 数据集，seq avg 124.081 / rand 123.555µs，p99.99
+141~142µs，尾部收敛），但 avg 比 P3-45（64MB/16 槽）85.6µs 高 45%；P3-46 的 N=1024（4GiB）也 123.5µs
+→ 不是数据集大小；min 仍 85.5µs（=P3-45 水平）。候选差异：①server 端 `mmap + 64 子进程填充` → 页面
+分布在各 NUMA 节点（P3-45 单线程 64MB 分配，可能全在单节点/近 UB 设备）；②client HBM 缓冲 4MB vs 64MB；
+③探针代码差异。本批定位①并排除②③。**node3/node5 只动用户态探针。**
+
+**A. node3 NUMA/设备拓扑只读**：
+```bash
+lscpu | grep -Ei 'numa|socket|model|core'
+cat /sys/devices/system/node/node*/distance 2>/dev/null
+for n in /sys/devices/system/node/node*/meminfo; do grep -H MemTotal $n; done 2>/dev/null
+ls -l /sys/class/uburma/udmac0d1e2/device 2>/dev/null
+BDF=$(basename $(readlink -f /sys/class/uburma/udmac0d1e2/device)); echo BDF=$BDF; cat /sys/bus/pci/devices/$BDF/numa_node 2>/dev/null
+ls -l /sys/bus/ub/devices/ 2>/dev/null | grep -i udmac
+```
+记录：node3 几个 NUMA、各节点内存、距离矩阵、udmac0d1e2 所在 numa_node、probe 默认起在哪个节点。
+
+**B. 探针加两个小旋钮（p346 基础；两端同源）**：
+- `--fill-children <n>`：填充子进程数（默认 64；设 **1** = 单线程填充，页面落单 NUMA）；
+- `--membind <node|none>`（或直接用 `numactl --membind=<n> --cpunodebind=<n>` 启动 server）；能拿到则打印
+  `/proc/self/numa_maps` 或 `move_pages` 摘要证明页面落点；
+- client 保持 `--hbm-len 4194304`；另加跑一格 `--hbm-len 67108864` 作②对照。
+
+**C. 测试矩阵（都 1/1、4MB 读、`--shuffle-seed 0`、短跑 `--len 10`；iters 自记）**：
+1) 复现对照：原 **p345_ndr_big_probe**（`--size 4194304 --pattern seq --buf-len 67108864 --len 10`）跑 1 格，
+   确认仍 ~85.6µs；
+2) p346 **N=1024（4GiB）**：a) `--fill-children 1` seq 10s；b) `--fill-children 64` 重跑确认（已有 123.5µs）；
+3) p346 **N=65536（256GiB）**：`--fill-children 1` seq 10s（大数据集但单节点初始化）；
+4) p346 **N=1024 绑 NUMA**：`numactl --membind=<ub_numa> --cpunodebind=<ub_numa>` 与另一个远节点各 1 格
+   （若只有 1 个 NUMA 则跳过并说明）；另可加 N=16 keys（64MB）`--fill-children 1` 与 p345 最直接对照；
+5) p346 N=1024、`--hbm-len 67108864` seq 10s —— 排除②。
+
+**D. 带回**：A 拓扑摘要；每格 `NDR ...` 输出行；填充方式/内存落点证据；判读（哪一项让 124→85.6）。
+收尾：清理进程/端口、确认内存回收、保持 node5 直通态、dmesg 无 WARN/Oops。注明「批次 P3-47 完毕」。

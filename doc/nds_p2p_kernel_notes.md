@@ -348,6 +348,9 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   （target 带 w4/w9/wpost/wpush/w10；initiator 带 total/submit_to_sendend）→ 归因 510ms 单点 + TCP RetransSegs 计数。
 - P3-45（NDR 大包口径对齐 GDR）：探针扩 4MB/8MB + seq/rand，1/1，HBM 直连 vs host 对照，字段
   avg/p50/p90/p99/p99.9/p99.99（用户要求先看 NDR 整体水平、按 GDR/GDS 的 abcd 4/8MB 顺序/随机口径）。
+  P3-46 完成 GDR shuffle_seed 版（N=402,600 keys=1.5358TiB 放 node3 DRAM，seq avg 124.081 / rand 123.555us，
+  p99.99 141~142us，wrap=1）；⚠ avg 比 P3-45 85.6us 高 45%（min 仍 85.5us，N=1024 也是 123.5us）→
+  P3-47 定位：NUMA/页面分布（p346 64 子进程填充）vs HBM 缓冲 4MB/64MB vs 代码差异。
 
 ---
 
@@ -381,4 +384,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-43 | 修复确认+干净基线：target 空闲核无 trace 复测矩阵 + node5 initiator 换空闲核对照 | ✅ b1 4K t10 p99.99 273~410us / max 0.44~1.02ms（多 ms 长尾消失）、t30 稳定；-b8 出现 ~510ms 单点（509.68/514.21ms）；initiator 换空闲核 nonvoluntary 大降但尾部不变 |
 | 2026-12-29 | P3-44 | -b8 510ms 单点归因：新增 per-I/O SLOW_IO 日志（target 分阶段+initiator）→ 重编 nvmf_tgt/urma_perf → b8 复测 + TCP 重传计数 | ⏳ 待回执 |
 | 2026-12-29 | P3-45 | NDR 4MB 1/1 顺序/随机读（实际按补充1 64MB/16槽版） | ✅ seq avg 85.597/p99.99 94.747µs；rand avg 85.563/p99.99 92.647µs；≈49GB/s≈400G线速98%；无多ms长尾；4MB 单WR 1SGE 成功 |
-| 2026-12-29 | P3-46 | P3-45 补做：GDR shuffle_seed 口径（mt19937_64 洗牌 N keys，N=ceil(qps×30×1.15)≈402.6k ≈1.54TiB）4MB 1/1 顺序/随机各 60s | ⏳ 待回执 |
+| 2026-12-29 | P3-46 | P3-45 补做：GDR shuffle_seed 口径（N=402,600 keys/1.5358TiB）4MB 1/1 顺序/随机各 60s | ✅ seq avg 124.081/p99.99 142.187µs；rand avg 123.555/p99.99 141.066µs；wrap=1；尾部收敛；⚠ 比 P3-45 的 85.6µs 高 45%（min 仍 85.5），待定位 |
+| 2026-12-29 | P3-47 | NDR 4MB 124µs vs 85.6µs 差异定位：NUMA/内存放置归因（fill-children=1/绑 NUMA/HBM 64MB/p345 复现对照） | ⏳ 待回执 |
