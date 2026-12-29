@@ -11999,3 +11999,100 @@ done
 
 **D. 收尾**：停 target；清理 env；保持 node5 直通态；在不落盘的窗口内 dmesg 确认无 WARN/Oops。
 注明「批次 P3-40 完毕」。
+
+### 回执导入 2026-12-29 #P340（批次 P3-40：target per-I/O trace 定位——多毫秒长尾全部落在 target 服务段 parse→rsp 内；initiator 发包 ≤81µs）
+
+**判定：**
+- A target（node3，带 trace env）：`LD_LIBRARY_PATH=.../nds_work/deps/usr/lib64:/usr/lib64 SPDK_URMA_TRACE=1
+  SPDK_URMA_TARGET_DUMP_SEC=5 setsid nohup ./build/bin/nvmf_tgt -m 0x3 -c .../run/p308_tgt.json
+  -r /tmp/p308_rpc.sock > /tmp/p340_tgt.log`；4420 LISTEN；env 已进入进程；iobuf 20+ chunk 注册正常。
+- B node5 10 轮 `-M npu -T1 -b1 -o4096 -t1 -w read`（export SPDK_URMA_TRACE=1；全部 rc=0 / errors=0 / 预检 passed）：
+  * 各轮 latency_us（avg/p50/p99/p99.9/p99.99/max，µs）：
+    1: 263.988/330.240/394.240/424.960/6512.640/6502.430
+    2: 250.755/326.400/386.560/422.400/614.400/612.430
+    3: 215.868/137.600/368.640/424.960/473.600/472.150
+    4: 268.529/330.240/381.440/412.160/442.880/441.530
+    5: 265.171/330.240/394.240/4177.920/10076.160/10063.070
+    6: 271.479/330.240/378.880/427.520/501.760/500.610
+    7: 210.715/136.960/373.760/412.160/430.080/428.080
+    8: 296.220/332.800/565.760/890.880/972.800/971.560
+    9: 238.270/325.120/381.440/440.320/588.800/586.900
+    10: 319.419/332.800/396.800/8028.160/8396.800/8356.160
+  * ⚠️ 开 SPDK_URMA_TRACE=1 后基线整体变差（约 10k IOPS / avg 98~111µs → 3.1~4.7k IOPS / avg 216~319µs、
+    p50 330µs）；原因未验证；同批内 target vs initiator 对照与离群对应仍成立。
+  * initiator breakdown（run1 原文）：register miss n=6 avg=15.3ms total=91ms（8.4%）/ cache_hit n=3786 /
+    capsule submit avg=7.1µs（2.5%）/ completion_wait avg=10.3µs（3.6%）/ release≈0 / TOTAL n=3800 avg=288µs；
+    tx submit→send_end：10 轮 avg 7.0~7.3µs、max 32.5~80.7µs、p99.99 27.5~42.5µs、gt500us=0
+    （>500µs 行全是 preflight，seq=19 固定 ~85ms）。
+- C1 target 分阶段 dump（10 块最终累积）：exec(SSD) 82.1~85.5%（avg 59.2~64.5µs）、rsp 10.7~11.7%
+  （7.4~8.9µs）、push 3.0~3.3%（2.3µs；run5 6.7% / 4.93µs）、parse 2.8~3.2%（2.15~2.18µs）、post≈0.1~0.2%；
+  W4p 0.38~0.41µs、W4b 20~30ns、W5/W6 全 cache hit、W8 仅 2 次（admin）、release≈0；TOTAL avg 69~76µs。
+- C2 target rx trace 统计（每轮 3130~4740 行，共 39038 行；hz=1e8；剔除 rsp_tick=0 的 admin）：
+  * 逐轮 service(rsp−parse)：run1 max 6235.0µs（gt1ms=1）；run5 max 9993.2µs（gt1ms=2，含 4096.3）；
+    run10 max 8075.2µs（gt1ms=3，含 4142.7、7810.6）；其余 7 轮 max 108.2~474.6µs、gt500us=0；
+  * 全部 >500µs 行共 6 条（均 op=2、len=4096、qid=1、cid=0；peek_to_parse 均 0.4µs）：
+    run1 seq=4 service=6235.0us；run5 seq=3505 9993.2us、seq=3713 4096.3us；
+    run10 seq=962 8075.2us、seq=1015 4142.7us、seq=1074 7810.6us；
+  * peek→parse 最大 14.8µs（绝大多数 ≤0.4µs）。
+- C3 initiator 与 target 对应：initiator 出现 ms 级 p99.99/max 的轮次恰为 run1/run5/run10，与 target service
+  离群一一对应（initiator ≈ target + ~200~360µs）；其余轮 initiator p99.99 442~614µs（run8 972µs，
+  target run8 max 474.6µs，差额 ~500µs 未验证）。
+- D 收尾：target 已停，无残留；node5 dmesg 无异常；直通态保持；env 无残留；证据副本 run/p340_*。
+- **判读**：多毫秒长尾发生在 target 服务段（parse→rsp）内部；initiator 发包路径全程 ≤81µs、无 >500µs。
+  target 聚合 exec(SSD) 占 82~85%，异常轮 run5 push avg 翻倍、run1/10 exec avg 略升——单 I/O 级阶段归因
+  需 P3-41 插桩（rx trace 增加 exec/cpl/push/rsp0 时间戳）。
+
+### 指令 2026-12-29 #156：批次 P3-41（长尾归因到 target 内具体阶段：rx trace 增加 exec/cpl/push/rsp0 时间戳 → 重编 nvmf_tgt → 复测）
+
+**背景**：P3-40 已确认 >500µs 长尾落在 target 服务段（parse→rsp）内，但现有 rx trace 只有 peek/parse/rsp
+三个时刻，无法区分 4~10ms 花在 W9 bdev/SSD、push JFC wait（C2H）还是 W10。本次已在 `lib/nvmf/urma.c`
+的 rx trace 增加 per-I/O 阶段时间戳（见本提交；不改逻辑，只在 trace 记录里多存 4 个 tick）：
+- `exec_tick`：`spdk_nvmf_request_exec` 调用时刻（W9 开始；C2H 在 buffers_ready 处）
+- `cpl_tick`：bdev completion 回调 `nvmf_urma_req_complete` 入口（W9 结束）
+- `push_tick`：数据 WR post 完成时刻（push JFC wait 开始）
+- `rsp0_tick`：`send_response` 入口（W10 开始）；`rsp_tick` 仍为 send_response 结束时刻
+每 I/O 推导（ticks，hz 见 target dump）：
+  w4 = exec_tick − parse_tick；w9 = cpl_tick − exec_tick；wpost = push_tick − cpl_tick；
+  wpush = rsp0_tick − push_tick；w10 = rsp_tick − rsp0_tick；total = rsp_tick − parse_tick。
+CSV 列变为：seq,qid,cid,opcode,length,peek_tick,parse_tick,exec_tick,cpl_tick,push_tick,rsp0_tick,rsp_tick,peek_to_parse_ticks。
+**node3 可动（重编 target 二进制）；node5 只跑 urma_perf（不重编、不要开 SPDK_URMA_TRACE）。**
+
+**A. 同步源码 + 重编 nvmf_tgt（node3）**：
+- 把最新 `lib/nvmf/urma.c` 同步到 node3 的 spdk 树（即 `./build/bin/nvmf_tgt` 所在工作目录；git pull 或
+  既有去后缀/中转方式，记录 md5；源码中应能 grep 到 `rsp0_tick`）；
+- 备份旧二进制：`cp build/bin/nvmf_tgt build/bin/nvmf_tgt.p340bak`（可回滚）；
+- 增量重编（按 node3 既有构建方式，`nice -n 10`、`-j16`）：`make -C lib/nvmf && make -C app/nvmf_tgt`
+  （若 node3 不能编：可在 node5 同源 spdk 树编好后按既有传输方式传二进制到 node3，两节点 md5 一致）；
+- 若编译失败：原样带回报错并停下，不要改代码。
+
+**B. 起 target（trace + dump，沿用 P3-40 命令）**：
+```bash
+sudo -n env LD_LIBRARY_PATH=/home/l00955908/nds_work/deps/usr/lib64:/usr/lib64 \
+  SPDK_URMA_TRACE=1 SPDK_URMA_TARGET_DUMP_SEC=5 \
+  setsid nohup ./build/bin/nvmf_tgt -m 0x3 -c /home/l00955908/nds_work/run/p308_tgt.json \
+  -r /tmp/p308_rpc.sock > /tmp/p341_tgt.log 2>&1 < /dev/null &
+```
+确认 4420 LISTEN、env 生效；首轮连接后检查 rx trace 表头为 13 列（含 exec_tick...）。
+
+**C. node5 跑 urma_perf 12 轮 `-t 1`（**不要** SPDK_URMA_TRACE）**：
+```bash
+unset SPDK_URMA_TRACE
+P=./build/examples/urma_perf
+for i in $(seq 1 12); do
+  $P -M npu -T 1 -b 1 -o 4096 -t 1 -w read \
+    -r "trtype:URMA adrfam:IPv4 traddr:141.61.84.149 trsvcid:4420 subnqn:nqn.2026-01.io.spdk:urma-gpu-test" \
+    > /root/p341_run$i.log 2>&1
+  echo "run$i rc=$?"; grep -E "latency_us|errors=" /root/p341_run$i.log | head -2
+done
+```
+（每轮结束再起下一轮连接即触发 target dump 上一轮 rx trace；最后一轮停 target 触发 dump。）
+
+**D. 分析（节点 python3；带回摘要 + 离群原文）**：
+对 /tmp/p341_tgt.log 每块 13 列 rx trace（按 hz 换算；只取 opcode==2 且 exec/cpl/push/rsp0/rsp 均非 0 的行）：
+1) 统计各段（w4/w9/wpost/wpush/w10/total）avg/p99.9/p99.99/max（µs）；
+2) **列出所有 total > 500µs 的行**，每行给出 w4/w9/wpost/wpush/w10 分段 µs（含 seq/qid/cid 原文）；
+   若无 >500µs 行：返回 total 最大的 5 行及其分段；
+3) 带回每轮 `latency_us` 行 + 各轮 target dump 最后一块的 TOTAL 行（可只带回 exec/push/rsp/TOTAL 的 avg）；
+4) 若表头未变/字段缺失/全 0：原样报告并停，不要死磕。
+
+**E. 收尾**：停 target；确认无残留；保持 node5 直通态；dmesg 无新异常。注明「批次 P3-41 完毕」。

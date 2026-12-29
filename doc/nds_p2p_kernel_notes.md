@@ -326,8 +326,11 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   与 node5 调度/IRQ、HBM/NPU 无关；10s→30s p99.99 3.79~4.16ms 持平、max 12.2ms→187ms → 随机偶发长尾。
 - P3-39 长尾分层第二批：node3 裸盘 O_DIRECT 4KB 单在途读 p99.99 68us（无毫秒长尾；S.M.A.R.T. 健康）；
   node3 常态 loadavg 3.3~4.6 为平台组件，P3-38 上升系 target reactor_0 本身 → SSD/块层排除。
-- 下一步（P3-40）：target/URMA 侧停顿取证——开现有 per-I/O trace（SPDK_URMA_TRACE=1）+
-  target 分阶段 dump（SPDK_URMA_TARGET_DUMP_SEC），判定长尾在 target 服务段内还是段外。
+- P3-40 target/URMA 侧停顿取证：target rx trace 39038 行中 6 行 >500us（4.1~10.0ms，均 op=2 4KB），
+  initiator 发包 submit->send_end 全程 <=81us、无 >500us；initiator 与 target 离群一一对应
+  → 长尾在 target 服务段 parse->rsp 内部（peek->parse 最大 14.8us 已排除）。
+- 下一步（P3-41）：rx trace 增加 per-I/O exec/cpl/push/rsp0 时间戳（lib/nvmf/urma.c 已加）→ node3
+  重编 nvmf_tgt → 12 轮 -t 1 复测，把 >500us 行归因到 w4/w9/wpost/wpush/w10 具体阶段。
 
 ---
 
@@ -355,4 +358,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-37 | bridge 支持 2MB hal 大页 → 重编 → NDR 2MB/16MB 复测 + NDS 冒烟 | ✅ 2MB/16MB 注册通过（64KB 切块 entries=32/256）；NDR read4K avg 2.34~2.40us、read64K 4.10~4.17us；NDS 读 T1b1 4KB p50 79.68 / p99.99 4218.88us；无 WARN/Oops |
 | 2026-12-29 | P3-38 | NDS 读长尾初分层：initiator 换核/重复/时长对照 + node3 target 只读采样 | 换核/core 与 -M cpu 均 ~4.1~4.4ms（p99.99 不变）；30s max 187ms；排除 node5 调度/IRQ；node3 采样 loadavg 5.1→9.0 待核实 |
 | 2026-12-29 | P3-39 | 长尾分层第二批：node3 裸盘 O_DIRECT 4KB 单在途读探针 + node3 负载核实 | 裸盘 p99.99 68us / avg 9.7us，无毫秒长尾（仅冷启动一次 6.5ms）；SMART 健康；node3 loadavg 3.3~4.6 为平台组件 → SSD/块层排除，长尾在 target/URMA/initiator 路径 |
-| 2026-12-29 | P3-40 | 长尾分层第三批：target/URMA 侧停顿取证（SPDK_URMA_TRACE=1 per-I/O trace + target 分阶段 dump） | ⏳ 待回执 |
+| 2026-12-29 | P3-40 | 长尾分层第三批：target/URMA 侧停顿取证（SPDK_URMA_TRACE=1 per-I/O trace + target 分阶段 dump） | 6/39038 行 target service 4.1~10.0ms，initiator 发包 <=81us、离群一一对应 → 长尾在 target 服务段 parse->rsp 内（peek->parse 干净）；exec(SSD) 占 82~85%；开 trace 基线整体变差（待查） |
+| 2026-12-29 | P3-41 | rx trace 增加 exec/cpl/push/rsp0 时间戳 → 重编 nvmf_tgt → 12 轮复测，把 >500us 归因到具体阶段 | ⏳ 待回执 |
