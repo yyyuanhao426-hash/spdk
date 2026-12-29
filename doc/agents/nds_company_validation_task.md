@@ -11855,3 +11855,72 @@ $P -M npu -T 1 -b 1 -o 4096 -t 30 -w read | tee /root/p338_c6.log
 - C4 30s 与 C1 10s 对比：p99.99/max 成比例放大→周期性事件；持平→随机偶发（记录两者数值）。
 - 带回 C1~C6 完整 `latency_us` 行 + node5 B 摘要 + node3 D 采样关键行 + 每条后 dmesg 异常检查；
   结束停 target；保持 node5 直通态。注明「批次 P3-38 完毕」。
+
+### 回执导入 2026-12-29 #P338（批次 P3-38：换核/重复/时长对照 + node3 只读采样——长尾与 node5 调度/IRQ 无关；p99.99 稳定 ~4ms，max 随时长放大）
+
+**判定：**
+- A target/探针：node3 p308_tgt.json（aio0=/dev/nvme0n1、eid_index=6、141.61.84.149:4420，URMA udmac0d1e2
+  priority 1 CTP）；node5 env `source ascend_cann.sh` + `LD_LIBRARY_PATH=/root/nds_work/deps/usr/lib64` +
+  `SPDK_URMA_EID_INDEX=6` + `SPDK_URMA_DEV_NAME=udmac0d1e2`，`./build/examples/urma_perf`（5717176B）。
+- B node5 基线：nproc 384；loadavg ~3.5（无重负载）；最高进程为本次 ssh bash 20%；interrupts 抽查
+  39–54 号各 CPU 计数全 0（无中断风暴）。
+- C 读方向 4KB T1 b1 全部 RC=0 / 预检 passed / errors=0（avg/min/p50/p99/p99.9/p99.99/max，µs）：
+  * C1 npu 默认核 core0 第1次：98.632/73.080/80.000/350.720/399.360/4157.440/12196.150
+  * C2 npu 默认核 core0 第2次：109.830/72.780/79.680/353.280/399.360/4136.960/10774.180
+  * C3 npu core4（-m 0x10）：116.634/75.210/81.280/358.400/401.920/4321.280/31421.520
+  * C4 npu core8（-m 0x100）：108.815/76.060/81.280/355.840/399.360/4382.720/20236.770
+  * C5 cpu 默认核（对照）：101.882/72.640/80.000/348.160/386.560/4198.400/19721.710
+  * C6 npu 默认核 -t 30：87.832/72.580/79.360/340.480/363.520/3788.800/187295.490
+  * 日志尾分解：reg≈0.1 0.9%、send≈6.1 7.6%、compl≈8.1~10.5%、release≈0.0%；
+  * 每条 dmesg 无 WARNING/Oops/BUG/panic/Call trace/refcount/force-freed/hung/lockup；
+    固定无害行 `RaGetDevEidInfoNum failed: ret 128103 num 0`（npu 路径每次出现，P3-37 也有）。
+- D node3 只读采样（80 轮×2s，74 有效点）：ps grep nvmf_tgt 0 命中因 SPDK 进程 comm 改名 reactor_0
+  （pid 1332526 RLsl）；loadavg 5.10→8.98 运行期间单调上升；cpu0/cpu1 user/sys 平稳增长；
+  本次窗口无新 dmesg 异常；SSD 温度/错误未查（node3 无对应只读工具/权限，未勉强）。
+- E 判读：换核不降长尾（core4/core8 p99.99 4321/4383 vs 默认 4157/4137）且 -M cpu 同样有（4198）
+  → 排除 node5 CPU 调度/IRQ 与 HBM/NPU 路径；10s→30s：p99.99 4157→3789 基本持平、max 12.2ms→187.3ms
+  （约 15×）→ p99.99 为随机偶发（约 1 次/秒量级），max 为极长事件。
+  结论：长尾在共享路径（URMA / node3 target / SSD），下一批往 node3 侧挖。
+- **待核实观察**：node3 采样 loadavg 5.1→9.0 偏高——P3-39 先核实是否有其它负载与 reactor_0 抢核。
+
+### 指令 2026-12-29 #154：批次 P3-39（长尾分层第二批：node3 SSD 裸读隔离（O_DIRECT 4KB 单在途）+ node3 负载核实）
+
+**背景**：P3-38 证明长尾与 node5 initiator 调度/IRQ 无关（换核无变化、`-M cpu` 同样有、p99.99 约
+3.8~4.4ms 稳定、30s max 187ms）。剩余共享路径 = node3 target（reactor_0）/ NVMe SSD / URMA transport。
+本批用 node3 本机用户态 O_DIRECT **只读**探针（绕开 SPDK/nvmf/URMA）直接读 `/dev/nvme0n1`，判定
+「SSD / 内核块层本身是否有毫秒级长尾」；并核实 P3-38 采样里 node3 loadavg 5.1→9.0 的负载来源。
+**node3 只读（只跑用户态只读探针/只读采样，不改系统配置、不写盘）；node5 本批不动（不重编、不起 target）。**
+
+**A. 拉代码 + 探针编译（node3）**：
+- `git pull` 到最新（含新增 `doc/agents/debug/p339_disk_probe.c`）；按既有传输方式（去后缀中转）
+  把该源码放到 node3 `/tmp/p339_disk_probe.c`，记录 md5；
+- `gcc -O2 -o /tmp/p339_disk_probe /tmp/p339_disk_probe.c`，记录 rc；
+- 确认当前无 target：`pgrep -af 'build/bin/nvmf_tgt|reactor_0'`（预期为空）。
+
+**B. node3 负载核实（只读快照，B 前后各一次）**：
+```bash
+uptime; cat /proc/loadavg; nproc
+ps -eo pid,psr,pcpu,pmem,stat,comm --sort=-pcpu | head -20
+ps -eLo pid,tid,psr,pcpu,stat,comm --sort=-pcpu | head -25
+```
+记录 loadavg 基线 + CPU 占用 top 进程（pid/comm/psr/pcpu）；若存在明显 CPU 占用者，原样记录
+（不要杀别人的进程；若确认是既有项目/系统任务，注明）。
+
+**C. SSD 裸读时延（node3 用户态 O_DIRECT 只读，单在途 4KB，从 LBA 0 顺序读、读满盘回绕；绝不可写）**：
+```bash
+timeout 60 /tmp/p339_disk_probe --dev /dev/nvme0n1 --size 4096 --start-lba 0 --seconds 10 | tee /tmp/p339_disk_1.log
+# 重复一次：
+timeout 60 /tmp/p339_disk_probe --dev /dev/nvme0n1 --size 4096 --start-lba 0 --seconds 10 | tee /tmp/p339_disk_2.log
+```
+带回每条 `DISK read ...` 行 + `OUTLIER_COUNTS ...` + 全部 `OUTLIER ...` 行（最多 64 条原样带回）；
+若编译/权限/运行报错，原文带回。
+
+**D.（可选、只读）磁盘健康**：`nvme smart-log /dev/nvme0n1 2>&1 | head -30`
+（无 nvme-cli 则记录原文跳过）。
+
+**E. 收尾判读**：
+- 裸盘探针同样出现 p99.99 毫秒级（≥1ms）且 OUTLIER 时刻呈周期性（约 1s 一次）或集中 → 长尾来自
+  SSD/内核块层本身（与 SPDK/URMA 无关），下一批查盘（固件/GC/换偏移/换盘）；
+- 裸盘探针干净（p99.99 << 1ms 且无 >4ms 离群）→ 长尾由 node3 target（reactor_0/SPDK/URMA）或
+  node5 SPDK transport 引入，下一批做 target 侧停顿取证（P3-40）；
+- 带回 B 快照 + C 两次输出 + D 结果；注明「批次 P3-39 完毕」。
