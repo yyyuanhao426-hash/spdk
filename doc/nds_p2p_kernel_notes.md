@@ -324,8 +324,10 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   复测通过（见 §3.11）。
 - P3-38 长尾初分层：换核（core4/core8）与默认核 p99.99 均 ~4.1~4.4ms、-M cpu 同样有（4.2ms）→
   与 node5 调度/IRQ、HBM/NPU 无关；10s→30s p99.99 3.79~4.16ms 持平、max 12.2ms→187ms → 随机偶发长尾。
-- 下一步（P3-39）：长尾分层第二批——node3 裸盘 O_DIRECT 4KB 单在途读（p339_disk_probe.c，绕开 SPDK/URMA）
-  + node3 负载核实（P3-38 采样 loadavg 5.1→9.0）。
+- P3-39 长尾分层第二批：node3 裸盘 O_DIRECT 4KB 单在途读 p99.99 68us（无毫秒长尾；S.M.A.R.T. 健康）；
+  node3 常态 loadavg 3.3~4.6 为平台组件，P3-38 上升系 target reactor_0 本身 → SSD/块层排除。
+- 下一步（P3-40）：target/URMA 侧停顿取证——开现有 per-I/O trace（SPDK_URMA_TRACE=1）+
+  target 分阶段 dump（SPDK_URMA_TARGET_DUMP_SEC），判定长尾在 target 服务段内还是段外。
 
 ---
 
@@ -352,4 +354,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-28 | P3-36 | 自研 NDR 探针（node3 DRAM↔node5 HBM） | 全通 verify ok；真 NDR HBM read 4K/64K avg 2.836/3.627us；发现 2MB hal 大页被桥拒 -22 |
 | 2026-12-29 | P3-37 | bridge 支持 2MB hal 大页 → 重编 → NDR 2MB/16MB 复测 + NDS 冒烟 | ✅ 2MB/16MB 注册通过（64KB 切块 entries=32/256）；NDR read4K avg 2.34~2.40us、read64K 4.10~4.17us；NDS 读 T1b1 4KB p50 79.68 / p99.99 4218.88us；无 WARN/Oops |
 | 2026-12-29 | P3-38 | NDS 读长尾初分层：initiator 换核/重复/时长对照 + node3 target 只读采样 | 换核/core 与 -M cpu 均 ~4.1~4.4ms（p99.99 不变）；30s max 187ms；排除 node5 调度/IRQ；node3 采样 loadavg 5.1→9.0 待核实 |
-| 2026-12-29 | P3-39 | 长尾分层第二批：node3 裸盘 O_DIRECT 4KB 单在途读探针 + node3 负载核实 | ⏳ 待回执 |
+| 2026-12-29 | P3-39 | 长尾分层第二批：node3 裸盘 O_DIRECT 4KB 单在途读探针 + node3 负载核实 | 裸盘 p99.99 68us / avg 9.7us，无毫秒长尾（仅冷启动一次 6.5ms）；SMART 健康；node3 loadavg 3.3~4.6 为平台组件 → SSD/块层排除，长尾在 target/URMA/initiator 路径 |
+| 2026-12-29 | P3-40 | 长尾分层第三批：target/URMA 侧停顿取证（SPDK_URMA_TRACE=1 per-I/O trace + target 分阶段 dump） | ⏳ 待回执 |

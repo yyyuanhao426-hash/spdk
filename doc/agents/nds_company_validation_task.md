@@ -11924,3 +11924,78 @@ timeout 60 /tmp/p339_disk_probe --dev /dev/nvme0n1 --size 4096 --start-lba 0 --s
 - 裸盘探针干净（p99.99 << 1ms 且无 >4ms 离群）→ 长尾由 node3 target（reactor_0/SPDK/URMA）或
   node5 SPDK transport 引入，下一批做 target 侧停顿取证（P3-40）；
 - 带回 B 快照 + C 两次输出 + D 结果；注明「批次 P3-39 完毕」。
+
+### 回执导入 2026-12-29 #P339（批次 P3-39：node3 裸盘 O_DIRECT 只读探针 p99.99=68µs 无毫秒长尾；node3 负载基线核实）
+
+**判定：**
+- A 探针编译：源码 7e85dcf:doc/agents/debug/p339_disk_probe.c（5985B，md5 f9cde04401bdb95990aebb6cb800c664）；
+  gcc rc=0（二进制 71976B）；`/dev/nvme0n1` 为 root:disk 需读权限，用 `sudo -n` 跑；测前确认无 target/reactor_0。
+- B node3 负载核实（只读快照 前 09:46:06 / 后 09:46:49）：uptime up 4 days 23:28，nproc 308；
+  loadavg 3.35/4.09/4.63 → 4.40/4.25/4.66（常态 3.3~4.6，来自平台组件 nomad 11%、sshd 6.6%、
+  orchestrator 4.8%、containerd/node_exporter/vector/gmserver/consul/dockerd/redis 等，全部 ≤11% CPU、
+  分散多核，无单线程 >11%）；P3-38 期间 loadavg 5.1→9.0 的上升与 target 的 reactor_0（~195%CPU）吻合；
+  C 后无 target 仍 4.40。未杀任何进程。
+- C SSD 裸读（O_DIRECT 只读、单在途 4KB 顺序从 LBA 0，2×10s，errors=0；µs，avg/min/p50/p99/p99.9/p99.99/max）：
+  * run1 iters=1,012,970：9.812/9.160/9.300/17.600/67.258/68.578/6478.104；
+    OUTLIER_COUNTS gt_500us=2 gt_1ms=1 gt_4ms=1 gt_10ms=0 gt_50ms=0；
+    OUTLIER idx=2 t=0.000s lat=6478.104us（冷启动首几次 I/O）；idx=264138 t=2.958s lat=614.864us
+  * run2 iters=1,021,655：9.728/9.040/9.229/16.890/66.538/68.359/537.806；
+    OUTLIER_COUNTS gt_500us=2 gt_1ms=0 gt_4ms=0 gt_10ms=0 gt_50ms=0；
+    OUTLIER idx=580909 t=5.862s lat=537.806us；idx=581026 t=5.864s lat=520.357us
+  * 要点：p99.99≈68µs（比 NDS 4.1ms 低约 60 倍）；无毫秒级长尾（run1 仅冷启动 idx=2 一次 6.48ms，
+    run2 gt_1ms=0）；离群点无周期性（0.000/2.958s；5.862/5.864s）；吞吐约 101k IOPS，avg≈9.7~9.8µs。
+- D S.M.A.R.T.（只读）：critical_warning 0；温度 37°C（Sensor1 42°C）；available_spare 100%；
+  percentage_used 0%；media_errors 0；num_err_log_entries 0；power_on_hours 3833；已读 160.19TB。
+- E 判读：裸盘探针干净 → SSD 本体与内核块层无毫秒级长尾；NDS 读 p99.99 3.8~4.4ms / max 12~187ms 不是 SSD
+  造成；长尾由 node3 target（reactor_0 / SPDK nvmf / URMA transport）或 node5 SPDK transport 引入。
+- 清理：node3 无残留进程/未起 target、只读未改配置不写盘；保留 /tmp/p339_disk_probe* 与日志；node5 本批未动。
+
+### 指令 2026-12-29 #155：批次 P3-40（长尾分层第三批：target/URMA 侧停顿取证——开现有 per-I/O trace + target 分阶段 dump）
+
+**背景**：P3-39 证明 SSD 裸读干净（p99.99 68µs、无毫秒长尾；SMART 健康；node3 常态 loadavg 3.3~4.6 为
+平台组件，P3-38 的 loadavg 上升即 target reactor_0 本身）。长尾必在「target 服务段 / 胶囊投递 /
+响应回程 / initiator 轮询」之一。SPDK 源码已有现成插桩（**无需重编**）：
+- target：`SPDK_URMA_TRACE=1` 采集 per-I/O rx trace（CSV：seq,qid,cid,opcode,length,peek_tick,parse_tick,
+  rsp_tick,peek_to_parse_ticks；环形 8192 条；在**新连接进入 round reset** 或 transport 销毁时 dump）；
+  `SPDK_URMA_TARGET_DUMP_SEC=N` 每 N 秒 dump 分阶段聚合（W4p/W4a/W4b/W5/W6/W7/W8/W9/push C2H/W10/
+  release/TOTAL 的 avg+total+breakdown%）。
+- initiator：`SPDK_URMA_TRACE=1` 时 urma_perf 结束打印 per-I/O tx trace（CSV：seq,qid,cid,opcode,
+  length,submit_tick,send_end_tick；环形 8192）；同时每轮都打印 timing breakdown（register/submit/
+  completion_wait/release/TOTAL）。
+**node3：仅起/停现有 target（用 env 开启 trace；不改配置、不重编）；node5：仅跑 urma_perf（加 env，不重编）。**
+
+**A. node3 起 target（带 trace + 分阶段 dump，stdout 落盘）**：
+按既有 p308 启动方式（p308_tgt.json + eid_index=6，aio0=/dev/nvme0n1，4420），在启动命令前加两个 env：
+```bash
+SPDK_URMA_TRACE=1 SPDK_URMA_TARGET_DUMP_SEC=5 <既有 target 启动命令> > /tmp/p340_tgt.log 2>&1 &
+# 确认 4420 LISTEN + env 确实进入 target 进程（需要则用实际 pid）：
+tr '\0' '\n' < /proc/$(pgrep -f 'build/bin/nvmf_tgt' | head -1)/environ | grep -E 'SPDK_URMA_(TRACE|TARGET_DUMP_SEC)'
+```
+
+**B. node5 跑 urma_perf 10 轮 `-t 1`（每轮会触发 target dump 上一轮 rx trace；最后一轮由停 target 触发）**：
+```bash
+export SPDK_URMA_TRACE=1
+P=./build/examples/urma_perf
+for i in $(seq 1 10); do
+  $P -M npu -T 1 -b 1 -o 4096 -t 1 -w read \
+    -r "trtype:URMA adrfam:IPv4 traddr:141.61.84.149 trsvcid:4420 subnqn:nqn.2026-01.io.spdk:urma-gpu-test" \
+    > /root/p340_run$i.log 2>&1
+  echo "run$i rc=$?"; grep -E "latency_us|errors=" /root/p340_run$i.log | head -3
+done
+```
+（说明：rx trace 环形 8192 条 ≈ 0.8s I/O；`-t 1` 一轮 ≈ 1s、约 10k 条，ring 覆盖该轮大部分，多轮累计覆盖率。）
+
+**C. 分析（节点上统计，带回摘要 + 少量原文行）**：
+1) target 分阶段 dump（/tmp/p340_tgt.log）：带回各轮 `==== URMA target timing breakdown (hz=...) ====` 块
+   **完整原文**（约 15~20 行/块，最多 10 块）；重点看 W4a/W4b/W9 exec(SSD)/push JFC wait(C2H)/W10/TOTAL 的
+   avg/total 与 breakdown%。
+2) target rx trace（同 log 中 CSV 块）：用 python3/awk 按 hz 换算，对每块统计：
+   `rows=N service(rsp-parse)_max=..us p99.99=..us gt_1ms=..  peek(parse-peek)_max=..us`，并**原样带回所有
+   service > 500µs 的行**（最多 20 行，含 seq/qid/cid/peek/parse/rsp/换算后 µs）。
+3) initiator 每轮 log：带回 `latency_us` 行 + 该轮 `==== URMA timing breakdown ====` 块（含 breakdown%）；
+   tx trace CSV 在 log 尾部，统计 submit→send_end 的 max 并列出 >500µs 行（若有）。
+4) /tmp/p340_tgt.log 与 /root/p340_run*.log 留节点（给出路径即可）；若某轮 trace 未 dump 或字段为 0，
+   记录实际现象不要死磕。
+
+**D. 收尾**：停 target；清理 env；保持 node5 直通态；在不落盘的窗口内 dmesg 确认无 WARN/Oops。
+注明「批次 P3-40 完毕」。
