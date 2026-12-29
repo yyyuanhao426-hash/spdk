@@ -387,4 +387,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-46 | P3-45 补做：GDR shuffle_seed 口径（N=402,600 keys/1.5358TiB）4MB 1/1 顺序/随机各 60s | ✅ seq avg 124.081/p99.99 142.187µs；rand avg 123.555/p99.99 141.066µs；wrap=1；尾部收敛；⚠ 比 P3-45 的 85.6µs 高 45%（min 仍 85.5），待定位 |
 | 2026-12-29 | P3-47 | NDR 4MB 124µs vs 85.6µs 差异定位：NUMA/内存放置归因 | ✅ 主因=server 内存类型：shmem/MAP_SHARED ~118~140µs vs 私有 anon ~85.4~86.0µs（同节点 c4c 85.603 vs c6 140.031）；NUMA 次要 +9µs；HBM 缓冲/数据集大小无关；node3 udmac0d1e2 在 NUMA1 |
 | 2026-12-29 | P3-48 | NDR 正式口径定稿：私有 anon N/3=134,200 keys/524.2GiB 绑 node1；seq/rand 各 3 轮×60s + local/far anon 小对照 | ✅（3 轮均值/中位数）seq avg 85.635 / p99.99 92.808µs；rand avg 85.969 / p99.99 93.297µs；NUMA<0.2µs；fill 32 线程 6.2s；wrap=5（N/3 口径） |
-| 2026-12-29 | P3-49 | NDS 裸 SPDK 4MB/8MB 1/1 顺序读：npu / npu-staged / cpu（对齐 GDR 裸 SPDK 4MB b1T1） | ⏳ 待回执 |
+| 2026-12-29 | P3-49 | NDS 裸 SPDK 4MB/8MB 1/1 顺序读：npu / npu-staged / cpu | ❌ 无数据：8 格全部被 urma_perf 预检拒（I/O > 131072）；根因 target URMA transport 默认 max_io_size=131072（lib/nvmf/urma.c:928，p308_tgt.json 未配）；client env 默认 131072 且受 min(local, remote) 压制 |
+| 2026-12-29 | P3-50 | NDS 4MB/8MB 1/1 顺序读复跑：授权改 p308_tgt.json 加 max_io_size=8388608（备份）+ client 设 SPDK_URMA_MAX_IO_SIZE=8388608 | ⏳ 待回执 |

@@ -12731,3 +12731,56 @@ sudo -n env LD_LIBRARY_PATH=/home/l00955908/nds_work/deps/usr/lib64:/usr/lib64 \
 每条带回完整 `latency_us` 行、预检/errors；每条后 dmesg 检查（无新 WARN/Oops）。
 
 **C. 收尾**：停 target；保持 node5 直通态；dmesg 无异常；带回全部时延行与判读。注明「批次 P3-49 完毕」。
+
+### 回执导入 2026-12-29 #P349（批次 P3-49：NDS 裸 SPDK 4MB/8MB 1/1 读全部在预检被 128KiB MDTS 拦下，无时延数据；根因= target URMA transport 默认 max_io_size=131072，且 client env 受 min 压制）
+
+**判定：**
+- A node3 target：core 17/49 各 0.0% busy；pid 800214，4420 LISTEN；reactor_17 psr17 / reactor_49 psr49 /
+  urma_bond_wrk psr17 / dpdk-intr psr28；无 SPDK_URMA_* env；/tmp/p349_tgt.log。
+- B node5 8 格（`-T 1 -b 1 -w read -t 10`，unset trace）：a1 npu 4MB、a1' +env、a2 npu 4MB 二次、b1 npu 8MB、
+  b2 npu 8MB +env、c npu-staged 4MB、d cpu 4MB、e1 cpu 8MB、e2 cpu 8MB +env —— **全部 RC=1**，
+  输出 `I/O size must be sector-aligned and no greater than 131072`，无 latency_us / 预检 / completed 行；
+  无新 WARN；dmesg 无新增。
+- 根因（只读定位，未改文件）：
+  * target 硬默认：`lib/nvmf/urma.c:928 opts->max_io_size = 131072;`（nvmf_urma_opts_init）；urma.c 仅
+    TRACE/DUMP_SEC/IMPORT_CACHE 三个 getenv，无 max io 覆盖；`p308_tgt.json` 的 nvmf_create_transport 未带 max_io_size。
+  * MDTS 上报：`lib/nvmf/ctrlr.c:3267 cdata->mdts = spdk_u32log2(transport->opts.max_io_size / 4096)` → 5 → 128KiB。
+  * client env 被压回：`lib/nvme/nvme_urma_common.c:198 opts->max_io_size = spdk_urma_env_u32("SPDK_URMA_MAX_IO_SIZE", 131072)`
+    + `lib/nvme/nvme_urma.c:598 spdk_min(uqpair->max_io_size, remote.max_io_size)`（target HELLO_RSP 广告 131072）
+    → 设 8388608 仍被压到 131072（实测一致）。
+  * 拒绝点：`examples/nvme/urma_perf/urma_perf.c:1244-1248` 的 `g_io_size > spdk_nvme_ns_get_max_io_xfer_size(g_ns)`，
+    在 prepare_workers（建连后、分配缓冲前）→ 与 `-M` 无关，4MB/8MB 同因失败。
+- C 收尾：target 已停、4420 not listening、/tmp/p308_rpc.sock 删；/tmp/p349_tgt.log 保留 202 行、rx trace 0、
+  无 error/fail/abort/WARN；node3 dmesg 无新增；node5 无残留、直通态保持、无新 WARN/Oops。
+- 待 dev 决策：是否授权改 `p308_tgt.json` 的 nvmf_create_transport 加 `"max_io_size": 8388608`（并注意 client
+  也要 `SPDK_URMA_MAX_IO_SIZE=8388608`，否则 client 默认仍 131072 被 min 压回）重跑；或先测 ≤128KiB 基线。
+
+### 指令 2026-12-29 #165：批次 P3-50（NDS 4MB/8MB 1/1 顺序读复跑：授权改 p308_tgt.json 加 max_io_size=8388608（先备份）+ client 设 SPDK_URMA_MAX_IO_SIZE=8388608）
+
+**背景**：P3-49 8 格全部被读预检拒绝（`no greater than 131072`）。根因已定：target URMA transport 默认
+`max_io_size=131072`（`lib/nvmf/urma.c:928`，p308_tgt.json 未配置）；client 侧 `SPDK_URMA_MAX_IO_SIZE` 默认 131072
+且被 `min(local, remote)` 压制。**本批授权修改 node3 的 `p308_tgt.json`（只改配置，先备份）+ node5 命令行加 env，
+不改 SPDK 源码。** 目标：拿到 NDS 裸 SPDK 4MB/8MB 1/1 顺序读时延（对齐 GDR 裸 SPDK 4MB b1T1：213 / 168.7µs）。
+
+**A. node3：备份 + 配置 + 起 target（idle 核、无 trace）**
+1) 备份 `run/p308_tgt.json` → `p308_tgt.json.p349bak`（记录 md5）。
+2) 在 `nvmf_create_transport` 的 URMA transport 项中加 `"max_io_size": 8388608`（若 JSON 中该 transport 条目里已有
+   `max_io_size` 则改为 8388608；保持 JSON 合法）。记录修改前后 diff、新 md5。
+3) 先确认 core 17/49 仍 idle，再按 P3-43 命令起 target（`-m [17,49] -c .../p308_tgt.json -r /tmp/p308_rpc.sock`，
+   不带 SPDK_URMA_TRACE/DUMP_SEC）；确认 4420 LISTEN、reactor psr∈{17,49}。
+4) 用 RPC 或日志确认新 max_io_size 已生效（如能查 nvmf transport opts / mdts 期望 = log2(8388608/4096)=11 → 8MiB；
+   若启动报错或 JSON 被拒，恢复备份并原文带回）。
+
+**B. node5 读矩阵（均 `-T 1 -b 1 -w read -t 10`，unset SPDK_URMA_TRACE；**每条都带** `SPDK_URMA_MAX_IO_SIZE=8388608`，
+沿用 SPDK_URMA_EID_INDEX=6 / DEV_NAME=udmac0d1e2 / ascend env / LD_LIBRARY_PATH / `./build/examples/urma_perf`）**：
+1) `-M npu -o 4194304`（第 1 次）
+2) `-M npu -o 4194304`（第 2 次）
+3) `-M npu -o 8388608`
+4) `-M npu-staged -o 4194304`
+5) `-M cpu -o 4194304`
+6) `-M cpu -o 8388608`
+（8MB 若仍被其它上限拦，原文带回并跳过该项，不要改代码；4MB 若能通继续。）
+每条带回完整 `latency_us` 行（avg/min/p50/p90/p99/p99.9/p99.99/max）、预检/errors、RC；每条后检查 dmesg 无新 WARN/Oops。
+
+**C. 收尾**：停 target；**保留**修改后的 p308_tgt.json（记录 md5/diff，不回滚）；保持 node5 直通态；带回全部输出。
+注明「批次 P3-50 完毕」。
