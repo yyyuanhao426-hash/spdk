@@ -13023,3 +13023,40 @@ node3 dmesg 只读（不改系统、不杀他人进程，如看到异常 URMA �
   target 内 22/28/39µs + client−target 61~68µs）；target 内 W9 随尺寸线性（12.7→27.5µs）、rsp 固定 ~7µs、push 2.2→4.8µs。
   与 P3-43 旧配置 4K（87.6~92.6µs）一致 → 新 iobuf/max_io_size 配置未改变小 IO 结果。
 - 待 dev 决策：是否拆「client−target ~65µs 固定开销」或按现状收口做总表（dev：已收口进基线总表；拆 client 侧需 dev 加打点，待用户定优先级）。
+
+### 指令 2026-12-29 #170：批次 P3-55（补齐 NDR 4MB 1/1 的两条未测路线：① host DRAM 目的（`--local-mem host`）；② staged（读入 node5 host DRAM 后 `aclrtMemcpy` HtoD 到 HBM））
+
+**背景**：NDR 4MB 1/1 的 HBM 直连路线已定稿（P3-48：seq avg 85.635 / rand 85.969µs，私有 anon、N=134,200 keys/524.2GiB、3 轮×60s）。
+为与 NDS 的三条内存路线（`-M npu` / `-M npu-staged` / `-M cpu`）对称，本批补 NDR 4MB 的 **host 目的** 与 **staged** 两条路线。
+**只测 4MB，不测小包；口径沿用 P3-48（私有 anon 数据集、3 轮 seq + 3 轮 rand × 60s）。**
+
+**A. 探针（基于现有 `scripts/p346_ndr_keys_probe.c`，md5 89edb560…，49271B；两端同源）**
+1) **host 路线**：`--local-mem host`（若当前版本不支持，则按 P3-36 的宿主分支补回：client 用 `posix_memalign` 4MB 缓冲、
+   直接 URMA READ、verify 用 memcmp）；启动时记录 `local=host`。
+2) **staged 路线**：新增 `--staged`（或 `--local-mem staged`）：
+   - client 同时准备 host 接收缓冲（4MB，posix_memalign）与 HBM 目标（`aclrtMalloc(4MB)`，无需 register_seg）；
+   - 每笔：URMA READ（远端 → host 缓冲，1/1 单在途）轮询完成后 → `aclrtMemcpy(hbm_dst, host_buf, 4MB, H2D)` 同步拷贝；
+   - 计时分开记录：`read_us`（post→poll，现口径）、`copy_us`（aclrtMemcpy）、`total_us` = read + copy；
+   - 输出：保留现有 `NDR read ... avg/...` 行（read 口径），另加：
+     `NDR staged_copy size=4194304 avg_us=.. p50_us=.. p99_us=..`
+     `NDR staged_total size=4194304 avg=.. min=.. p50=.. p90=.. p99=.. p99.9=.. p99.99=.. max=.. usec verify=ok`
+   - verify 不进计时循环：host 缓冲按现有 preflight+首末抽样 memcmp（读回数据正确即可）；staged 可对 HBM 目标做 1 次
+     `aclrtMemcpy` D2H 抽样校验（可选，记录）。
+3) 其余参数不变：`--num-keys`、`--shuffle-seed`、`--len`、`--alloc-anon`、`--membind`、`--rounds`、`--hbm-len`。
+   源码改动后两端同步（scp 无后缀+mv 恢复，md5 校验一致），gcc rc=0。
+
+**B. 正式两路线（各 3 轮 seq + 3 轮 rand，每轮 60s，共 6 轮/路线；与 P3-48 完全同配置）**
+- server（node3，两条路线各起一次）：
+  `numactl --cpunodebind=1 --membind=1 /tmp/p347_ndr_keys_probe --role server --port 18650 --op read --size 4194304
+   --num-keys 134200 --fill-children 32 --alloc-anon --rounds 6`
+  （或测试侧现用同名二进制/端口；记录 fill 耗时、numa_maps/move_pages 落点 N1；`--rounds 6` 复用同一数据集不重写。）
+- client（node5，两条路线分别跑 6 轮，seq/rand 交替）：
+  1) host 路线：`--role client --peer 141.61.84.149 --port 18650 --op read --size 4194304 --num-keys 134200
+     --shuffle-seed <0|1> --len 60 --local-mem host`
+  2) staged 路线：同上但 `--staged --local-mem host`（或 `--local-mem staged`，按 A 的实现）。
+  每轮带回完整 `NDR ...` 行（read + staged_copy(如有) + staged_total）、verify、wrap_count、iters；全部 verify=ok、
+  client_rc=0；每条/每轮后 dmesg 无新 WARN/Oops。
+
+**C. 带回与汇总**：两条路线各自 3 轮的汇总（dev 侧会按 GDR 口径整合：avg=3 轮均值、分位=3 轮中位数；你也可以直接给 6 轮原始行）；
+fill/注册耗时、页面落点、verify 抽样；是否改动了探针（给出最终源码 md5/大小）；收尾清理（target 不涉及；node3/server 停、
+端口释放、内存回收；node5 无残留、直通态保持）。注明「批次 P3-55 完毕」。
