@@ -12096,3 +12096,103 @@ done
 4) 若表头未变/字段缺失/全 0：原样报告并停，不要死磕。
 
 **E. 收尾**：停 target；确认无残留；保持 node5 直通态；dmesg 无新异常。注明「批次 P3-41 完毕」。
+
+### 回执导入 2026-12-29 #P341（批次 P3-41：13 列 rx trace 生效——4 笔 >500µs 长尾全部由 target W9 exec→cpl(SSD) 独占 1.8~4.2ms；其余阶段 ≤18.7µs）
+
+**判定：**
+- A 源码/重编（node3）：`lib/nvmf/urma.c`（79654B，md5 a126da76ef78c5a8d9d144497669371c；grep rsp0_tick=6、
+  exec_tick=18）覆盖到位；旧 urma.c 备份 /tmp/urma.c.p340bak；旧二进制 build/bin/nvmf_tgt.p340bak
+  （14854384B md5 acb0056c67934e171ff617eebc74880c）；`make -C lib/nvmf -j16` LIB_RC=0（仅既有 -Wformat 警告）、
+  `make -C app/nvmf_tgt -j16` APP_RC=0；新 nvmf_tgt 14855040B md5 22f8daccf8e7f2c5ec9887f440d00201。
+- B target（pid 1705973，4420 LISTEN，env SPDK_URMA_TRACE=1 + SPDK_URMA_TARGET_DUMP_SEC=5 生效）；rx trace
+  13 列表头生效（24 个 trace 块、57 个 breakdown 块）。node5 unset SPDK_URMA_TRACE，12 轮
+  `-M npu -T1 -b1 -o4096 -t1 -w read` 全部 rc=0/errors=0；各轮 latency_us（avg/p50/p99/p99.9/p99.99/max）：
+    1: 258.214/330.240/371.200/427.520/2058.240/2050.930
+    2: 233.775/146.560/368.640/417.280/3563.520/3561.910
+    3: 271.588/330.240/384.000/419.840/468.480/467.750
+    4: 314.673/332.800/386.560/4485.120/16302.080/16270.560
+    5: 286.696/332.800/376.320/442.880/2867.200/2861.750
+    6: 235.307/323.840/363.520/389.120/432.640/432.510
+    7: 300.071/332.800/391.680/419.840/499.200/497.490
+    8: 305.830/332.800/371.200/460.800/8355.840/8330.230
+    9: 170.641/133.120/358.400/409.600/537.600/535.760
+    10: 229.282/140.800/368.640/522.240/3481.600/3471.890
+    11: 265.604/330.240/381.440/417.280/424.960/424.020
+    12: 262.808/327.680/378.880/417.280/494.080/492.330
+  * 注：target 仍带 SPDK_URMA_TRACE=1，基线 3.2k~5.8k IOPS、avg 171~315µs，仍低于无 trace 的 P3-38（10k / 98~111µs）。
+- C 13 列分段统计（opcode=2 且 exec/cpl/push/rsp0/rsp 全非 0，n=47075，hz=100000000；µs，avg/p50/p99/p99.9/p99.99/max）：
+  * w4=exec−parse：2.3/2.2/3.0/6.6/23.6/53.6
+  * w9=cpl−exec(SSD)：59.8/57.5/71.2/87.3/174.8/4160.4
+  * wpost=push−cpl：0.3/0.3/0.8/1.3/2.8/14.9
+  * wpush=rsp0−push：2.4/2.4/2.6/5.2/24.0/57.8
+  * w10=rsp−rsp0：7.7/7.5/11.2/23.8/50.3/392.3
+  * total=rsp−parse：72.5/70.1/88.1/109.9/310.3/4186.5
+- C2 全部 total>500µs 行（共 4 行，均 op=2/4KB/qid=1/cid=0）分段（µs）：
+  * blk#1 seq=108：w4=2.4 w9=1781.7 wpost=2.5 wpush=2.8 w10=17.4 total=1806.8
+  * blk#4 seq=459：w4=2.2 w9=4160.4 wpost=2.8 wpush=2.4 w10=18.7 total=4186.5
+  * blk#5 seq=764：w4=2.3 w9=2599.2 wpost=0.3 wpush=2.4 w10=7.9 total=2612.2
+  * blk#10 seq=187：w4=2.2 w9=3203.5 wpost=0.3 wpush=2.4 w10=8.1 total=3216.5
+  → w9 占 98.9~99.9%；w4/wpost/wpush/w10 全部 ≤18.7µs。
+- C3 次大行（150~500µs）：seq=698 total 463.9（w9 66.8、w10 392.3）；seq=2984 310.3（w9 67.0、w10 238.3）；
+  seq=2669 248.5（w9 232.1）；seq=765 186.5（w9 174.8）；seq=5171 160.9（w9 144.7）；seq=911 158.3（w9 145.6）。
+- C4 每轮 target breakdown：W9 avg 59.33~60.76µs、push 2.34~2.36µs、W10 7.45~8.01µs、TOTAL 69~70µs；
+  breakdown：parse=3.1%、exec=84.7~85.7%、push=3.3~3.4%、rsp=10.5~11.4%（buf/import/reg/jfc/release≈0）。
+- C5 initiator max vs target trace max：正常差 110~375µs；但 run2/4/8 差 3.4~12.1ms
+  （run2 initiator 3561.9 vs target 123.0；run4 16270.6 vs 4186.5；run8 8330.2 vs 158.3）
+  → initiator-only 长尾，target trace 无对应 ms 行，差额在 submit 还是 completion_wait 未验证。
+- D 收尾：target 已停，无残留；node5 dmesg 无异常；直通态保持；证据副本 run/p341_*。
+
+**判读**：4 笔 >500µs 长尾全部由 target W9（exec→bdev/SSD 完成回调）独占（1781.7/2599.2/3203.5/4160.4µs），
+其余阶段可忽略；全部 47075 条 w9 avg 59.8 / p99 71.2 / p99.9 87.3 / p99.99 174.8 / max 4160.4µs。w10 偶有
+238/392µs；run2/4/8 有 3.4~12.1ms initiator-only 超出且 target 无对应行。两者均与「node3 target reactor
+线程被 CPU 抢占/停顿」假设一致（W9 内停顿算进 w9；胶囊到达前/响应发出后的停顿只体现在 initiator 侧）。
+
+### 指令 2026-12-29 #157：批次 P3-42（长尾主因取证：target reactor 线程是否被抢占——核归属/上下文切换 + 换空闲核复测）
+
+**背景**：P3-41 把 4 笔 >500µs 长尾全部归因到 W9（exec→bdev 完成回调等待，1.8~4.2ms），其余阶段 ≤18.7µs；
+同时 3 轮 initiator max 比 target trace max 多 3.4~12.1ms（target 无对应行）。两者共同指向一个假设：
+**node3 上 target 的 reactor 线程被抢占/停顿**——停顿发生在 W9 内就计入 w9；发生在 target 收到 capsule 前
+或响应发出后则只体现为 initiator 侧长尾。当前 target 用 `-m 0x3`（core0+1），node3 有平台组件
+（nomad/orchestrator/sshd 等）和中断，P3-39 曾见 reactor 在 CPU0。
+本批验证：① reactor 线程实际在哪个核、该核上还有谁；② reactor 线程 `nonvoluntary_ctxt_switches` 是否随
+测试增长；③ 把 target 换到**空闲核**上重测，看 w9 长尾与 initiator-only 长尾是否消失。
+**node3 可动（仅以不同 `-m` 启动现有 nvmf_tgt，不改代码/不重编）；node5 只跑 urma_perf（unset SPDK_URMA_TRACE）。**
+
+**A. node3 找空闲核（只读）**：
+```bash
+nproc; cat /proc/loadavg
+ps -eLo psr | sort -n | uniq -c | sort -n | head -15      # 每核线程数，找最空的核
+ps -eLo pid,tid,psr,pcpu,stat,comm | sort -k3 -n | head -30
+```
+选一对**空闲核** c1,c2（避开 0/1 与高占用核；用 `python3 -c "print(hex((1<<c1)|(1<<c2)))"` 算掩码 MASK，
+记录 c1/c2/MASK）。优先选 <64 的核（若都忙再放宽）。
+
+**B. 两场景复测（target 都按 P3-41 同款带 trace 启动；每场景先 1 轮 `-t 10` 对照 + 随后 8~12 轮 `-t 1`）**：
+
+场景 A（默认核 `-m 0x3`，8 轮 `-t 1` + 1 轮 `-t 10`，作本批同期对照）：
+```bash
+# 起 target（同 P3-41，仅核掩码 -m 0x3），日志 /tmp/p342_a_tgt.log
+# 找到 reactor 线程：ps -eLo pid,tid,psr,pcpu,stat,comm | grep -E 'reactor|nvmf'
+# 记录 reactor tid 的 /proc/<tid>/status | grep ctxt_switches（测试前/后各一次；若多线程都记）
+# node5: unset SPDK_URMA_TRACE；跑 1 轮 -t 10 + 8 轮 -t 1（读 4KB T1 b1），每轮 log /root/p342_a*.log
+```
+场景 B（空闲核 `-m $MASK`，12 轮 `-t 1` + 1 轮 `-t 10`）：
+```bash
+# 停 A 的 target；用 -m $MASK 起 target（日志 /tmp/p342_b_tgt.log）；
+# 确认 reactor 线程 psr ∈ {c1,c2} 且这两个核上无其它活跃线程；
+# 记录 reactor tid 的 ctxt_switches 前后值；node5 跑 1 轮 -t 10 + 12 轮 -t 1，log /root/p342_b*.log
+```
+（若 `-m $MASK` 启动失败/报 core 策略错误，原样报告并跳过 B。）
+
+**C. 分析（节点 python3，方法同 P3-41 13 列 trace）**：
+对两场景各块 trace（opcode==2 且 5 个 tick 均非 0）：
+1) 统计 w4/w9/wpost/wpush/w10/total 的 avg/p99.9/p99.99/max；
+2) 列出全部 total>500µs 行及分段（原样行字段）；若无，列出 total 最大 5 行；
+3) 列出每轮 initiator `latency_us` 行 + initiator max 比 target trace max 大 >1ms 的轮次；
+4) 带回 reactor 线程 tid/psr/ctxt_switches 前后值（voluntary/nonvoluntary 增量）与每场景 -t 10 的 latency 行。
+5) 若 B 起不来或 trace 无数据，原样报告。
+
+**D. 收尾**：停 target；无残留；保持 node5 直通态；dmesg 无新异常。注明「批次 P3-42 完毕」。
+
+**E. 判读规则（供 dev）**：B 的 >500µs 行消失且 w9 分布下降 → reactor 被 CPU 抢占/共享核是长尾主因（优化=
+给 target reactor 绑独占核）；B 仍出现且量级相同 → 不是核抢占，下一批进 kernel AIO/bdev_aio 内部拆解。
