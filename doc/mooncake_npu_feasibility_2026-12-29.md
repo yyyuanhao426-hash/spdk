@@ -1,0 +1,185 @@
+# Mooncake NPU 适配可行性评估（2026-12-29）
+
+> 目的：评估把 GDR/GDS 那套 Mooncake 应用栈（scenario a/b/c/d、`stress_cluster_bench`）搬到
+> 我们的昇腾 950PR（node5，HBM 直通）+ node3（SSD/内存 provider）上，需要改哪些代码、哪些可直接复用，
+> 以及第一版"a 场景直读（远端内存 → NPU HBM）"的最小改动清单。
+> 参考仓库：本地 `D:\gds性能\repos\Mooncake`（分支 `nof-urma-v2-bench-merge` @ `d371e22`；
+> GDR 部署分支 `supercache-snapshot-nof` @ `ed89beb7`）；本侧 SPDK fork `d:\NDS\spdk-urma`（`nds_v2`）。
+
+## 0. 结论（TL;DR）
+
+- **可行；不是从零开发**：Mooncake 主体（master / client / `stress_cluster_bench` / NoF-over-URMA 栈 / Transfer Engine UB transport /
+  SPDK URMA 的 accelerator-memory provider 框架）都已具备；**Mooncake 已有一套 Ascend 适配（`USE_ASCEND`：`AscendAcceleratorDevice`）**，
+  只是 GPU Direct 的两处数据面（Store NoF 的 CUDA memory domain、Transfer Engine UB 的 CUDA HBM/直写）还是 CUDA 专用。
+- **主工作量**：把这两处 GPU Direct 的"设备内存分配 / 指针识别 / 拷贝 / 注册"从 CUDA 换成 Ascend ACL + 我们已有的
+  `is_gpu_seg=1` + `udma`/`udma_npu_bridge` peer-memory 路径；以及解决构建/依赖（aarch64 无 CUDA、SPDK fork 的 NoF 分支合并）。
+- **可直接复用的关键底座**：
+  1. 我们的 SPDK fork 已有 `SPDK_NVME_URMA_MEM_NPU` 内存类型与 provider 回调框架（`include/spdk/nvme_urma.h`），且
+     `lib/nvme/nvme_urma_common.c` 对非 HOST 类型在无 dmabuf 时直接走 `is_gpu_seg=1` 的 `urma_register_seg`；
+     NDS/NDR 的 4MB/2MB/16MB HBM 注册与读写已验证该路径；
+  2. `examples/nvme/urma_perf/urma_perf_npu.c` 里已有一个可跑通的 **NPU memory provider** 实现样例（pin/unpin + peer-memory）；
+  3. Mooncake 侧 `mooncake-store/src/device/ascend_accelerator_device.cpp` 已实现 `aclrtPointerGetAttributes` /
+     `aclrtMemcpy` / `aclrtMallocHost` 等基本 abstraction；`Transfer Engine` 的 URMA 段注册已支持 `is_gpu_seg`
+     （`urma_endpoint.cpp` 按 `UbMemoryRegionType::kGpu` 置 `is_gpu_seg=1`，无需改）。
+- **估计改动面**：核心新增/修改约 10~13 个文件（Store 侧 6~7、Transfer Engine 3~4、bench 1、CMake 2~3），
+  以分支条件和 NPU provider/allocator 为主，不触碰 Mooncake master/元数据/NoF 协议本身。
+- **最大集成风险**：Mooncake 的 NoF 需要它自己那套 SPDK 分支（含 `lib/nof` / NoF target 等，我们当前 `spdk-urma` 树
+  **没有** `lib/nof`）；而我们的 `MEM_NPU` provider 支持在 `spdk-urma` 分支上。c/d 场景（NoF）需要把两边合并：
+  要么在 GDR 的 NoF SPDK 树里 backport 我们的 MEM_NPU provider 改动（少量），要么把 NoF 模块/NoF target 移植到我们的 fork。
+
+## 1. 现状盘点：哪些已经有、哪些还是 CUDA-only
+
+### 1.1 已有的 Ascend 基础（可直接用/小改）
+
+| 已有物 | 位置 | 说明 |
+|---|---|---|
+| `AcceleratorVendor::kAscend` + `AscendAcceleratorDevice` | `mooncake-store/src/device/ascend_accelerator_device.cpp` | `USE_ASCEND/USE_ASCEND_DIRECT/USE_UBSHMEM` 下编译；`ProbeAvailable`（`aclrtGetDeviceCount`）、`QueryPointer`（`aclrtPointerGetAttributes` → `ACL_MEM_LOCATION_TYPE_DEVICE`）、`Copy`（`aclrtMemcpy` H2D/D2H/D2D/H2H）、`AllocatePinnedHost`（`aclrtMallocHost/aclrtFreeHost`） |
+| `AcceleratorDevice` 基类 | `mooncake-store/include/device/accelerator_device.h` | 有 `ProbePointerStrict` 虚函数；**Ascend 实现未 override**（默认返回 `kNotDevice`）——NoF 严格探测会把 NPU HBM 当 host（必须补，见 §3） |
+| `USE_ASCEND` 构建入口 | `mooncake-common/common.cmake` L88-90、L450-499；`mooncake-store/src/CMakeLists.txt` L520-527 | `USE_ASCEND=ON` 时定义宏、加 `$ENV{ASCEND_PATH}/include`、链接 `ascendcl`（只链到 `mooncake_store`/`mooncake_client`，transfer_engine 侧尚需补） |
+| Ascend transport（HCCS 直连，非 UB） | `mooncake-transfer-engine/src/transport/ascend/ascend_direct_transport.cpp`（tent 另有 `tent/src/transport/ascend`） | 用于昇腾直连/HCCL 场景，**不覆盖**我们的 UB/URMA 数据面（我们的 a/b 走 `kunpeng_transport` UB transport） |
+| SPDK URMA provider 框架 | `spdk-urma/include/spdk/nvme_urma.h` L14-21（`SPDK_NVME_URMA_MEM_NPU`）、L51-74（provider 回调）、L88-93（register/unregister） | 已预留 NPU 类型；provider 支持 `pin/unpin/export_dmabuf/get_segment_info/get_ra_jetty_info` |
+| SPDK 注册实现 | `spdk-urma/lib/nvme/nvme_urma_common.c` L264-297、L398-533 | 非 HOST 类型：pin →（dmabuf 可选）→ `cfg.is_gpu_seg = (type!=HOST)` → `urma_register_seg`（kernel `udma` 走 `udma_npu_bridge` peer-memory）；无 provider/dmabuf 时按 `is_gpu_seg=1` 直接注册 |
+| NPU memory provider 样例 | `spdk-urma/examples/nvme/urma_perf/urma_perf_npu.c` L1079-1284 | `g_npu_provider`（`type=SPDK_NVME_URMA_MEM_NPU`，pin 校验地址、unpin；无 dmabuf；`get_segment_info` 在无 libnds/RA 时返回 -ENODEV → SPDK 回退 `urma_register_seg` + `is_gpu_seg=1`，即 NDS/NDR 正在跑的实际路径） |
+| URMA 段 `is_gpu_seg` | `mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp` L330-400 | 已按 `UbMemoryRegionType::kGpu` 设 `seg_cfg.is_gpu_seg=1`、64KB 对齐；CMake 探针 `HAVE_URMA_SEG_CFG_IS_GPU_SEG`（`kunpeng_transport/CMakeLists.txt` L30-52）；**NPU 可原样复用**（我们 UMDK gds 分支支持该字段） |
+| 已打通的内核/驱动侧 | node5：`udma.ko` + `udma_npu_bridge.ko`；`aclrtMalloc` HBM 经 peer-memory 直通 | NDS/NDR 已实测：2MB/16MB HAL 大页、64MB HBM 缓冲、4KB/64KB/4MB 读写均通过 |
+
+### 1.2 还是 CUDA-only 的点（需要改）
+
+**A. Store NoF GPU Direct（c/d 场景：NoF SSD → NPU HBM 直读）**
+
+| 文件 | 行 | 现状（CUDA-only） | NPU 需要 |
+|---|---|---|---|
+| `mooncake-store/src/spdk/nof_memory_domain.cpp` | L21（`#include <cuda.h>` 在 `USE_NOF_GPU_DIRECT` 下） | 只 CUDA | 去掉/条件化 CUDA header；加 ACL/动态 dlopen |
+| 同上 | L33-162 `NofCudaPin/Unpin/ExportDmabuf`、L164-170 `GetRegModeFromEnv` | CUDA 指针 context / `cuMemGetAddressRange` / `cuMemGetHandleForAddressRange` | 新写 NPU provider：pin 校验（`aclrtPointerGetAttributes` 或分配登记表）、unpin；无 dmabuf（AscendCL 无公开 dmabuf 导出）→ 走 `is_gpu_seg=1` peer-memory |
+| 同上 | L191-202 `IsGpuDirectAvailable()` | 只认 `AcceleratorVendor::kNvidia` | 加 `kAscend`（NPU provider 可用时返回 true） |
+| 同上 | L204-261 `GetOrCreateCudaDomain()` | 注册 `mooncake-cuda` provider、type `SPDK_NVME_URMA_MEM_CUDA`、domain `cuda:mooncake:<id>` | 加 `GetOrCreateNpuDomain()`：注册 `SPDK_NVME_URMA_MEM_NPU` provider、domain `npu:mooncake:<id>`（`spdk_memory_domain_create` 同款） |
+| 同上 | L263-309 `ResolveBuffer()` | 仅 `kNvidia → kCuda`；其它厂商返回 `kNotSupported` | 加 `kAscend → kNpu`（枚举 `NofMemoryType::kNpu` 已预留，`nof_memory_domain.h` L38） |
+| `mooncake-store/include/spdk/nof_memory_domain.h` | L34-41、L155-160 | `kNpu` 是占位；成员/计数名 `cuda_*` | 采用 `kNpu` 分支；统计字段可沿用（新增 npu 口径或文档注明 `cuda_io_*` 在 NPU 构建下表示 NPU I/O） |
+| `mooncake-store/src/spdk/spdk_wrapper.cpp` | L472-529 `RegisterNofMemoryPool` | L499 只允许 `kHost/kCuda`；L502-503 映射 `SPDK_NVME_URMA_MEM_CUDA/HOST` | 允许 `kNpu` → `SPDK_NVME_URMA_MEM_NPU` |
+| `mooncake-store/src/transfer_task.cpp` | L1152-1170；L1287-1296；L564-565 | `is_cuda_io = (type==kCuda)` 才附 `io_opts.memory_domain`；`OnIoSubmitted/Completed` 只统计 kCuda | `is_device_io = (type==kCuda || type==kNpu)`（或新增 NofMemoryType 判定 helper）；统计函数补 kNpu |
+| `mooncake-store/src/real_client.cpp` | L4151-4180（NoF 直读） | L4167 仅 `info.type == NofMemoryType::kCuda` 走直读路径；否则回退 host staging | 改为 `kCuda || kNpu`；成功/失败日志文案 |
+| `mooncake-store/src/real_client.cpp` | L83-104 + `registered_pinned_memory.cpp` L11-58 | host store segment 的 `cudaHostRegister/cudaHostUnregister`（仅 `USE_CUDA` 生效） | UB 协议不走这段（`IsHostStoreSegmentProtocol` 不含 ub）；若 staging 需要 pin，用 Ascend `aclrtMallocHost/FreeHost`（`AscendAcceleratorDevice::AllocatePinnedHost` 已有）或直接不 pin；最小版可先不动 |
+| `mooncake-store/include/nof_gpu_direct_report.h` | L42-57、L87-101 | `NofGpuDirectStats` / `NofGpuDirectPassed` 以 `cuda_io_*` 为证据、`available` 由 `IsGpuDirectAvailable` 决定 | `available` 扩展为 NPU provider 可用；字段语义沿用（或加 `npu_` 别名）；门禁 `submitted>0 && success==submitted && failed==0 && host_io==0 && peer_memory_registrations>0` 可直接套用（NPU 走 peer-memory，`dmabuf_registrations=0` 满足 `dmabuf+peer>0`） |
+| `mooncake-store/src/CMakeLists.txt` | L348-355 | `if(USE_NOF_GPU_DIRECT) find_package(CUDAToolkit REQUIRED)` + 链 `CUDA::cuda_driver` | 改为按 `USE_CUDA` 条件；NPU 构建不要求 CUDAToolkit；并确保 `USE_ASCEND` 时 store 已链 `ascendcl`（L520-527 已有） |
+| `mooncake-store/benchmarks/CMakeLists.txt` | L60-73 | `USE_NOF_GPU_DIRECT` 下 `nof_worker_pool_bench` 强制 CUDAToolkit | 同上条件化 |
+
+**B. Transfer Engine UB transport（a/b 场景：远端内存 → NPU HBM 直读/staging）**
+
+| 文件 | 行 | 现状（CUDA-only） | NPU 需要 |
+|---|---|---|---|
+| `mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp` | L22-25（`g_ub_gpu_hbm_devices` 仅 USE_CUDA）、L80-156 `ub_allocate_gpu_hbm`（`cuInit/cudaSetDevice/cuMemAlloc/cuPointerSetAttribute(SYNC_MEMOPS)`）、L158-206 `ub_free_gpu_hbm`/`ub_is_gpu_hbm`（查表） | CUDA only | 加 `#elif defined(USE_ASCEND)`：`ub_allocate_gpu_hbm` 用 `aclrtMalloc`（64KB 对齐、记录 device_id）、`ub_free_gpu_hbm` 用 `aclrtFree`、`ub_is_gpu_hbm` 用表或 `aclrtPointerGetAttributes`；编译期需要 ACL 头（或 dlopen，参考 `urma_perf_npu.c` 的动态加载风格） |
+| `mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp` | L143-157 `isDevicePointer()` | `#if defined(USE_CUDA)||MUSA||HIP||...` 调 `cudaPointerGetAttributes` → `cudaMemoryTypeDevice`；**不含 USE_ASCEND** → NPU HBM 会被当 host（拒绝/走错路径） | 加 `#if defined(USE_ASCEND)`：`aclrtPointerGetAttributes` → `ACL_MEM_LOCATION_TYPE_DEVICE`（或 `ub_is_gpu_hbm(ptr)`） |
+| 同上 | L208-227 `copyDeviceToHost/copyHostToDevice` | `cudaMemcpy`（staging 用） | 加 ACL：`aclrtMemcpy` D2H/H2D（b 场景需要；a 场景可不涉及） |
+| 同上 | L99-141 `gpuMode()`/`gpuModeName()` | 读 `MC_UB_GPU_MODE`：`host/staging/gdr-peermem` | 可**直接复用 `gdr-peermem`** 语义（`is_gpu_seg=1` 直写）；建议允许别名 `npu-peermem`/`npu-staging` 映射到同一枚举（便于日志/验收区分），或沿用原名 |
+| 同上 | L485-511、L669-718 | 已按 `isDevicePointer` + `gpuMode` 分派 direct/staging；`is_gpu_seg` 通过 `urma_endpoint.cpp` 生效 | 只要 `isDevicePointer` 和 allocator 支持 NPU，这两段逻辑基本原样可用（verify：kGdrPeermem 分支不做 copy，直接 post NPU HBM VA） |
+| `mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp` | L330-400 | 已支持 `is_gpu_seg`（`HAVE_URMA_SEG_CFG_IS_GPU_SEG`）与 GPU 段 64KB 对齐 | **无需改**（NPU HBM 段同样按 `kGpu` 注册；需确认使用我们的 UMDK gds 版头/库） |
+| `mooncake-transfer-engine/src/transport/kunpeng_transport/CMakeLists.txt` | L30-52 | 探针 `urma_seg_cfg_t::is_gpu_seg` | 保持；另需确认 `USE_ASCEND` 下 `kunpeng_transport` 能拿到 `acl/acl_rt.h` 和 `ascendcl` 链接（当前 ascendcl 只在 store 侧链接） |
+
+**C. Bench（`stress_cluster_bench`）**
+
+| 文件 | 行 | 现状（CUDA-only） | NPU 需要 |
+|---|---|---|---|
+| `mooncake-store/benchmarks/stress_cluster_bench.cpp` | L29 `#include "cuda_alike.h"` | 头 | 条件包含或加 ACL 封装头 |
+| 同上 | L383-451 `--gpu_mode`/`--gpu_device`/`ResolveGpuConfig`/`ValidateGpuDevice`（`cudaGetDeviceCount`/`cudaSetDevice`）/`ApplyGpuEnv`/`checkCudaError` | CUDA API | NPU 分支：`aclrtGetDeviceCount`/`aclrtSetDevice`，或改用 `device::AcceleratorDevice`（已有 Ascend 实现）；新增 `npu-peermem`/`npu-staging` 模式或复用 `gdr-peermem`（按 §B 的选择统一） |
+| 同上 | L655-713（析构 `ub_free_gpu_hbm`）、L715-810 `Setup()`（L764 `#if defined(USE_CUDA) && defined(USE_UB)`、L769-771 `ub_allocate_gpu_hbm`）、L2991-3044 `AllocateThreadBuffers`（L3000 guard、L3005 alloc、L3031 `register_buffer`） | CUDA guard + allocator | guard 扩成 `(USE_CUDA || USE_ASCEND) && USE_UB`；allocator 用 §B 的 NPU 实现；`register_buffer` 走 Transfer Engine → `UbTransport::registerLocalMemory` → NPU `is_gpu_seg=1` |
+| 同上 | L2206-2256 `FillBuffer()` / `CheckBuffer()` | `cudaMemcpy` H2D/D2H（thread_local shadow） | NPU：`aclrtMemcpy` H2D/D2H（或 `device::AcceleratorDevice::Copy`） |
+| 同上 | L3066-3085、L3144-3260（build flags/路径）、L3291、L3338+（`NofGpuDirectStats` 验收输出、`direct_acceptance_passed_`） | 以 CUDA 构建/计数为前提 | 验收输出兼容 NPU（`NofGpuDirectAvailable` 对 Ascend 返回 true；counter 口径复用或新增）；`--gpu_mode` 帮助文本/日志注明 NPU |
+| `mooncake-store/benchmarks/stress_bench_validation.h` | 4 处 CUDA 引用 | benchmark 校验辅助（写 GPU buffer 校验 pattern） | 若用于 NPU 的 a 场景验收，需要同样换成 ACL（或跳过 verify，GDR 也是 `--verify=false`） |
+
+**D. 构建与运行时依赖**
+
+- `mooncake-common/common.cmake`：`USE_ASCEND` 现有选项是给 HCCL/adxl/shmem 的（L88-90：`USE_ASCEND` / `USE_ASCEND_DIRECT` / `USE_UBSHMEM`）；需要确认在我们的构建里打开哪个组合（要 `USE_UB=ON` 打开 UB transport，且要 `USE_ASCEND=ON` 编译 `AscendAcceleratorDevice` 并链接 `ascendcl`）。
+- `mooncake-store/src/CMakeLists.txt` L348-355 的 `USE_NOF_GPU_DIRECT` 强制 `find_package(CUDAToolkit REQUIRED)` 必须改条件（否则 NPU 机器编不过）。
+- `stress_cluster_bench` 编译不带 `USE_NOF_GPU_DIRECT` 也能跑 a/b（UB 路径）；c/d 需要 `USE_NOF_URMA + NoF SPDK`。
+- **运行时库**：node5 要用我们含 `is_gpu_seg` 的 gds 版 UMDK（`sp4_umdk`/deps 里的 liburma）+ `udma_npu_bridge.ko`；Mooncake 侧 `LD_LIBRARY_PATH` 指向该 UMDK 目录（GDR 的 `run.sh`/hook 不需要，Ascend 无 GeForce hook；也不需要 `nvidia_peermem`、BAR1、HBM 锁频）。
+
+## 2. 复用/改动矩阵（一句话版）
+
+| 模块 | 复用 | 小改（分支/条件编译） | 新增 |
+|---|---|---|---|
+| Mooncake master / metadata / client RPC | ✅ 全部复用 | — | — |
+| Mooncake Store NoF 协议/SPDK wrapper 主体 | ✅ 复用 | `spdk_wrapper.cpp`（type 映射）、`nof_gpu_direct_report.h`（available/统计） | — |
+| Store NoF 设备内存路径 | — | `nof_memory_domain.{h,cpp}`、`transfer_task.cpp`、`real_client.cpp`（kCuda→+kNpu） | **NPU memory provider**（可移植 `urma_perf_npu.c` 精简版） |
+| Transfer Engine UB transport | `urma_endpoint.cpp`（`is_gpu_seg` 已通）、`ub_transport.cpp` 分派框架 | `ub_transport.cpp`（`isDevicePointer`/copy/gpuMode 命名）、`ub_allocator.cpp` | NPU HBM allocator（ACL） |
+| `stress_cluster_bench` | 主体/统计/口径 | `--gpu_mode`/device 校验/Fill/Check/guards | — |
+| SPDK NoF target（c/d 的 target 侧） | 现成 NoF target（在 GDR 的 NoF SPDK 分支） | 需把我们的 `SPDK_NVME_URMA_MEM_NPU` provider 支持 backport 到那棵树（`nvme_urma.h` 枚举 + `nvme_urma_common.c` provider 逻辑，约百行级）或反向移植 NoF 模块 | — |
+| 测试口径/命令/验收 | GDR 的 `--gpu_mode`、`--value_size`、`--num_keys`、`--warmup_keys=45`、`--verify=false`、门禁统计 | 把 `nvidia` 词换 NPU（或沿用 gdr-peermem 名字） | 4 场景 a/b/c/d 命令模板 |
+
+## 3. 第一版"a 场景直读"最小改动清单（remote memory → NPU HBM，4MB 1/1）
+
+**目标**：node3 提供 memory segment（Mooncake memory provider，host DRAM），node5 以 `stress_cluster_bench` 读端把 4MB 数据
+经 UB transport 直接 DMA 写入 NPU HBM（`is_gpu_seg=1`，无 host staging）。
+
+**最小文件改动（按顺序）**
+
+1. **`mooncake-transfer-engine/.../ub_allocator.cpp`**（约 +70 行）：
+   - `#if defined(USE_ASCEND)` 分支实现 `ub_allocate_gpu_hbm`（`aclrtMalloc` 64KB 对齐 → 记录 `{ptr,device_id}`）、
+     `ub_free_gpu_hbm`（`aclrtFree`）、`ub_is_gpu_hbm`（表或 `aclrtPointerGetAttributes`）；
+   - ACL 可通过 `#include <acl/acl_rt.h>`（CMake 加 include）或 dlopen（避开构建期依赖，风格同 `urma_perf_npu.c`）。
+2. **`ub_transport.cpp`**（约 +30 行）：
+   - `isDevicePointer()` 增加 `#if defined(USE_ASCEND)` 分支（ACL pointer attributes / `ub_is_gpu_hbm`）；
+   - 暂不做 `copyDeviceToHost/HostToDevice`（a 场景无 staging）；若想连 b 一起做，则同时把两函数换成 `aclrtMemcpy`；
+   - `gpuMode()` 建议把 `MC_UB_GPU_MODE=npu-peermem` 映射到 `kGdrPeermem`（或直接复用 `gdr-peermem`，二者选一，与 bench 参数统一）。
+3. **`urma_endpoint.cpp`**：**不改**（`is_gpu_seg` + 64KB 对齐已在）；验证编译探针 `HAVE_URMA_SEG_CFG_IS_GPU_SEG=1` 且使用我们的 UMDK 头/库。
+4. **`stress_cluster_bench.cpp`**（约 +60 行）：
+   - `#include` ACL 或加薄封装（`npu_alike.h`）；
+   - `ValidateGpuDevice()` 增加 `#if defined(USE_ASCEND)`：`aclrtGetDeviceCount` / `aclrtSetDevice`；
+   - `FillBuffer`/`CheckBuffer` 用 `aclrtMemcpy`（或 `device::AcceleratorDevice::Copy`）；
+   - 把 `#if defined(USE_CUDA) && defined(USE_UB)` 的 guard 改为 `#if (defined(USE_CUDA) || defined(USE_ASCEND)) && defined(USE_UB)`（涉及 Setup L764、AllocateThreadBuffers L3000 等，共 2~3 处）；
+   - `--gpu_mode` 接受 `gdr-peermem`（语义复用）或 `npu-peermem`；`ApplyGpuEnv` 写 `MC_UB_GPU_MODE` 同步。
+5. **CMake**：
+   - `kunpeng_transport/CMakeLists.txt`：`USE_ASCEND` 时给 `transfer_engine` 加 `$ENV{ASCEND_PATH}/include` 与 `ascendcl`（或仅 dlopen 则不需要链接）；
+   - `mooncake-store/src/CMakeLists.txt`：若本阶段不碰 NoF，可保持 `USE_NOF_GPU_DIRECT=OFF`，避免 CUDAToolkit 报错；`USE_ASCEND=ON` 已在 L520 链 ascendcl。
+6. **运行（a 场景）**：
+   - node3：起 Mooncake master + memory provider（沿用 GDR 部署手册 §5.4 的 master/metadata；memory provider `--global_segment_size=<cap> --protocol=ub`，段在 node3 DRAM）；
+   - node5：`LD_LIBRARY_PATH=<我们 gds 版 UMDK lib>`，`MC_UB_GPU_MODE=gdr-peermem`（或 npu-peermem），
+     `./build/mooncake-store/benchmarks/stress_cluster_bench --scenario=segment_read --role=reader
+      --local_hostname=<node5> --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50052
+      --protocol=ub --device_name=udmac0d1e2 --gpu_mode=gdr-peermem --gpu_device=0
+      --value_size=$((4*1024*1024)) --batch_size=1 --num_threads=1 --num_keys=<N> --shuffle_seed=<0|...>
+      --warmup_keys=45 --verify=false`（N/时长按 GDR 口径；reader 的 `global_segment_size` 会被强制 0）；
+   - 预期日志：`UbTransport GPU mode: ...` → `registerLocalMemory ... is_gpu_seg=1`（或 `[ub_gdr] registering GPU region`），
+     读完后 `Verify`/pattern 校验通过（若开 verify）、无 staging copy。
+
+**最小验收判据（a 场景）**
+- `register_buffer` 成功；UB transport 注册日志出现 `is_gpu_seg=1`（非 staging）；
+- 读入的 HBM 内容正确（bench fill/check 或抽样 D2H 校验）；
+- node5 dmesg 出现 `npu_bridge`/`GPU P2P pin + SG build OK`（peer-memory 生效），无 WARN/Oops；
+- 与 GDR 的 a 场景（Mooncake 栈 4MB 1/1 seq 278µs）同参数下单格出数（avg/p50/p99/p99.99）。
+
+## 4. 后续阶段（a 跑通之后）
+
+- **c 场景（NoF SSD → NPU HBM 直读）**：做 §1.2 A 的 Store 侧改动（`nof_memory_domain` 加 NPU provider/domain、`spdk_wrapper`/`transfer_task`/`real_client` 的 kNpu 分支、CMake 去 CUDAToolkit 强制）；
+  并在 GDR 的 NoF SPDK 树上 backport `SPDK_NVME_URMA_MEM_NPU` provider 支持（或反之把 NoF 移植到我们 fork）；node3 起 NoF target（URMA，`--max_io 4MB`，iobuf `-I 8192,8192,1024,4194304` + `--wait-for-rpc` + `iobuf_set_options` 起法，和 NDS P3-51 一致；老问题已解决过）。
+- **b/d 场景（staging）**：UB transport 把 `copyDeviceToHost/HostToDevice` 换 `aclrtMemcpy`；bench 的 `Fill/Check` 已换；
+  存储侧 NoF staging 回退路径保持 host 即可（或 NPU staging 通过 `--gpu_mode=staging`）。
+- **测试矩阵**：4MB/8MB × 顺序/随机 × 1/1（先），再扩 9 档、16/16、warmup 45、60s、3 轮，对齐 GDR xlsx 口径。
+
+## 5. 风险 / 待确认（动手前先验证）
+
+1. **SPDK fork 合并**：Mooncake 的 NoF 需要 GDR 的 SPDK NoF 分支（我们 `spdk-urma` 无 `lib/nof` / NoF target）；需确认该分支源码可用，并把
+   `SPDK_NVME_URMA_MEM_NPU` + provider 回调 backport 进去（或我们 fork 移植 NoF）；API 头需与 Mooncake `spdk_wrapper.cpp`/`nof_memory_domain` 对齐。
+2. **UMDK 版本**：Mooncake 依赖含 `urma_seg_cfg_t.is_gpu_seg` 的 UMDK（gds 分支）；node5 上 `spdk-urma`/NDS 用的 UMDK 已支持，但要确认
+   其 `liburma`/`liburma_common` 与 Transfer Engine 编译 ABI 一致；`urma_seg_cfg_t` 布局、provider API（`spdk_nvme_urma_register_memory_provider`）版本匹配。
+3. **NPU 分配/注册细节**：`aclrtMalloc` VA 的 64KB 对齐（`urma_perf_npu.c` 用 size 对齐 + 64KB 切块桥已验证 2MB/16MB/64MB）；`is_gpu_seg=1` 路径在
+   node5 的 `udma_npu_bridge` 上可行（NDS/NDR 实测）；需确认 Mooncake 的 UB transport `urma_register_seg` 走的是同一个 UMDK→内核→npu_bridge 链路
+   （与 NDR probe 相同，无 SPDK 介入的纯 Transfer Engine 路径——NDR probe 已验证过这条）。
+4. **Host 内存段与 NPU 段的区别**：a 场景必须只在读端启用 NPU 段（reader 强制 `global_segment_size=0`，GDR 已如此）；写端/内存 provider 在 node3 用
+   host DRAM 即可；注意 `--segments` 显式传参避免 "no memory segments found"（GDR 部署手册 §5 已知坑）。
+5. **性能坑预防**：GDR 的 GeForce hook / HBM 空闲降频（`nvidia-smi` 17s 降 P8）在 Ascend 侧对应的是 `npu-smi` 频率/功耗监控；
+   跑前记录 `npu-smi info`，长测时确认无降频；NUMA 落点（node3 memory provider 与 client host buffer）按 GDR E3-B 用 `numactl --cpunodebind` 固定。
+6. **无 CUDA 机器编译**：`USE_NOF_GPU_DIRECT` 的 `find_package(CUDAToolkit REQUIRED)` 必须先改条件；否则连 a 场景的 bench 都编不过（它虽不走 NoF，但 cmake 配置阶段会失败）。
+
+## 6. 附：CUDA 依赖点速查（grep 结果，供动手时核对）
+
+- `mooncake-store` 内带 `USE_CUDA`/CUDA 引用的文件：`src/spdk/nof_memory_domain.cpp`（67 处）、`src/spdk/spdk_wrapper.cpp`（2）、
+  `src/transfer_task.cpp`（8）、`src/real_client.cpp`（2）、`src/registered_pinned_memory.cpp`（24）、`src/mmap_arena.cpp`（2）、
+  `src/device/cuda_like_accelerator_device.cpp`（44，CUDA-like 后端本身，NPU 不需要）、`benchmarks/stress_cluster_bench.cpp`（34）、
+  `benchmarks/nof_worker_pool_bench.cpp`（92，可选）、`benchmarks/stress_bench_validation.h`（4）、`src/CMakeLists.txt` 等。
+- `mooncake-transfer-engine`（kunpeng/UB 路径）：`src/transport/kunpeng_transport/ub_allocator.cpp`（CUDA HBM 分配/识别）、
+  `src/transport/kunpeng_transport/ub_transport.cpp`（`isDevicePointer` 143-157、`copyDeviceToHost/HostToDevice` 208-227、`gpuMode` 99-141、direct/staging 分派 485-511/669-718）、
+  `src/transport/kunpeng_transport/urma/urma_endpoint.cpp`（`is_gpu_seg` 已支持）、`include/transport/kunpeng_transport/ub_context.h`（`UbMemoryRegionType`）。
+- 本侧 SPDK：`include/spdk/nvme_urma.h`（`MEM_NPU`/provider）、`lib/nvme/nvme_urma_common.c`（provider/`is_gpu_seg`）、
+  `examples/nvme/urma_perf/urma_perf_npu.c`（NPU provider 样例）。
+- 现成参考文档：`D:\gds性能\repos\Mooncake\docs\yin\mooncake_bench_merge_gdr_nof.md`（GDR 合并改动/文件清单）、
+  `D:\gds性能\repos\Mooncake\docs\yin\Deployment\mooncake_deployment_gdr.md`（部署与运行命令）、`D:\gds性能\handover-repo\HANDOVER.md`（GDR/GDS 四场景口径与历史）。
