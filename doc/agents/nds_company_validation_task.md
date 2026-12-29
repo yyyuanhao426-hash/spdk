@@ -11764,3 +11764,94 @@ listener 141.61.84.149:4420），node5 跑一条：
 
 **D. 收尾**：清理探针进程/端口；保持 node5 直通态；回报 A/B/C 与 dmesg 检查。
 注明「批次 P3-37 完毕」。
+
+### 回执导入 2026-12-29 #P337（批次 P3-37：npu_bridge 支持 2MB/16MB HAL 大页，NDR 大页复测全通，NDS 冒烟通过）
+
+**判定：**
+- A bridge 同步/重编（node5）：源码 md5 30ff10dda77a2d5effec1cd1acce7874（7099B）一致
+  （本地→node3 /tmp/p337_bridge_c 去后缀→python3 TCP 45683→node5 恢复后缀）；
+  `make clean` + `make KDIR=/lib/modules/6.6.0-188.0.0.170.oe2403sp5.aarch64/build
+  N_HAL_SYMS=/root/npu_bridge/hal_syms.symvers UDMA_SYMVERS=/root/sp5_udma_p2p/udma/Module.symvers`
+  → MAKE_RC=0，udma_npu_bridge.ko 327560B md5 f98db8368515c209a19e49d01e43644c；
+  rmmod/insmod rc=0；lsmod：udma_npu_bridge 12288 0 / udma 323584 1 udma_npu_bridge；
+  dmesg：`UDMA: GPU P2P ops registered by udma_npu_bridge` + `npu_bridge: registered NPU HBM peer-memory provider`。
+- A2 探针小修：P3-36 上传的源码缺 `--hbm-len` 解析分支（P3-36 只用默认 1MB 未暴露）；
+  已补回（scripts/p336_ndr_probe.c 29382B md5 ea14a4d9d79a90d7e4386d7233aa6ed5），两端重编 rc=0（二进制 74096B）。
+- B NDR 大页复测（node3 DRAM server ↔ node5 HBM client，全部 verify=ok / client_rc=0；µs，avg/min/p50/p99/p99.9/p99.99/max）：
+  * B1 2MB read 4K ×10000：2.398/2.150/2.400/2.590/3.219/12.889/12.889
+    （pin+SG OK mapped_size=0x200000 entries=32；phys_sg begin/ok tid=1045 & tid=141 nents=32 size=0x200000）
+  * B1 2MB read 64K ×10000：4.096/3.859/4.090/4.310/5.890/18.419/18.419（同上 entries=32）
+  * B2 16MB read 4K ×3000：2.344/2.149/2.330/2.520/3.240/34.869/34.869
+    （mapped_size=0x1000000 entries=256；begin/ok tid=1045 & 141 nents=256 size=0x1000000）
+  * B2 16MB read 64K ×3000：4.171/3.950/4.160/4.350/8.740/13.529/13.529（entries=256）
+  * B3 1MB read 64K ×3000（回归）：3.702/3.439/3.690/3.930/9.310/13.750/13.750
+    （mapped_size=0x100000 entries=256；4KB 切块，与 P3-36 一致）
+  * 切块实测：2MB（ptr 64KB 对齐）→64KB×32；16MB→64KB×256；1MB（ptr 未 64KB 对齐）→4KB×256；
+    全程无 `unexpected hal page_size` / `GPU P2P get_pages failed` / -22，register_seg 均 ok is_gpu=1；
+    dmesg 每条仍有 host pin failed(-22) → retry as peer-memory（预期：host 路径失败后自动转 peer-memory）。
+- C NDS 冒烟（node3 p308_tgt.json：aio0=/dev/nvme0n1、eid_index=6、listener 141.61.84.149:4420；
+  node5 `./build/examples/urma_perf -M npu -T 1 -b 1 -o 4096 -t 10 -w read`；URMA_PERF_RC=0，预检 passed）：
+  latency_us：avg 105.032 / min 73.850 / p50 79.680 / p99 350.720 / p99.9 529.920 / p99.99 4218.880 / max 13947.750；
+  dmesg：`GPU P2P pin + SG build OK gpu_va=0x120000018000 mapped_size=0x1000 entries=1` +
+  `phys_sg map begin/ok tid=1050 & tid=141 nents=1 size=0x1000`；窗口内无 WARNING/Oops/BUG/panic/refcount；
+  `provider npu-urma-perf get_segment_info rc=-19 — falling back to urma_register_seg`（-M npu 路径的
+  register_seg→自动转 peer-memory，与 P3-30 同路径，属预期）；target 已停、4420 释放。
+- D 收尾：node3/node5 无残留进程，18600/4420 已释放；node5 直通态保持（udma_npu_bridge/udma/uburma/ubcore/asdrv_svm 在位）。
+- 备注答复：① 两个 tid（1045/1050 与 141）各 map 一次 = 预期（r_tid=token tid 远端访问域，l_tid=ctx->tid
+  本地域，P3-28 分域设计），无需验证；② `urma_perf` 路径以 `./build/examples/urma_perf` 为准（任务书笔误已知）；
+  ③ 观察：同批 2MB/16MB（64KB 切块）read 4K avg 2.34~2.40us 低于 P3-36 1MB 的 2.836us；read 64K
+  2MB/16MB 4.096/4.171us 高于同批 1MB 回归 3.702us（4KB 切块）→ 切块粒度/页表差异待考，暂只记录。
+
+### 指令 2026-12-29 #153：批次 P3-38（NDS 读长尾初步分层：initiator 换核/重复/时长对照 + node3 target 只读采样）
+
+**背景**：P3-37 收尾后真 NDR/NDS 均已通。NDR 探针读 p99.99 仅 12~35us（接近 host 基线），而 NDS
+读（P3-32/33/37）p99.99 4~18ms、max 14~510ms（`-M cpu` 同样存在、`-l 262144` 不消除）→ 长尾只
+出现在 SPDK nvmf 路径（initiator 进程/URMA transport/target/SSD/CPU 调度）。本批做最便宜的
+**换核 + 重复性 + 时长对照 + node3 只读采样**，先把「node5 initiator CPU 调度/IRQ 干扰」证实或证伪。
+**node3 只读（只跑现有 target + 只读采样，不改系统）；node5 直通态不变（不重编模块/urma_perf）。**
+
+**A. 起 target（node3，沿用 p308_tgt.json；aio0=/dev/nvme0n1、eid_index=6、listener 141.61.84.149:4420）**
+node5：`SPDK_URMA_EID_INDEX=6` + source ascend_cann.sh；确认 urma_perf 路径为 `./build/examples/urma_perf`
+（5717176B，含 p99.99）。
+
+**B. node5 基线只读**：
+```bash
+cat /proc/cmdline; nproc; cat /proc/loadavg
+ps -eo pid,psr,pcpu,stat,comm --sort=-pcpu | head -15
+# 默认 DPDK 用的核（T1 默认 core0）上是否有其它线程/中断
+awk '/^CPU[0-9]+/ {print $1, $2, $NF}' /proc/interrupts | head -8
+```
+
+**C. 换核 + 重复性 + 时长对照（读方向，4KB，T1 b1）**：
+```bash
+P=./build/examples/urma_perf
+# C1 默认核（core0）重复两次：
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read | tee /root/p338_c1.log
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read | tee /root/p338_c2.log
+# C2 换核（-m 核心掩码；先试 0x10=core4，若报 core 不够/失败再试 0x100=core8）：
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read -m 0x10 | tee /root/p338_c3.log
+$P -M npu -T 1 -b 1 -o 4096 -t 10 -w read -m 0x100 | tee /root/p338_c4.log
+# C3 对照（默认核，-M cpu）：
+$P -M cpu -T 1 -b 1 -o 4096 -t 10 -w read | tee /root/p338_c5.log
+# C4 时长对照（默认核，30s）：p99.99/max 随运行时长成比例放大→周期性事件；持平→随机偶发
+$P -M npu -T 1 -b 1 -o 4096 -t 30 -w read | tee /root/p338_c6.log
+```
+（每条只需 `latency_us` 行与是否成功/预检 passed；若 `-m` 用法/核不可用报错，记录原文跳过。）
+
+**D. 目标侧只读采样（node3，跑 C 期间起后台循环，不改任何配置）**：
+```bash
+( for i in $(seq 1 15); do
+    date +%T; cat /proc/loadavg
+    ps -eo pid,psr,pcpu,stat,comm | grep -E "nvmf_tgt" | grep -v grep
+    cat /proc/stat | grep "^cpu[0-9]" | head -2
+    sleep 2
+  done ) > /root/p338_node3_sampler.log 2>&1 &
+```
+（node3 若方便可另看 SSD 温度/错误等只读字段；无则不勉强。）
+
+**E. 收尾判读**：
+- 换核后 p99.99/max 明显下降（且默认核重复两次都高）→ 长尾=node5 CPU 调度/IRQ 干扰；
+- 换核后仍 8~18ms → 长尾在共享路径（URMA/target/SSD），下一步再往 target 侧挖；
+- C4 30s 与 C1 10s 对比：p99.99/max 成比例放大→周期性事件；持平→随机偶发（记录两者数值）。
+- 带回 C1~C6 完整 `latency_us` 行 + node5 B 摘要 + node3 D 采样关键行 + 每条后 dmesg 异常检查；
+  结束停 target；保持 node5 直通态。注明「批次 P3-38 完毕」。

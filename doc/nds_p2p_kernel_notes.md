@@ -245,6 +245,13 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   read 4K avg 2.836 / p50 2.840 / p99 3.209 / p99.9 3.440 / p99.99 15.340 us；
   read 64K 3.627/3.610/4.040/4.400/14.750；write 4K 2.823/2.800/3.050/3.500/26.279；
   write 64K 5.104/5.100/5.360/8.160/26.700（host 基线 read4K 2.893 / read64K 4.188）。
+- P3-37 复测通过（bridge 支持大页后）：2MB HBM（ptr 64KB 对齐）→ 64KB 切块 entries=32、
+  16MB → 64KB 切块 entries=256，均无 `unexpected hal page_size` / -22，verify ok；
+  1MB（ptr 未 64KB 对齐）→ 4KB 切块 entries=256（回归一致）。NDR 时延：2MB read4K avg 2.398 /
+  read64K 4.096；16MB read4K 2.344 / read64K 4.171；1MB read64K 3.702 us（同批对比：64KB 切块
+  read64K ≈4.1us vs 4KB 切块 ≈3.7us，差异来源待考）。NDS `-M npu` 冒烟（T1 b1 4KB read）通过：
+  p50 79.680 / p99 350.720 / p99.9 529.920 / p99.99 4218.880 / max 13947.750 us，无 WARN/Oops；
+  HBM 注册映射 `mapped_size=0x1000 entries=1`（4KB 分配）。
 
 ---
 
@@ -283,7 +290,7 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 
 ---
 
-## 6. 当前状态（2026-12-28，P3-30 后）
+## 6. 当前状态（2026-12-29，P3-37 后）
 
 **里程碑：node5（950PR/PCIe）HBM 直通已跑通**（两节点、真盘 /dev/nvme0n1、URMA eid_index=6）：
 
@@ -308,8 +315,14 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   - -M cpu T1 b8 4KB = 156.046/213.760 us；
   - 持续 DMA：功耗 200→246~257W、温度 51-52C、Aicore Usage 0%（DMA 不经 AICore）、无降频；
   - rmmod/insmod udma_npu_bridge 干净；dmesg map begin/ok 184/184。
-- 下一步（P3-32）：补读方向（-w read）时延矩阵与完整 latency_us 字段。
+- P3-32~33 已补齐读方向时延矩阵与 p99.99（见 §7）。
 - 兜底基线：`-M npu-staged` 真盘两节点 T4 64KB **3865 MiB/s**。
+- P3-32~33 读方向时延矩阵与 `-l 262144` 复测：`-M npu` 读 T1 b1 4KB p50 78~81us / p99 260~351us；
+  p99.99 5~18ms、max 24~510ms（T4 max 2.17s）；`-M cpu` 同样存在、`-l` 不消除 → 长尾非直通/非盘慢区。
+- P3-35~37 真 NDR：urma_perftest host→host 基线 read 4K/64K avg 2.59/3.91us；自研 p336 探针
+  node3 DRAM → node5 HBM read 4K avg 2.34~2.84us / 64K 3.63~4.17us（verify ok）；bridge 大页支持
+  复测通过（见 §3.11）。
+- 下一步（P3-38）：NDS 读长尾初分层——initiator 换核 + 重复性 + 时长对照 + node3 target 只读采样。
 
 ---
 
@@ -334,4 +347,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-28 | P3-34 | 长尾初步分层（换核+target采样） | 暂缓（用户转 NDR 优先） |
 | 2026-12-28 | P3-35 | NDR 勘查 + urma_perftest host-host 基线 | node3 确认无 NPU；纯内存 RDMA read 4K/64K avg 2.59/3.91us；工具无 HBM 选项 |
 | 2026-12-28 | P3-36 | 自研 NDR 探针（node3 DRAM↔node5 HBM） | 全通 verify ok；真 NDR HBM read 4K/64K avg 2.836/3.627us；发现 2MB hal 大页被桥拒 -22 |
-| 2026-12-28 | P3-37 | bridge 支持 2MB hal 大页 → 重编 → NDR 2MB/16MB 复测 + NDS 冒烟 | ⏳ 待回执 |
+| 2026-12-29 | P3-37 | bridge 支持 2MB hal 大页 → 重编 → NDR 2MB/16MB 复测 + NDS 冒烟 | ✅ 2MB/16MB 注册通过（64KB 切块 entries=32/256）；NDR read4K avg 2.34~2.40us、read64K 4.10~4.17us；NDS 读 T1b1 4KB p50 79.68 / p99.99 4218.88us；无 WARN/Oops |
+| 2026-12-29 | P3-38 | NDS 读长尾初分层：initiator 换核/重复/时长对照 + node3 target 只读采样 | ⏳ 待回执 |
