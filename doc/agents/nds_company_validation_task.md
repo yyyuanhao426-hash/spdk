@@ -12915,3 +12915,41 @@ python3 scripts/rpc.py -s /tmp/p308_rpc.sock load_config -j <run/p308_tgt.json �
 
 **D. 收尾**：停 target、释放 4420；保留 p308_tgt.json（f6a275d2…）；node3/node5 无残留、node5 直通态；
 dmesg 无新 WARN/Oops。注明「批次 P3-52 完毕」。
+
+### 回执导入 2026-12-29 #P352（批次 P3-52：NDS 4MB 1170µs 主因=SSD 单笔服务时间——裸盘 4MB 912.6µs / 8MB 1324.9µs；target breakdown 4MB TOTAL 913µs，其中 W9 SSD 820.1µs=89.8%、C2H push 85.6µs=9.4%、rsp 7.5µs=0.8%）
+
+**判定：**
+- A node3 裸盘 O_DIRECT 读（p339，单在途，10s，errors=0；µs）：
+  * 4MB（iters 10958）：avg 912.572 / min 631.893 / p50 886.476 / p99 1233.268 / p99.9 1346.354 / p99.99 1409.123 / max 1528.059
+  * 8MB（iters 7548）：avg 1324.920 / min 1075.231 / p50 1325.345 / p99 1601.008 / p99.9 1706.414 / p99.99 1784.273 / max 1837.651
+- B target breakdown（startup 同 P3-51 + SPDK_URMA_TARGET_DUMP_SEC=5；node5 `-M npu -o 4194304 -t 10`）：
+  * client：avg 1168.619 / min 779.900 / p50 1136.640 / p99 1536.000 / p99.9 1669.120 / p99.99 1720.320 / max 1716.260（completed 8553 errors=0）
+  * target（n=8556）：TOTAL avg 913µs；W4p 0.35µs；W4a parse 1.99µs；W4b iobuf alloc 10ns；W7 post 0.08µs；
+    W9 exec→cpl（SSD）820.110µs（89.8%）；push JFC wait（C2H）85.550µs（9.4%）；W10 send rsp 7.470µs（0.8%）；
+    import cache hit 8554/8556、register cache hit 8556/8556；无 URMA rx trace（DUMP_SEC 已出 breakdown）。
+- C 128KB 回归（同配置）：client avg 108.732 / min 92.410 / p50 99.200 / p99 345.600 / p99.9 524.800 /
+  p99.99 803.840 / max 1056.210（completed 91647 errors=0）；target（n=91650）TOTAL avg 39µs：W9 27.6µs（69.5%）、
+  W10 6.8µs（17.1%）、push 4.97µs（12.5%）、parse 1.9µs（4.8%）→ 新 iobuf 池无劣化。
+- D 收尾：target 停、4420 释放；p308_tgt.json 保留（f6a275d2…）；/tmp/p352_tgt.log 483 行无 error；无残留；
+  node5 dmesg 无新增。**node3 dmesg 出现 12 条 URMA import-jetty 失败行**（Failed to import jetty ex.，dev_name
+  udmac0d1e2/udmac1d1e2 eid_idx:1 jetty_id:2，时间戳 464725~464817 ≈19:24，停 target 后 19:24:45 仍有；target 日志
+  0 条失败）→ 疑似 node3 上其它进程/租户行为，原因未验证。
+- E 判读：**NDS 4MB 1168.6µs = 裸盘 912.6µs + 软件/线 ~256µs（+28%）；8MB 1687µs = 裸盘 1324.9µs + ~362µs（+27%）**；
+  SSD 单笔服务时间是大头（target WG 内 SSD 820µs + C2H push 85.6µs（≈400G 线速）+ rsp 7.5µs + 其余 <5µs）；
+  target 外（client 侧+wire）还差 ~256µs（4MB）/ ~70µs（128KB）未拆解。
+  **与 GDR 旧裸 SPDK 4MB（213.26/168.7µs）差 5.5~7×：裸盘 4MB 单笔本身即 912µs（≈4.6GB/s），GDR 当年 4MB 168.7µs
+  （≈24.8GB/s）只能是多盘 RAID0 条带（HANDOVER E3-BO：5 盘全 N0+strip128）口径——单盘对 RAID0 不可直比。**
+
+### 指令 2026-12-29 #168：批次 P3-53（补 NDS 小/中 IO 的裸盘本底：node3 裸盘 131072 与 65536 单在途 O_DIRECT；顺带核对 4KB 本底）
+
+**背景**：P3-52 已证 NDS 4MB/8MB 主要受单盘 SSD 限制（裸盘 4MB 912.6µs，软件+线 ~256µs/+28%），与 GDR 旧 5 盘 RAID0
+的 213/168.7µs 不可直比。要把“软件栈开销”在不同 IO 档说清楚，还缺 64KB/128KB 的裸盘本底（4KB 已有 9.7µs）。
+本批只跑 node3 裸盘探针（只读，node5 不动）。
+
+**A. node3 裸盘 O_DIRECT 单在途读（sudo -n /tmp/p339_disk_probe，只读；各 10s）**：
+1) `--dev /dev/nvme0n1 --size 65536 --start-lba 0 --seconds 10`
+2) `--dev /dev/nvme0n1 --size 131072 --start-lba 0 --seconds 10`
+（如探针对 size/耗时异常，原文带回；也可加跑 `--size 4096 --start-lba 0 --seconds 5` 作同日对照。）
+
+**B. 带回**：两条完整 `DISK read ... avg/min/p50/p99/p99.9/p99.99/max`、iters、errors、OUTLIER_COUNTS 行；
+node3 dmesg 只读（不改系统、不杀他人进程，如看到异常 URMA 日志仅记录）。收尾：确认无 probe 残留。注明「批次 P3-53 完毕」。
