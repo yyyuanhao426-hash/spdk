@@ -12306,3 +12306,91 @@ $P -M cpu -T 1 -b 1 -o 4096  -t 10 -w read（对照）
   grep urma_perf`；`/proc/<tid>/status | grep ctxt_switches`）。
 
 **D. 收尾**：停 target；保持 node5 直通态；dmesg 无异常；带回 A/B/C 时延行与判读。注明「批次 P3-43 完毕」。
+
+### 回执导入 2026-12-29 #P343（批次 P3-43：干净基线——target 空闲核无 trace：b1 p99.99 273~737µs、max 0.4~1.0ms；新发现 -b8 有 ~510ms 单点；node5 换空闲核不改善尾部）
+
+**判定：**
+- A target（node3，空闲核 [17,49]，无 SPDK_URMA_TRACE/DUMP_SEC）：pid 2201237，EAL `-l 17,49`，reactor_17 psr=17、
+  reactor_49 psr=49、dpdk-intr psr=303、urma_bond_wrk psr=17；4420 LISTEN；env 无 SPDK_URMA_*。口径：二进制仍是
+  P3-41 重编版（14855040B md5 22f8dacc…），只是不设 trace env；日志 490 行、rx trace 0 条、聚合 breakdown
+  52 行（每新连接/退出汇总打印仍在，轻微开销未量化）。
+- B 干净基线（全部 RC=0/errors=0/Preflight passed/每条后 dmesg 无新 WARN；µs，avg/min/p50/p99/p99.9/p99.99/max）：
+  * b0_t1 -b1 4K -t1：254.435/118.770/327.680/386.560/442.880/514.560/512.200（留证，短跑偏高）
+  * b1_1 -b1 4K -t10：92.561/70.970/78.080/345.600/368.640/409.600/436.590
+  * b1_2 -b1 4K -t10 复测：87.605/69.300/77.760/252.160/263.680/272.640/1015.620
+  * b1_3 -b1 4K -t30：82.276/70.960/78.080/327.680/350.720/386.560/563.180
+  * b1_4 -b1 64K -t10：95.749/80.740/88.320/345.600/465.920/737.280/923.110
+  * b1_5 -b8 4K -t10：156.842/73.010/149.760/225.280/325.120/442.880/**509682.940**
+  * b1_6 -b8 64K -t10：176.353/86.880/171.520/225.280/320.000/532.480/**514212.130**
+  * b1_7 -M cpu -b1 4K -t10：92.286/71.080/77.760/343.040/366.080/450.560/674.710
+  * 全部 thread=0 core=0。b1 4K p99.99 272.6~409.6 / max 436.6~1015.6；t30 p99.99 386.6/max 563.2（随时长稳定）
+    → 常态尾部百 µs 级、多毫秒长尾不再复现（vs P3-38 p99.99 4.1~4.4ms）。
+  * 🆕 -b8 两条出现 ~510ms 单点（509.68ms / 514.21ms），p99.99 仅 442.9/532.5µs；-b1 无此现象；本批 target
+    无 trace 无法归因（历史 P3-32/33 的 b8/T4 也有 505~513ms 及 2.17s max，之前被 ms 级长尾掩盖）。
+- C node5 initiator 换空闲核（默认 core0 vs core8 `-m 0x100` ×2 / core16 `-m 0x10000` ×2，`-t10` 4K b1 npu）：
+  * nonvoluntary ctxt/6s：core0 +1186；core8 +82 / +9；core16 +128 / +38（显著下降）；
+  * latency（avg/p50/p99/p99.99/max）：core0 89.021/78.720/343.040/440.320/1000.69；core8 92.558/79.040/
+    345.600/430.080/6254.94；core8 复测 90.287/79.360/345.600/422.400/719.76；core16 98.224/79.360/350.720/
+    422.400/455.37；core16 复测 101.703/78.720/350.720/432.640/587.64
+  * 结论：换空闲核后 nonvoluntary 大降但尾部基本不变（p99.99 422~440µs）→ initiator 核抢占不是当前残余
+    tail 主因；core8 一次 6.25ms 单点未归因。
+- D 收尾：target 已停无残留；node5 dmesg 无新异常；直通态保持；证据 run/p343_node5_b_c.txt 等。
+
+### 指令 2026-12-29 #159：批次 P3-44（-b8 半秒级单点归因：per-I/O slow 日志（target 分阶段 + initiator 总/发送段）→ 重编 → b8 复测 + TCP retrans 计数）
+
+**背景**：P3-43 干净基线（target 空闲核、无 trace）下 b1 已干净（4K p99.99 273~410µs、max ≤1.0ms），但 `-b 8`
+出现 ~510ms 级单点（509.68/514.21ms），且历史 P3-32/33 的 b8/T4 max 也是 505~513ms（及 T4 2.17s）——高度
+一致地指向某个 ~500ms 固定超时/重传（如 URMA err_timeout=17：4.096µs×2^17≈537ms；或 capsule/response
+走的 TCP 重传 RTO）。0.5s 事件不在 rx trace 环形 8192 条覆盖范围（b8 约 48k IOPS，8192 条只 ~0.17s）内，
+所以本次已加 **per-I/O slow 日志**（只多打印、不改行为）：
+- target（lib/nvmf/urma.c；需 SPDK_URMA_TRACE=1 建 trace 记录 + `SPDK_URMA_SLOW_US=<us>` 阈值）：
+  total(parse→rsp) 超阈值打印
+  `SLOW_IO target qid=.. cid=.. op=.. len=.. total_us=.. w4_us=.. w9_us=.. wpost_us=.. wpush_us=.. w10_us=..`
+- initiator（lib/nvme/nvme_urma.c；只需 `SPDK_URMA_SLOW_US`，不需 TRACE）：
+  total(submit→completion) 超阈值打印
+  `SLOW_IO initiator qid=.. cid=.. op=.. len=.. total_us=.. submit_to_sendend_us=..`
+**node3、node5 都可动（各重编一次，先备份旧二进制）。**
+
+**A. 同步 + 重编（两侧；先备份）**：
+- 同步最新源码（含上述 SLOW_IO 改动；`git log -1` 可见 `SLOW_IO`）到两边 spdk 树（git pull 或既有传文件方式，md5 记录）；
+- node3：`cp build/bin/nvmf_tgt build/bin/nvmf_tgt.p343bak`；`make -C lib/nvmf -j16 && make -C app/nvmf_tgt -j16`；
+  记录 rc 与新 md5；
+- node5：`cp build/examples/urma_perf build/examples/urma_perf.p343bak`；`make -C lib/nvme -j16`，再按既有方式重编
+  urma_perf（P3-32 曾记 `OBJS='urma_perf.o urma_perf_npu.o'`）；记录 rc 与新 md5；
+- 编译报错：原文带回停下，不改代码。
+
+**B. 起 target（空闲核 + trace + slow=10ms）**：
+```bash
+sudo -n env LD_LIBRARY_PATH=/home/l00955908/nds_work/deps/usr/lib64:/usr/lib64 \
+  SPDK_URMA_TRACE=1 SPDK_URMA_TARGET_DUMP_SEC=5 SPDK_URMA_SLOW_US=10000 \
+  setsid nohup ./build/bin/nvmf_tgt -m [17,49] -c /home/l00955908/nds_work/run/p308_tgt.json \
+  -r /tmp/p308_rpc.sock > /tmp/p344_tgt.log 2>&1 < /dev/null &
+```
+（先复核核 17/49 仍 0% busy；确认 4420 LISTEN、reactor psr∈{17,49}）
+
+**C. node5 复测 b8（开 slow 日志、不开 TRACE）**：
+```bash
+unset SPDK_URMA_TRACE
+export SPDK_URMA_SLOW_US=10000
+P=./build/examples/urma_perf
+R="trtype:URMA adrfam:IPv4 traddr:141.61.84.149 trsvcid:4420 subnqn:nqn.2026-01.io.spdk:urma-gpu-test"
+# 每条前/后各记录一次 TCP 重传计数（node3 与 node5 都记；/proc/net/snmp 的 Tcp: 行含 RetransSegs/OutSegs）：
+#   awk '/^Tcp:/{print}' /proc/net/snmp
+$P -M npu -T 1 -b 8 -o 4096  -t 10 -w read -r "$R" | tee /root/p344_r1.log
+$P -M npu -T 1 -b 8 -o 4096  -t 10 -w read -r "$R" | tee /root/p344_r2.log
+$P -M npu -T 1 -b 8 -o 4096  -t 10 -w read -r "$R" | tee /root/p344_r3.log
+$P -M npu -T 1 -b 8 -o 65536 -t 10 -w read -r "$R" | tee /root/p344_r4.log
+```
+每条后 `dmesg | tail -5` 检查；记录 latency_us 行。
+
+**D. 带回（重点）**：
+1) 四条 latency_us 行（是否仍 ~510ms max、几条）；
+2) 所有 `SLOW_IO target ...` 与 `SLOW_IO initiator ...` 行原文（多则前 20 行 + 总数）；
+3) 每条前/后 node3、node5 的 Tcp RetransSegs / OutSegs 差值；
+4) 若 slow 日志未打印/字段缺失，记录现象并回报。
+
+**判读（供 dev）**：target SLOW 行 wpush≈510ms → target C2H push 的 URMA WR 超时重传（err_timeout=17 嫌疑）；
+target SLOW 行 w9≈510ms → bdev/aio 或 SSD；target 无 SLOW 而 initiator SLOW → capsule/response 传输（TCP 重传，
+看 RetransSegs 增量）或 initiator 侧。
+
+**E. 收尾**：停 target；unset env；保持 node5 直通态；dmesg 无异常。注明「批次 P3-44 完毕」。

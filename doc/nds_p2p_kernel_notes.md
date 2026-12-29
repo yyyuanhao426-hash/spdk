@@ -339,7 +339,12 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   多毫秒长尾主因（DPDK RTE_MAX_LCORE=128：只能用 <128 的核；-m 支持 [c1,c2] 列表语法）。
   另：-t 1 短跑基线（avg 205~318us）明显差于 -t 10（avg 84.5~98.5us）→ 有 ~1s 预热效应，正式数据用 -t 10+；
   之前“开 trace 变差”即 -t 1 短跑效应。
-- 下一步（P3-43）：target 空闲核 + 无 trace 干净基线与矩阵确认；node5 initiator 换空闲核看残余 initiator-only 长尾。
+- P3-43 干净基线（target 空闲核 [17,49]、无 trace）：b1 4K t10 p99.99 409.6/272.6us、max 0.44~1.02ms；t30
+  p99.99 386.6/max 563.2us；64K p99.99 737.3us；-M cpu p99.99 450.6us → 多 ms 长尾消失。node5 initiator 换
+  空闲核（core8/16）nonvoluntary +1186→+9~+128/6s 但尾部不变（p99.99 422~440us）→ initiator 抢占非残余主因。
+  🆕 新问题：-b8 4K/64K 出现 ~510ms 单点（509.68/514.21ms，p99.99 仅 443/532us）；历史 b8/T4 max 也是 505~513ms。
+- P3-44 插桩（lib/nvmf/urma.c + lib/nvme/nvme_urma.c）：SPDK_URMA_SLOW_US 阈值触发 per-I/O SLOW_IO 打印
+  （target 带 w4/w9/wpost/wpush/w10；initiator 带 total/submit_to_sendend）→ 归因 510ms 单点 + TCP RetransSegs 计数。
 
 ---
 
@@ -370,4 +375,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-40 | 长尾分层第三批：target/URMA 侧停顿取证（SPDK_URMA_TRACE=1 per-I/O trace + target 分阶段 dump） | 6/39038 行 target service 4.1~10.0ms，initiator 发包 <=81us、离群一一对应 → 长尾在 target 服务段 parse->rsp 内（peek->parse 干净）；exec(SSD) 占 82~85%；开 trace 基线整体变差（待查） |
 | 2026-12-29 | P3-41 | rx trace 增加 exec/cpl/push/rsp0 时间戳 → 重编 nvmf_tgt → 12 轮复测，把 >500us 归因到具体阶段 | ✅ 4 笔 >500us 长尾全在 target W9(exec→cpl) 1.8~4.2ms；w9 avg 59.8/p99.99 174.8us；其余阶段 <=18.7us；run2/4/8 有 3.4~12.1ms initiator-only 超出（无 target 对应行） |
 | 2026-12-29 | P3-42 | 长尾主因取证：reactor 核归属/ctxt_switches + 换空闲核(-m)复测 | ✅ 主因坐实：默认核 -m 0x3 9 条 >500us（1.1~8.1ms，多在 wpush）、t10 max 22053us；空闲核 -m [17,49] 0 条 >500us、max 117.6us、t10 p99.99 389us；nonvoluntary +15k/+24k→+5.3k/+438 → reactor 被 CPU 抢占是 target 侧长尾主因 |
-| 2026-12-29 | P3-43 | 修复确认+干净基线：target 空闲核无 trace 复测矩阵 + node5 initiator 换空闲核对照 | ⏳ 待回执 |
+| 2026-12-29 | P3-43 | 修复确认+干净基线：target 空闲核无 trace 复测矩阵 + node5 initiator 换空闲核对照 | ✅ b1 4K t10 p99.99 273~410us / max 0.44~1.02ms（多 ms 长尾消失）、t30 稳定；-b8 出现 ~510ms 单点（509.68/514.21ms）；initiator 换空闲核 nonvoluntary 大降但尾部不变 |
+| 2026-12-29 | P3-44 | -b8 510ms 单点归因：新增 per-I/O SLOW_IO 日志（target 分阶段+initiator）→ 重编 nvmf_tgt/urma_perf → b8 复测 + TCP 重传计数 | ⏳ 待回执 |
