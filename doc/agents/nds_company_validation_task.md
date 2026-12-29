@@ -12784,3 +12784,74 @@ sudo -n env LD_LIBRARY_PATH=/home/l00955908/nds_work/deps/usr/lib64:/usr/lib64 \
 
 **C. 收尾**：停 target；**保留**修改后的 p308_tgt.json（记录 md5/diff，不回滚）；保持 node5 直通态；带回全部输出。
 注明「批次 P3-50 完毕」。
+
+### 回执导入 2026-12-29 #P350（批次 P3-50：max_io_size=8388608 生效但 4MB/8MB 仍不可用；根因= target 数据通路 iovcnt==1 限制 + iobuf large_bufsize 默认 132KiB；分界 131072 可通 / 262144 起失败）
+
+**判定：**
+- A node3：备份 `p308_tgt.json` → `p308_tgt.json.p349bak`（md5 4d9b9d0d87130afde71fca24c57a7792）；
+  在 nvmf_create_transport 的 URMA 项加 `"max_io_size": 8388608`，新 md5 f6a275d23a857ffcbad2848695720d4b；
+  target pid 885609，4420 LISTEN；RPC nvmf_get_transports 确认 URMA `max_io_size: 8388608`。
+- B node5 6 格（均带 SPDK_URMA_MAX_IO_SIZE=8388608，-T 1 -b 1 -w read -t 10）全部无 latency_us：
+  * b1/b2 `-M npu -o 4194304`（两次）：RC=1，`Verification WRITE failed`；
+  * b4 `-M npu-staged -o 4194304`：RC=1，`Verification WRITE failed`；
+  * b5 `-M cpu -o 4194304`：RC=1，`Verification WRITE failed`；
+  * b3 `-M npu -o 8388608`、b6 `-M cpu -o 8388608`：RC=124，停在 provider 行后挂起 45s timeout，无 Preflight；
+  * 无新 WARN/Oops。
+- 诊断尺寸（同 target、只读探测）：4096 CPU 通（avg 128.425µs，t5）；131072 CPU 通（avg 101.184 / p99 119.68 /
+  max 6182.43µs，t5）；**262144 / 524288 / 1048576 / 2097152 全部 Verification WRITE failed** → 分界 131072 ≤ x < 262144。
+- 根因（源码定位）：
+  * target `lib/nvmf/urma.c` `nvmf_urma_post_data()`（约 L1515）：`if (ureq->req.iovcnt != 1) return -ENOTSUP;`；
+  * target iobuf 池默认 `lib/thread/iobuf.c:24 IOBUF_DEFAULT_LARGE_BUFSIZE (132*1024)`，`transport->large_bufsize =
+    opts_iobuf.large_bufsize`（transport.c:209）；IO >132KiB 时 `nvmf_request_get_buffers` 拆成 iovcnt > 1 →
+    post_data -ENOTSUP → `nvmf_urma_buffers_ready` 回 SPDK_NVME_SC_INTERNAL_DEVICE_ERROR → client 预检 WRITE failed；
+  * `max_io_size=8388608` 只放开胶囊/MDTS 校验（urma.c:1643），未放开单 iov 数据通路；
+  * 8MB 挂起原因未验证（node5 dmesg 见 GPU phys_sg map ok size=0x800000 nents=128，无完成/错误直到 timeout）。
+- C 收尾：target 停止、4420 释放；p308_tgt.json 保留修改后版本（f6a275d2…，备份 p349bak）；日志 /tmp/p350_tgt.log
+  454 行、rx trace 0、无 error；node3/node5 dmesg 无新 WARN/Oops；node5 直通态保持。
+- 待 dev 决策：a) 改 nvmf_urma_post_data 支持多 iov；b) 调 target iobuf large_bufsize；c) 先以 ≤128KiB 出基线。
+- **注（dev 查仓库发现）**：仓库自带 `target_nvme_takeover.sh` 已写明该约束与解法——`-O max_io_size` 必须配合
+  `-I small_count,small_size,large_count,large_size`（large_bufsize ≥ max_io_size），以 `--wait-for-rpc` 启动后
+  调 RPC `iobuf_set_options`（仅 STARTUP 期可调）再 `framework_start_init`；脚本支持 `-I 8192,8192,1024,8388608
+  -O 8388608`（initiator 也要 `SPDK_URMA_MAX_IO_SIZE=8388608`）。→ 走配置路线（b），无需改源码。
+
+### 指令 2026-12-29 #166：批次 P3-51（NDS 4MB/8MB 1/1 顺序读：按仓库既有路线 --wait-for-rpc + iobuf_set_options(large_bufsize=8388608) + load_config 起 target；复跑 6 格）
+
+**背景**：P3-50 已证 max_io_size 生效但大 IO 仍失败：`nvmf_urma_post_data` 要求 `iovcnt==1`，而 target iobuf 默认
+large_bufsize=132KiB → >132KiB 被拆多 iov → `-ENOTSUP`。仓库已有配置解法（`target_nvme_takeover.sh` 注释/校验）：
+以 `--wait-for-rpc` 启动 nvmf_tgt → 调 RPC `iobuf_set_options` 把 **large_bufsize 设到 ≥ max_io_size（8388608）**
+（仅 STARTUP 期可调）→ `framework_start_init` → 再加载配置。本批**不改源码**，走这条配置路线重跑矩阵。
+
+**A. node3：按 startup RPC 流程起 target（无 trace；idle 核 [17,49] 先确认 busy=0%）**
+1) 检查 hugepages：`grep -i huge /proc/meminfo`（large 池 1024×8MiB=8GiB + small 8192×8KiB=64MiB；需
+   HugePages_Free 足够；若不足，降 `--large-pool-count` 到 512 或 256（需 ≥ 每核固定预占 32+PG缓存，脚本默认 PG 缓存 32；
+   2 核下 256 足够），记录实际值）。
+2) 起 target（**不带 -c**，先 --wait-for-rpc）：
+```bash
+sudo -n env LD_LIBRARY_PATH=/home/l00955908/nds_work/deps/usr/lib64:/usr/lib64 \
+  setsid nohup ./build/bin/nvmf_tgt -m [17,49] -r /tmp/p308_rpc.sock --wait-for-rpc \
+  > /tmp/p351_tgt.log 2>&1 < /dev/null &
+```
+3) RPC 就绪后依次：
+```bash
+python3 scripts/rpc.py -s /tmp/p308_rpc.sock iobuf_set_options \
+  --small-pool-count 8192 --small-bufsize 8192 --large-pool-count 1024 --large-bufsize 8388608
+python3 scripts/rpc.py -s /tmp/p308_rpc.sock framework_start_init
+python3 scripts/rpc.py -s /tmp/p308_rpc.sock load_config -j <run/p308_tgt.json 绝对路径 >
+```
+（p308_tgt.json 保留 P3-50 的 `"max_io_size": 8388608`；若 load_config 因 iobuf_set_options 已设而冲突或报错，
+原文带回；若 RPC 工具路径不同，用 node3 上实际可用 rpc.py/python 客户端。）
+4) 验证：4420 LISTEN；RPC `nvmf_get_transports` 显示 max_io_size 8388608；bdev aio0（/dev/nvme0n1）在；
+   日志/`iobuf_get_stats` 显示 large_bufsize=8388608、large_pool_count=1024（或实际值）；无 SPDK_URMA_* env。
+
+**B. node5 读矩阵（同 P3-50：均带 `SPDK_URMA_MAX_IO_SIZE=8388608`，`-T 1 -b 1 -w read -t 10`，unset trace，
+沿用 EID=6/DEV=udmac0d1e2/ascend env/LD_LIBRARY_PATH/`./build/examples/urma_perf`）**：
+1) `-M npu -o 4194304`
+2) `-M npu -o 4194304`（第 2 次）
+3) `-M npu -o 8388608`
+4) `-M npu-staged -o 4194304`
+5) `-M cpu -o 4194304`
+6) `-M cpu -o 8388608`
+每条带回完整 `latency_us` 行（avg/min/p50/p90/p99/p99.9/p99.99/max）、预检/errors/RC；每条后 dmesg 无新 WARN/Oops。
+（8MB 若仍被其他限制拦或挂起，记录原文并跳过，不要改代码；4MB 能通继续。）
+
+**C. 收尾**：停 target、释放 4420、保留改后的 p308_tgt.json；node3/node5 无残留、node5 直通态；注明「批次 P3-51 完毕」。
