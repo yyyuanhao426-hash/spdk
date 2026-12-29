@@ -13060,3 +13060,27 @@ node3 dmesg 只读（不改系统、不杀他人进程，如看到异常 URMA �
 **C. 带回与汇总**：两条路线各自 3 轮的汇总（dev 侧会按 GDR 口径整合：avg=3 轮均值、分位=3 轮中位数；你也可以直接给 6 轮原始行）；
 fill/注册耗时、页面落点、verify 抽样；是否改动了探针（给出最终源码 md5/大小）；收尾清理（target 不涉及；node3/server 停、
 端口释放、内存回收；node5 无残留、直通态保持）。注明「批次 P3-55 完毕」。
+
+### #170 补充（2026-12-29，node3 内存不足处理，生效）：保持 `--membind=1` 单 NUMA 落点，N 降到能装进 node1 的值（先试 N=125,000 keys=488.3GiB，留 ≥20GiB 余量；不够再按此原则降）；一次 server `--rounds 12` 复用同一数据集跑完 host 6 轮 + staged 6 轮
+
+**决策**：采用“缩小 N，保持单 NUMA（node1）落点”，不等 node3 上他人进程（mooncake_client 等）释放内存、不放弃 `--membind=1`。
+理由：P3-47 已证私有 anon 下数据集大小（4GiB vs 256GiB）与 NUMA 落点影响均 <0.2µs；缩小 N 只影响每圈时长/回绕次数，
+不影响 4MB 1/1 单笔时延，也不改变“全落 node1”的口径。
+
+**A. 选 N（node3 server 起之前）**
+1) 先 `numactl -H` 看 node1 free；要求 `node1 free ≥ 数据集大小 + 20 GiB`（页表/余量）。
+2) 先试 **N = 125,000 keys**（= 125000×4MiB = 500,000 MiB = **488.3 GiB**；对 85.6µs 的 qps ≈10.7s/圈，60s 内 wrap 约 5 次，如实记录 wrap_count）；
+   若 node1 free 不够 508 GiB，则按同一原则降：120,000 keys（468.8 GiB）→ 115,000 keys（449.2 GiB）…，记录实际 N/卷大小/wrap_count。
+3) 仍保持 `numactl --cpunodebind=1 --membind=1 --alloc-anon --fill-children 32`；起后确认 numa_maps/move_pages 全落 N1；
+   若 OOM 再次发生：不要反复重试，直接上报实际 free 与失败原文。
+
+**B. 一次 server 会话复用数据集（避免二次 fill 风险）**
+- server（node3）：`numactl --cpunodebind=1 --membind=1 .../p347_ndr_keys_probe --role server --port 18650 --op read --size 4194304 --num-keys <N> --fill-children 32 --alloc-anon --rounds 12`（端口/二进制按现用；记录 fill 耗时、落点）。
+- client（node5）：**先 host 路线 6 轮（seq/rand 交替 ×3 轮）**，`--local-mem host --shuffle-seed <0|1> --len 60 --num-keys <N>`；
+  **再 staged 路线 6 轮（seq/rand 交替 ×3 轮）**，`--staged --local-mem host --shuffle-seed <0|1> --len 60 --num-keys <N>`；
+  （同一 server 进程连续 accept 12 次、复用同一数据集不重写；若实现在切换 client 参数时需重连/重起 server，则改为每路线单独
+  `--rounds 6` 起一次 server，并记录两次 fill 耗时。）
+- 全部轮次带回完整输出行（`NDR read ...`、staged 的 `NDR staged_copy ...` 与 `NDR staged_total ...`）、verify、wrap_count、iters、client_rc。
+
+**C. 口径注明**：回执中注明 N、卷大小、node1 free、实际 wrap_count、fill 耗时与是否与 P3-48（N=134,200/524.2GiB）不同；
+其余配置/流程不变（探针 md5 1b9a60a2146835cc2e28b96968d092c2，57058B；两端一致；无新 WARN/Oops；收尾回收内存）。
