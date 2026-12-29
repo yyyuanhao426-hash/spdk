@@ -345,6 +345,8 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   🆕 新问题：-b8 4K/64K 出现 ~510ms 单点（509.68/514.21ms，p99.99 仅 443/532us）；历史 b8/T4 max 也是 505~513ms。
 - P3-44 插桩（lib/nvmf/urma.c + lib/nvme/nvme_urma.c）：SPDK_URMA_SLOW_US 阈值触发 per-I/O SLOW_IO 打印
   （target 带 w4/w9/wpost/wpush/w10；initiator 带 total/submit_to_sendend）→ 归因 510ms 单点 + TCP RetransSegs 计数。
+- P3-45（NDR 大包口径对齐 GDR）：探针扩 4MB/8MB + seq/rand，1/1，HBM 直连 vs host 对照，字段
+  avg/p50/p90/p99/p99.9/p99.99（用户要求先看 NDR 整体水平、按 GDR/GDS 的 abcd 4/8MB 顺序/随机口径）。
 
 ---
 
@@ -377,3 +379,4 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-42 | 长尾主因取证：reactor 核归属/ctxt_switches + 换空闲核(-m)复测 | ✅ 主因坐实：默认核 -m 0x3 9 条 >500us（1.1~8.1ms，多在 wpush）、t10 max 22053us；空闲核 -m [17,49] 0 条 >500us、max 117.6us、t10 p99.99 389us；nonvoluntary +15k/+24k→+5.3k/+438 → reactor 被 CPU 抢占是 target 侧长尾主因 |
 | 2026-12-29 | P3-43 | 修复确认+干净基线：target 空闲核无 trace 复测矩阵 + node5 initiator 换空闲核对照 | ✅ b1 4K t10 p99.99 273~410us / max 0.44~1.02ms（多 ms 长尾消失）、t30 稳定；-b8 出现 ~510ms 单点（509.68/514.21ms）；initiator 换空闲核 nonvoluntary 大降但尾部不变 |
 | 2026-12-29 | P3-44 | -b8 510ms 单点归因：新增 per-I/O SLOW_IO 日志（target 分阶段+initiator）→ 重编 nvmf_tgt/urma_perf → b8 复测 + TCP 重传计数 | ⏳ 待回执 |
+| 2026-12-29 | P3-45 | NDR 大包口径对齐 GDR：探针扩 4MB/8MB seq/rand → 1/1 读（HBM 直连 vs host 对照）+ 小包回归 | ⏳ 待回执 |

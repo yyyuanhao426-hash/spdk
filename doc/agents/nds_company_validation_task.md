@@ -12394,3 +12394,35 @@ target SLOW 行 w9≈510ms → bdev/aio 或 SSD；target 无 SLOW 而 initiator 
 看 RetransSegs 增量）或 initiator 侧。
 
 **E. 收尾**：停 target；unset env；保持 node5 直通态；dmesg 无异常。注明「批次 P3-44 完毕」。
+
+### 指令 2026-12-29 #160：批次 P3-45（NDR 大包口径对齐 GDR：4MB/8MB 顺序/随机 1/1 读，HBM 直连 vs host 对照）
+
+**背景**：按 GDR/GDS 的测试口径（四场景 a/b/c/d、1/1 单线程单并发、4MB/8MB 顺序/随机读、指标
+avg/P50/P90/P99/P99.9/P99.99）来评估 NDR。当前 p336 探针只支持 `--size 4096|65536`（4K/64K 单在途），
+还没覆盖大包。本批把探针扩到 4MB/8MB + 顺序/随机，测 NDR 主路径（node3 DRAM → node5 HBM）与 host
+对照（node3 DRAM → node5 DRAM），1/1 单在途。
+**node3/node5 都只动用户态探针（不动驱动/模块，node3 不改系统配置）。**
+
+**A. 探针扩展（两端同一份源码，如 /root/p336_ndr_probe.c 复制为 p345_ndr_big_probe.c 改；两端 md5 一致）**：
+- `--size` 支持 `4096|65536|4194304|8388608`；
+- 新增 `--pattern seq|rand`（默认 seq）：
+  * seq：迭代内 offset 顺序前进 `size`（在注册缓冲区内回绕）；
+  * rand：每次在缓冲区内随机取 `size` 对齐 offset（固定种子，记录种子）；
+- `--hbm-len` / 缓冲长度：建议 **64MB**（4MB/8MB 随机不越界；HBM `aclrtMalloc(64MB, HUGE_FIRST)` 会走大页 → 桥 64KB 切块；DRAM 端 64MB 对齐分配并 `register_seg`）；
+- 计时只含单笔 post→poll 完成；**逐字节 verify 不能放进计时循环**（可仅首笔/末笔或抽样校验，报告注明）；
+- 输出字段对齐 GDR 口径：
+  `NDR <op> size=.. pattern=.. local=hbm|host iters=.. avg=.. p50=.. p90=.. p99=.. p99.9=.. p99.99=.. usec verify=ok|...`
+  （min/max 可保留；必须有 avg/p50/p90/p99/p99.9/p99.99）；
+- 4MB/8MB 单条 URMA WR 可能超过设备/库的 SGE/消息上限：先按单条 WR（1 SGE len=size）尝试；若 post 返回错误（记录原始错误码/dmesg），改多 SGE（单 SGE 上限按 /usr/include/ub/urma 头或设备能力）或拆成多次 WR（如实说明拆法，不得静默改口径）；
+- 编译沿用 P3-36：node3 `gcc -O2 -o ... -lurma -ldl`；node5 `gcc -O2 -DNDR_HAVE_IS_GPU_SEG=1 -o ... -I/root/nds_work/ccdkcompat/include -L/usr/lib64 -lurma -ldl`。
+
+**B. 测试矩阵（node3 起 server，node5 起 client，1/1 单在途；每条 bin 同前）**：
+1) 主路径（`--local-mem hbm`，node5 HBM 64MB）：
+   read 4MB seq；read 4MB rand；read 8MB seq；read 8MB rand
+   （若探针支持 write：可选 write 4MB seq、write 8MB seq 各 1 条）
+2) host 对照（`--local-mem host`，node5 DRAM 64MB）：同上 4 条；
+3) 小包回归（1MB HBM，原参数）：read 4KB、read 64KB 各 1 条，确认探针改动无回归。
+- iters：4MB/8MB 建议 ≥1000（或按 10s 左右自定时）；4KB/64KB 沿用 3000~10000；
+- 每格带回完整输出行 + 关键 dmesg 行（`GPU P2P pin + SG build OK ... mapped_size/entries`）；若失败原样报错。
+
+**C. 收尾**：清理探针进程/端口；保持 node5 直通态；dmesg 无 WARN/Oops。注明「批次 P3-45 完毕」。
