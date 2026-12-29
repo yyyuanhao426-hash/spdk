@@ -12660,3 +12660,14 @@ NUMA 仅次要（+9µs），数据集大小/HBM 缓冲无关。本批把 NDR 4MB
 **D. 带回**：正式两格完整 `NDR ...` 行（avg/min/p50/p90/p99/p99.9/p99.99/max、verify、wrap_count、iters）；
 fill/注册耗时与总耗时；node3 内存余量；页面落点摘要；C 两格输出行；是否缩 T。收尾清理、保持 node5 直通态、
 dmesg 无 WARN/Oops。注明「批次 P3-48 完毕」。
+
+### #163 补充（2026-12-29，数据量与轮次定稿，生效）：N 改为 N/3 = 134,200 keys（≈524 GiB）；顺序/随机各 3 轮 × 60s（同一数据集复用，不重写）
+
+按用户指示（覆盖 #163 的“N=402,600 / 各 1 轮”）：
+- **数据量**：写入 `N/3 = 134,200 keys`（≈ 524.2 GiB = 0.512 TiB，私有 anon）；目的减少填充耗时（约 1/3 时间）。
+  口径说明：按 4MB 85.6µs 的 qps 算一圈约 11.5s，60s 内 wrap 约 4~5 次（即在“数据量 = 原 N 的 1/3、允许回绕”的口径下测；报告写明实际 wrap_count）。
+- **轮次**：同一份数据集复用、不重写；**顺序（shuffle_seed=0）3 轮 × 60s、随机（shuffle_seed=1）3 轮 × 60s**，轮间交替/或按序均可（记录每轮独立 `NDR ...` 行 + wrap_count）。
+- **内存绑定**：524 GiB 可放进单个 NUMA（node1 空闲 ~551GiB，且 `udmac0d1e2` 在 NUMA1）——正式两格优先用
+  `numactl --cpunodebind=1 --membind=1`（或 `--membind 1`）把私有 anon 数据集放到 node1；若分配/OOM 失败则退回默认策略并记录页面落点（move_pages 采样）。
+- 填充继续用**线程（pthread）并行写**（同一进程地址空间，避免 fork COW 的 verify mismatch）；记录 fill/注册耗时。
+- 其余（`--alloc-anon`、`--shuffle-seed`、`--len 60`、verify 不进计时、收尾）同 #163。
