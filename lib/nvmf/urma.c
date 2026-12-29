@@ -113,6 +113,16 @@ static struct nvmf_urma_tgt_timing g_tgt_timing;
 struct nvmf_urma_rx_trace {
 	uint64_t peek_tick;
 	uint64_t parse_tick;
+	/* P3-41: per-I/O stage ticks for long-tail attribution:
+	 * exec_tick = spdk_nvmf_request_exec call (W9 start)
+	 * cpl_tick  = bdev completion callback entry (W9 end)
+	 * push_tick = data WR posted (push JFC wait start)
+	 * rsp0_tick = send_response entry (W10 start)
+	 * rsp_tick  = send_response done (before req release) */
+	uint64_t exec_tick;
+	uint64_t cpl_tick;
+	uint64_t push_tick;
+	uint64_t rsp0_tick;
 	uint64_t rsp_tick;
 	uint32_t length;
 	uint16_t qid;
@@ -248,13 +258,15 @@ nvmf_urma_rx_trace_dump(void)
 	}
 	printf("==== URMA rx trace (most recent %lu of %lu; peek/parse/rsp are target-local TSC) ====\n",
 	       n, total);
-	printf("seq,qid,cid,opcode,length,peek_tick,parse_tick,rsp_tick,peek_to_parse_ticks\n");
+	printf("seq,qid,cid,opcode,length,peek_tick,parse_tick,exec_tick,cpl_tick,push_tick,rsp0_tick,rsp_tick,peek_to_parse_ticks\n");
 	for (uint64_t i = 0; i < n; i++) {
 		const struct nvmf_urma_rx_trace *rec = &g_rx_trace[(start + i) % NVMF_URMA_RX_TRACE_SIZE];
 
-		printf("%lu,%u,%u,%u,%u,%lu,%lu,%lu,%lu\n",
+		printf("%lu,%u,%u,%u,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
 		       start + i, rec->qid, rec->cid, rec->opcode, rec->length,
-		       rec->peek_tick, rec->parse_tick, rec->rsp_tick,
+		       rec->peek_tick, rec->parse_tick,
+		       rec->exec_tick, rec->cpl_tick, rec->push_tick,
+		       rec->rsp0_tick, rec->rsp_tick,
 		       rec->parse_tick - rec->peek_tick);
 	}
 	fflush(stdout);
@@ -1360,6 +1372,11 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 	int rc;
 	uint64_t t_rsp0 = spdk_get_ticks(); /* Modified By Yida(v3): W10 start */
 
+	if (ureq->trace_idx != UINT32_MAX) {
+		__atomic_store_n(&g_rx_trace[ureq->trace_idx % NVMF_URMA_RX_TRACE_SIZE].rsp0_tick,
+				 t_rsp0, __ATOMIC_RELAXED);
+	}
+
 	hdr.magic = SPDK_URMA_WIRE_MAGIC;
 	hdr.version = SPDK_URMA_WIRE_VERSION;
 	hdr.type = SPDK_URMA_MSG_CAPSULE_RSP;
@@ -1598,6 +1615,10 @@ nvmf_urma_post_data(struct nvmf_urma_req *ureq, bool push)
 
 		NVMF_URMA_TGT_STAGE(post, t_post1 - ureq->post_tick);
 		ureq->post_tick = t_post1;
+		if (ureq->trace_idx != UINT32_MAX) {
+			__atomic_store_n(&g_rx_trace[ureq->trace_idx % NVMF_URMA_RX_TRACE_SIZE].push_tick,
+					 t_post1, __ATOMIC_RELAXED);
+		}
 		return 0;
 	}
 }
@@ -1622,6 +1643,10 @@ nvmf_urma_buffers_ready(struct nvmf_urma_req *ureq)
 	} else {
 		ureq->state = NVMF_URMA_REQ_EXECUTING;
 		ureq->exec_tick = spdk_get_ticks(); /* Modified By Yida(v3): W9 start (C2H, no pull) */
+		if (ureq->trace_idx != UINT32_MAX) {
+			__atomic_store_n(&g_rx_trace[ureq->trace_idx % NVMF_URMA_RX_TRACE_SIZE].exec_tick,
+					 ureq->exec_tick, __ATOMIC_RELAXED);
+		}
 		spdk_nvmf_request_exec(&ureq->req);
 	}
 }
@@ -1661,6 +1686,10 @@ nvmf_urma_handle_capsule(struct nvmf_urma_qpair *uqpair,
 
 		rec->peek_tick = t_peek;
 		rec->parse_tick = t_parse0;
+		rec->exec_tick = 0;
+		rec->cpl_tick = 0;
+		rec->push_tick = 0;
+		rec->rsp0_tick = 0;
 		rec->rsp_tick = 0;
 		rec->length = capsule->data.length;
 		rec->qid = hdr->qid;
@@ -1856,6 +1885,10 @@ nvmf_urma_handle_completion(const urma_cr_t *completion)
 		 * (includes poller scheduling latency) */
 		NVMF_URMA_TGT_STAGE(jfc, spdk_get_ticks() - ureq->post_tick);
 		ureq->exec_tick = spdk_get_ticks();
+		if (ureq->trace_idx != UINT32_MAX) {
+			__atomic_store_n(&g_rx_trace[ureq->trace_idx % NVMF_URMA_RX_TRACE_SIZE].exec_tick,
+					 ureq->exec_tick, __ATOMIC_RELAXED);
+		}
 		ureq->state = NVMF_URMA_REQ_EXECUTING;
 		spdk_nvmf_request_exec(&ureq->req);
 	} else if (ureq->state == NVMF_URMA_REQ_PUSHING) {
@@ -2043,6 +2076,10 @@ nvmf_urma_req_complete(struct spdk_nvmf_request *req)
 	struct spdk_nvmf_qpair *qpair = req->qpair;
 
 	/* Modified By Yida(v3): W9 — spdk_nvmf_request_exec -> completion (bdev/SSD) */
+	if (ureq->trace_idx != UINT32_MAX) {
+		__atomic_store_n(&g_rx_trace[ureq->trace_idx % NVMF_URMA_RX_TRACE_SIZE].cpl_tick,
+				 spdk_get_ticks(), __ATOMIC_RELAXED);
+	}
 	if (ureq->exec_tick != 0) {
 		NVMF_URMA_TGT_STAGE(exec, spdk_get_ticks() - ureq->exec_tick);
 		ureq->exec_tick = 0;
