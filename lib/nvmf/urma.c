@@ -243,6 +243,26 @@ nvmf_urma_trace_enabled(void)
 	return enabled;
 }
 
+/* P3-44: per-I/O slow log for tail attribution (0.5s-level outliers are rare;
+ * the 8192-entry ring may be wrapped before dump). SPDK_URMA_SLOW_US=<us>,
+ * 0/未设=关闭。依赖 SPDK_URMA_TRACE=1 建立的 per-I/O trace 记录。 */
+static uint64_t
+nvmf_urma_slow_us(void)
+{
+	static int inited = 0;
+	static uint64_t slow_us = 0;
+
+	if (!inited) {
+		const char *v = getenv("SPDK_URMA_SLOW_US");
+
+		if (v != NULL) {
+			slow_us = strtoull(v, NULL, 10);
+		}
+		inited = 1;
+	}
+	return slow_us;
+}
+
 /* Modified By Yida(v4): dump the per-I/O receive trace as CSV. Called only at
  * round end (new connection resets) and transport destroy — never from the
  * periodic poller dump, which would flood the log. */
@@ -1425,8 +1445,39 @@ nvmf_urma_send_response(struct nvmf_urma_req *ureq)
 	 * completion tick (per-I/O target service time, even for un-timed reqs). */
 	if (ureq->trace_idx != UINT32_MAX) {
 		uint64_t idx = ureq->trace_idx % NVMF_URMA_RX_TRACE_SIZE;
+		struct nvmf_urma_rx_trace *rec = &g_rx_trace[idx];
+		uint64_t t_end = spdk_get_ticks();
 
-		__atomic_store_n(&g_rx_trace[idx].rsp_tick, spdk_get_ticks(), __ATOMIC_RELAXED);
+		__atomic_store_n(&rec->rsp_tick, t_end, __ATOMIC_RELAXED);
+		/* P3-44: slow-I/O log with per-stage µs (slow_us threshold). */
+		{
+			uint64_t slow_us = nvmf_urma_slow_us();
+
+			if (slow_us != 0 && rec->parse_tick != 0 &&
+			    t_end - rec->parse_tick > slow_us * (spdk_get_ticks_hz() / 1000000ULL)) {
+				uint64_t hz = spdk_get_ticks_hz();
+				uint64_t w4 = (rec->exec_tick > rec->parse_tick) ?
+					      rec->exec_tick - rec->parse_tick : 0;
+				uint64_t w9 = (rec->cpl_tick != 0 && rec->cpl_tick > rec->exec_tick) ?
+					      rec->cpl_tick - rec->exec_tick : 0;
+				uint64_t wpost = (rec->push_tick != 0 && rec->cpl_tick != 0 &&
+						  rec->push_tick > rec->cpl_tick) ?
+						 rec->push_tick - rec->cpl_tick : 0;
+				uint64_t wpush = (rec->rsp0_tick != 0 && rec->push_tick != 0 &&
+						  rec->rsp0_tick > rec->push_tick) ?
+						 rec->rsp0_tick - rec->push_tick : 0;
+				uint64_t w10 = (t_end > rec->rsp0_tick) ? t_end - rec->rsp0_tick : 0;
+
+				printf("SLOW_IO target qid=%u cid=%u op=%u len=%u total_us=%lu"
+				       " w4_us=%lu w9_us=%lu wpost_us=%lu wpush_us=%lu w10_us=%lu\n",
+				       rec->qid, rec->cid, rec->opcode, rec->length,
+				       (t_end - rec->parse_tick) * 1000000ULL / hz,
+				       w4 * 1000000ULL / hz, w9 * 1000000ULL / hz,
+				       wpost * 1000000ULL / hz, wpush * 1000000ULL / hz,
+				       w10 * 1000000ULL / hz);
+				fflush(stdout);
+			}
+		}
 		ureq->trace_idx = UINT32_MAX;
 	}
 	nvmf_urma_release_req(ureq);

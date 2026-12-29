@@ -68,6 +68,25 @@ nvme_urma_trace_enabled(void)
 	return enabled;
 }
 
+/* P3-44: per-I/O slow log for tail attribution (0.5s-level outliers are rare;
+ * tx trace ring may be wrapped). SPDK_URMA_SLOW_US=<us> 0/未设=关闭。 */
+static uint64_t
+nvme_urma_slow_us(void)
+{
+	static int inited = 0;
+	static uint64_t slow_us = 0;
+
+	if (!inited) {
+		const char *v = getenv("SPDK_URMA_SLOW_US");
+
+		if (v != NULL) {
+			slow_us = strtoull(v, NULL, 10);
+		}
+		inited = 1;
+	}
+	return slow_us;
+}
+
 static void
 nvme_urma_timing_dump(void)
 {
@@ -180,6 +199,7 @@ struct nvme_urma_req {
 	bool region_external;
 	uint64_t submit_tick;   /* 总往返计时起点 */
 	uint64_t send_start;    /* send 阶段计时起点 */
+	uint64_t send_end_tick; /* P3-44: capsule submit 完成时刻（slow log 用） */
 	TAILQ_ENTRY(nvme_urma_req) link;
 };
 
@@ -870,6 +890,7 @@ nvme_urma_qpair_submit_request(struct spdk_nvme_qpair *qpair, struct nvme_reques
 	}
 	{
 		uint64_t t_send1 = spdk_get_ticks();
+		ureq->send_end_tick = t_send1;
 		__atomic_add_fetch(&g_timing.send_ticks, t_send1 - ureq->send_start, __ATOMIC_RELAXED);
 		__atomic_add_fetch(&g_timing.send_count, 1, __ATOMIC_RELAXED);
 		/* Modified By Yida(v4): per-I/O send trace record
@@ -939,6 +960,22 @@ nvme_urma_complete_response(struct nvme_urma_qpair *uqpair,
 	t_total1 = spdk_get_ticks();
 	__atomic_add_fetch(&g_timing.total_ticks, t_total1 - ureq->submit_tick, __ATOMIC_RELAXED);
 	__atomic_add_fetch(&g_timing.total_count, 1, __ATOMIC_RELAXED);
+	{
+		uint64_t total = t_total1 - ureq->submit_tick;
+		uint64_t slow_us = nvme_urma_slow_us();
+
+		if (slow_us != 0 && total > slow_us * (spdk_get_ticks_hz() / 1000000ULL)) {
+			uint64_t hz = spdk_get_ticks_hz();
+			uint64_t send = (ureq->send_end_tick != 0 && ureq->send_end_tick > ureq->submit_tick) ?
+					ureq->send_end_tick - ureq->submit_tick : 0;
+
+			printf("SLOW_IO initiator qid=%u cid=%u op=%u len=%u total_us=%lu submit_to_sendend_us=%lu\n",
+			       uqpair->qpair.id, ureq->req->cmd.cid, ureq->req->cmd.opc,
+			       ureq->req->payload.size,
+			       total * 1000000ULL / hz, send * 1000000ULL / hz);
+			fflush(stdout);
+		}
+	}
 	nvme_complete_request(ureq->req->cb_fn, ureq->req->cb_arg, qpair, ureq->req, &rsp->cpl);
 	free(ureq);
 	return 1;
