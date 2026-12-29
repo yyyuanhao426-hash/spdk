@@ -86,6 +86,8 @@ wrap_count=5/轮；verify=ok（preflight+首末抽样，不计入计时）。
 | host DRAM 目的 | P3-55：同上但 `--local-mem host`，N=125,000（488.3GiB），3 轮×60s，wrap 4 | **97.890**（97.908/100.147/103.637/107.407） | **97.894**（98.017/100.187/103.427/106.647） | 比 HBM 直连 +~12µs（+14%），原因未单独验证 |
 | staged（读入 host → H2D 到 HBM） | P3-55：`--staged --local-mem host`，N=125,000，6 轮（seq 3 + rand 3）×60s | read 97.59~98.07（稳定）；copy avg 457.2~1479.7（seq 均值 1071.4 / rand 597.3）；total avg 555.1~1577.7（seq 均值 1169.4 / rand 695.2） | 同左 | `aclrtMemcpy` 4MB H2D 轮间波动大（与 iters 反向），原因未验证；p99.99 total 887~2265 |
 
+| **GDR 裸 URMA（host↔host 4MiB，E3-U，2026-10-29，node2/4，`urma_perftest` 4 MiB Q1 J=1）** | — | read **86.34~86.39µs**（45.1 GiB/s）；write 86.07~86.50µs | 同左 | host 内存（非 GPU/HBM）；与 NDR HBM 直连 85.6µs 同量级（≈400G 线速） |
+| **GDR 裸 URMA peermem（GPU 显存，E3-CF，2026-11-12，`urma_perftest write_lat_gpu --gpu-mode=peermem`）** | 仅测 **100 KiB**（`-s 102400`，50000 次）：write avg **9.91µs** / median 9.94µs（双向一致、无错） | — | **4MB GPU 裸 URMA 未测**；当时 SPDK peermem 单 IO 上限 ~1MB（E3-CG：8KB~1MB PASS、2MB/4MB FAIL，4MB 靠 Mooncake 128KB chunk） |
 口径说明：P3-55 因 node3 他人进程（mooncake_client ≈130GiB）占内存，node1 free 520.5GiB < 524.2GiB 数据集而 OOM，按 #170 补充把 N 缩为 125,000（488.3GiB），仍 `--membind=1` 全落 node1（numa_maps/move_pages 证实）；其余同 P3-48。
 
 **124µs 偏差的归因（P3-46/47）**：
@@ -195,6 +197,7 @@ client avg 108.732 / p50 99.200 / p99.99 803.840 / max 1056.210。
   → 168.7µs≈24.8GB/s 只能是多盘 RAID0 口径；node3 单盘裸读 4MB 本身 912.6µs，绝对数不可比；只能比软件增量或同盘配置。
 - **待向 GDR dev agent 索取（同层裸 GPU 数据）**：旧项目 E3-CF/CG 的 `urma_perftest --gpu-mode=peermem` 4MB/8MB/4KB/64KB read/write_lat 与版本；
   4MB/8MB 顺序/随机表是否有百分位；旧 4MB 1/1 时延拆解分项。
+- **GDR 裸 URMA 数据（已从 HANDOVER 翻到）**：① host↔host 4MiB `urma_perftest`（E3-U，node2/4，Q1 J=1）：read 86.34~86.39µs / write 86.07~86.50µs（45.1 GiB/s）——与 NDR 4MB HBM 直连 85.6µs 同量级（都≈400G 线速）；② GPU peermem `write_lat_gpu --gpu-mode=peermem`（E3-CF）只有 100 KiB 数据：write avg 9.91µs（median 9.94µs，双向一致无错）；无 4MB GPU 裸 URMA 数据（当时 SPDK peermem 单 IO 上限 ~1MB，E3-CG 2MB/4MB FAIL，4MB 靠 Mooncake 128KB chunk 拆分）。
 - **硬件平台差异**：GDR 4090D（PCIe 4.0、Mooncake+NoF/UB、5 盘 RAID0）；本侧 950PR（PCIe 5.0 x16，理论 63GB/s）+ node3 单盘；UB 侧 400G（50GB/s）。
 
 ## 6. 方法论与坑（复用要点）
@@ -214,7 +217,7 @@ client avg 108.732 / p50 99.200 / p99.99 803.840 / max 1056.210。
 4. **NDS 随机读未做**：`urma_perf` 目前只支持顺序 LBA，需要给 initiator 加 shuffle/random LBA 模式（代码改动）。
 5. **node3 dmesg 他人的 URMA import-jetty 失败行**（12 条，19:24 与 19:31，`Failed to import jetty ex.`，含 udmac0d1e2/udmac1d1e2 eid_idx:1 jetty_id:2；target 日志 0 错，停 target 后仍出现）→ 非本侧进程，未验证，仅记录。
 6. **node5 周期性 UB port6 link down + mami RAS 日志**（何时起：早于 86526s；未影响时延）→ 未验证，仅记录。
-7. GDR 同层裸 GPU peermem 数字未取得（见 §5）。
+7. GDR 同层裸 URMA 数字：已从 HANDOVER 找到 host↔host 4MiB read 86.4µs 与 GPU peermem 100KiB write 9.91µs；**仍缺 4MB 的 GPU 裸 URMA**（GDR 当时未测，SPDK peermem ≤1MB）。
 8. NDR 4MB host 目的比 HBM 直连 +~12µs（+14%）原因未验证；staged 的 `aclrtMemcpy` 4MB H2D copy 轮间波动大（457~1480µs）原因未验证；NDR 8MB 未测。
 9. NDS 随机读（urma_perf shuffle LBA）、client−target ~61~68µs（小 IO）拆解，均待定优先级。
 
