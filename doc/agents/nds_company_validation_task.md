@@ -12599,3 +12599,64 @@ ls -l /sys/bus/ub/devices/ 2>/dev/null | grep -i udmac
 
 **D. 带回**：A 拓扑摘要；每格 `NDR ...` 输出行；填充方式/内存落点证据；判读（哪一项让 124→85.6）。
 收尾：清理进程/端口、确认内存回收、保持 node5 直通态、dmesg 无 WARN/Oops。注明「批次 P3-47 完毕」。
+
+### 回执导入 2026-12-29 #P347（批次 P3-47：124 vs 85.6µs 归因=server 端内存类型——shmem ~118~140µs vs 私有 anon ~85.6µs；与 NUMA/数据集大小/HBM 缓冲无关，NUMA 仅次要 +9µs）
+
+**判定：**
+- A node3 拓扑：lscpu Socket 2 / Core/socket 77 / Thread/core 2 / NUMA 4（node0 CPU0-69、node1 70-153、node2 154-237、
+  node3 238-307）；MemTotal node0 588721396 kB、node1 594530072 kB、node2 594470124 kB、node3 593423204 kB；
+  numactl --hardware 574923/580595/580537/579514 MB（free 555859/564108/529050/565576）；distance
+  node0:10 15 20 20、node1:15 10 20 20、node2:20 20 10 15、node3:20 20 15 10；**udmac0d1e2 在 NUMA node1**
+  （/sys/class/uburma/udmac0d1e2/device → /sys/devices/ub_bus_controller0/00001/00007，
+  /sys/bus/ub/devices/00007/numa=1）；numactl 存在。
+- B 探针：p347 新增 `--membind <node|none>`、`--alloc-anon`（MAP_PRIVATE|ANON + 父进程无 fork 填充）、
+  `print_numa_maps`、`sample_page_nodes`（move_pages 64 页采样）；源码 md5 65eac20a…（47325B），两端一致，
+  gcc rc=0（74888B）；传输改为 scp 无后缀+节点 mv 恢复。
+- C 测试矩阵（1/1、4MB 读、--shuffle-seed 0、--len 10）：全部 verify=ok
+  * c1 p345 原探针 64MB/16 槽 posix_memalign：avg 85.373 / p50 85.368 / p99.99 97.028 / max 255.244
+  * c2a4 p346 N=1024(4GiB) fc1 mmap MAP_SHARED（N1=64 页）：119.987 / 119.946 / 136.466 / 157.095
+  * c2b p346 N=1024 fc64 mmap MAP_SHARED：123.504；c2a/c2a2/c2a3 fc1：120.561/120.043/119.897
+  * c3 p346 N=65536(256GiB) fc1 MAP_SHARED（N1=64）：117.556 / 120.686 / 133.346 / 157.836
+  * c4a N=1024 + numactl --membind=1 --cpunodebind=1 MAP_SHARED（N1=64）：120.040 / 120.006 / 131.016 / 158.036
+  * c4b N=1024 + --membind=2 --cpunodebind=2（远）MAP_SHARED（N2=64）：129.135 / 128.367 / 171.205 / 173.275
+  * c4c p346 N=16(64MB) fc1 **posix_memalign 私有 anon（N2=64，远端）**：85.603 / 85.598 / 92.207 / 107.817
+  * c5 N=1024 + --hbm-len 67108864 MAP_SHARED：119.783
+  * c6 p346 N=17(68MB) fc1 MAP_SHARED（N2=64，与 c4c 同节点）：140.031 / 139.226 / 172.435 / 194.664
+  * c7b N=1024 + --alloc-anon fc1 MAP_PRIVATE|ANON（N3=64 远端）：85.973 / 85.858 / 94.497 / 102.267
+  * 备注：c7 首次 --alloc-anon 报 verify mismatch（fill 仍 fork 子进程→COW 私有页父进程看不到），改父进程直接
+    填充后 c7b verify=ok。
+- D 判读：**同节点 N2 干净对照 c4c（64MB posix_memalign anon）85.603 vs c6（68MB mmap MAP_SHARED）140.031**
+  → 124→85.6 差异主因 = **server 端内存类型（shmem/MAP_SHARED anon ~118~140µs vs 私有 anon ~85.4~86.0µs）**；
+  NUMA 次要（shmem 下 local N1 120.040 vs far N2 129.135，+9µs）；HBM 缓冲 4MB vs 64MB 无差（c5 119.783）；
+  数据集大小无关（4GiB 119.987 / 256GiB 117.556）。
+- E 收尾：无残留；node3 内存回收（free 2162 / available 2208 GiB）；node5 直通态保持；dmesg 无新 WARN/Oops。
+- 待 dev 决策：后续 NDR 基准 server 侧是否改回私有 anon；是否在 1.54TiB 规模复测；私有 anon 大卷不能 fork 填充，
+  需单进程/线程填充（耗时需评估）。
+
+### 指令 2026-12-29 #163：批次 P3-48（NDR 正式口径定稿：server 私有 anon + 1.54TiB 规模 seq/rand 60s 复测 + 私有 anon local/far NUMA 小对照）
+
+**背景**：P3-47 已定位 124 vs 85.6µs 差异 = server 内存类型（shmem/MAP_SHARED ~118~140µs vs 私有 anon ~85.4~86.0µs），
+NUMA 仅次要（+9µs），数据集大小/HBM 缓冲无关。本批把 NDR 4MB 1/1 的 GDR shuffle_seed 正式口径钉死为
+**server 私有 anon**，并在 1.54TiB/N=402,600 规模复测（seq+rand 各 60s）；另补私有 anon 的 local/far NUMA 小对照。
+注意：node3 每 NUMA ~567GiB，1.54TiB 装不进单 NUMA → 正式两格用默认策略（跨 2~3 个 NUMA），记录页面落点。
+**node3/node5 只动探针（用户态）。**
+
+**A. 探针（基于 p347 `--alloc-anon`）**：
+- `--alloc-anon` 保持 `MAP_PRIVATE|MAP_ANONYMOUS`（或 posix_memalign 私有堆）；**填充用线程（pthread）分块并行写**
+  （同一进程地址空间、无 fork COW 问题）；若用单线程填充先测算耗时并说明；记录 fill 耗时、free/fill 前内存余量、
+  move_pages 采样（64 页）或 /proc/self/numa_maps 摘要（说明 64 页采样是否有代表性）。
+
+**B. 正式两格（N=402,600 keys=1.5358TiB，私有 anon，60s，1/1，4MB，verify ok）**：
+- `--alloc-anon --num-keys 402600 --shuffle-seed 0 --len 60` → 顺序
+- `--alloc-anon --num-keys 402600 --shuffle-seed 1 --len 60` → 随机
+- 如 1.54TiB 分配/填充/注册超出可接受耗时（如 >20min）或失败：按同公式缩 T（15s→N≈201,300；10s→N≈134,200）并
+  如实说明；能跑 30s 不回绕就优先跑。
+
+**C. 小格对照（各 10s，私有 anon `--alloc-anon`，N=1024=4GiB）**：
+- `numactl --cpunodebind=1 --membind=1`（local，udmac 在 node1）1 格；
+- `numactl --cpunodebind=2 --membind=2`（far）1 格；
+（各带回输出行 + move_pages 采样）
+
+**D. 带回**：正式两格完整 `NDR ...` 行（avg/min/p50/p90/p99/p99.9/p99.99/max、verify、wrap_count、iters）；
+fill/注册耗时与总耗时；node3 内存余量；页面落点摘要；C 两格输出行；是否缩 T。收尾清理、保持 node5 直通态、
+dmesg 无 WARN/Oops。注明「批次 P3-48 完毕」。
