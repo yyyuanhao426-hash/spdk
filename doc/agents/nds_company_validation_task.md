@@ -12196,3 +12196,113 @@ ps -eLo pid,tid,psr,pcpu,stat,comm | sort -k3 -n | head -30
 
 **E. 判读规则（供 dev）**：B 的 >500µs 行消失且 w9 分布下降 → reactor 被 CPU 抢占/共享核是长尾主因（优化=
 给 target reactor 绑独占核）；B 仍出现且量级相同 → 不是核抢占，下一批进 kernel AIO/bdev_aio 内部拆解。
+
+### 回执导入 2026-12-29 #P342（批次 P3-42：target 换空闲核后 target 侧长尾完全消失——B 场景 0 条 >500µs、total max 117.6µs；A 场景 9 条 1.1~8.1ms）
+
+**判定：**
+- A node3 空闲核探测：nproc 308、loadavg 3.44；先选 163/291 启动失败（DPDK `lcore 163 >= RTE_MAX_LCORE (128)`
+  → `No valid lcores in core list` / `Failed to initialize DPDK`）；改在 <128 核中按 2s /proc/stat 选 0% busy
+  核对：c1=17、c2=49（各 8 线程、0% busy）；`-m [17,49]`（SPDK 列表语法，DPDK 实际 `-l 17,49`）。
+- B 场景 A（默认核 `-m 0x3`，pid 2014807，EAL `-l 0-1`；reactor_0 tid 2014807 psr=0、reactor_1 tid 2014809
+  psr=1、dpdk-intr psr=284、urma_bond_wrk psr=0）：
+  * ctxt_switches（11:16:50→11:18:52，1×t10+8×t1）：reactor_0 +54 / **nonvoluntary +15403**；
+    reactor_1 +9 / **+24488**；urma_bond_wrk +1177 / 0。
+  * node5 轮次（全部 rc=0/errors=0/预检 passed；µs，avg/p50/p99/p99.9/p99.99/max）：
+    t10: 98.500/80.000/343.040/384.000/8151.040/22053.600
+    run1: 295.873/330.240/389.120/4812.800/24412.160/24382.600
+    run2: 302.258/332.800/381.440/407.040/419.840/419.660
+    run3: 288.785/330.240/384.000/412.160/417.280/415.680
+    run4: 265.209/330.240/386.560/417.280/442.880/442.560
+    run5: 218.412/138.240/371.200/414.720/471.040/469.130
+    run6: 241.390/325.120/386.560/417.280/442.880/440.440
+    run7: 205.412/136.320/360.960/404.480/432.640/431.650
+    run8: 318.020/332.800/381.440/565.760/4157.440/4147.520
+  * 13 列 trace（op=2 且 5 tick 非 0；18 块/大块 9；n=38777）：w4 avg 2.3 max 46.8；w9 avg 48.5/p50 56.1/
+    p99 68.7/p99.9 78.7/p99.99 106.7/max 8025.4；wpost 0.3/max 3.5；wpush avg 3.7/p99.9 20.0/p99.99 3763.4/
+    max 7845.7；w10 avg 7.8/max 142.9；total avg 62.6/p50 69.0/p99 83.3/p99.99 3865.3/max 8072.0。
+  * total>500µs 共 9 行：t10 块 1 笔 w9=8025.4（total 8072.0）；run1 块 5 笔 wpush=1014.2/7845.7/3809.0/
+    3812.0/3763.4（total 1135.3/7948.7/3892.6/3900.9/3849.2）；run8 块 3 笔 wpush=3714.1/3787.8/3026.8
+    （total 3804.7/3865.3/3114.7）→ 本批多毫秒点主要落在 wpush（1.0~7.8ms），另 1 笔落 w9（8.0ms）
+    → 两阶段都会被切走，共同点是 reactor 线程被抢占。
+  * breakdown 常态 W9 avg 58.82~59.13 / push 2.77~2.89 / W10 7.48~7.91 / TOTAL 69µs；异常块 push avg
+    8.81（11.6%）/ 7.84（10.5%）/ 6.24（8.5%）。
+- B 场景 B（空闲核 `-m [17,49]`，pid 2032494，EAL `-l 17,49`；reactor_17 tid 2032494 psr=17、reactor_49
+  tid 2032496 psr=49、dpdk-intr psr=255、urma_bond_wrk psr=17；17/49 无其它活跃线程）：
+  * ctxt_switches（11:19:29→11:22:29，1×t10+12×t1）：reactor_17 +52 / **nonvoluntary +5323**；
+    reactor_49 +39 / **+438**；urma_bond_wrk +1730。
+  * node5 轮次（全部 rc=0/errors=0；µs）：
+    t10: 84.546/77.760/327.680/350.720/389.120/427.520
+    run1: 210.674/134.400/373.760/414.720/437.760/435.230
+    run2: 276.124/330.240/384.000/545.280/637.440/635.500
+    run3: 221.682/136.960/366.080/407.040/414.720/413.420
+    run4: 236.241/323.840/378.880/412.160/427.520/426.140
+    run5: 273.416/330.240/389.120/432.640/3358.720/3341.580
+    run6: 265.799/330.240/381.440/417.280/427.520/425.940
+    run7: 231.523/145.920/373.760/409.600/427.520/425.170
+    run8: 226.078/138.240/368.640/409.600/419.840/419.660
+    run9: 219.094/135.680/363.520/396.800/417.280/414.870
+    run10: 284.417/332.800/373.760/440.320/870.400/869.140
+    run11: 251.195/327.680/389.120/647.680/1218.560/1218.250
+    run12: 222.490/241.920/358.400/437.760/529.920/528.950
+  * 13 列 trace（26 块/大块 13；n=57952）：w4 avg 2.0 max 17.5；w9 avg 51.7/p99 67.1/p99.9 70.8/p99.99 82.6/
+    max 105.7；wpost 0.2/max 14.0；wpush avg 2.3/p99.9 4.1/p99.99 13.8/max 22.8；w10 avg 7.0/p99.99 22.6/
+    max 27.9；total avg 63.2/p50 67.9/p99 79.5/p99.9 86.0/p99.99 95.1/max 117.6。
+  * **total>500µs：0 条**；最大 5 行 total 117.6/112.5/112.2/105.6/104.7（均 w9 93.7~105.7µs 为主）。
+  * breakdown 全部 W9 avg 58.75~58.86 / push 2.21~2.27 / W10 6.88~7.16 / TOTAL 68µs（exec 85.8~86.2%）；无异常块。
+- B 轮次对照（initiator max vs target trace max）：B 仅 run5 差 3.2ms（3341.6 vs 93.2）、run11 差 1.1ms
+  （1218.3 vs 86.8）；A 有 t10 差 14ms、run1 差 16.4ms。
+- D 收尾：target 已停；node3 未改代码/未重编；node5 dmesg 无异常；直通态保持。
+
+**判读**：空闲核使 target reactor 的 nonvoluntary ctxt_switches 从 +15k/+24k 降到 +5.3k/+438；target 侧
+>500µs 长尾从 9 条（1.1~8.1ms）降到 0 条（max total 117.6µs），t10 p99.99 8151→389µs、max 22053→427µs
+→ **target reactor 被 CPU 抢占/共享核是 target 侧多毫秒长尾主因**。剩余少量 initiator-only 长尾
+（B run5 3.2ms、run11 1.1ms；A t10 14ms/run1 16.4ms）target trace 无对应行，仍指向 node5 initiator 侧或
+reactor_17 残余抢占（仍有 +5323 次非自愿切换）。另注：A/B 的 `-t 1` 短跑 avg 均 205~318µs（p50 330/135µs），
+而 `-t 10` 达 avg 84.5~98.5µs（p50 77.8~80µs）→ 短跑与长跑基线差异显著（疑 ~1s 预热/爬坡），正式数据
+一律用 `-t 10` 或更长；target 带 trace 的 t10（B avg 84.5µs）不劣于无 trace 历史值（98~111µs）→
+之前“开 trace 变差”应是 `-t 1` 短跑效应而非 trace 开销。
+
+### 指令 2026-12-29 #158：批次 P3-43（长尾修复确认 + 干净基线：target 空闲核 + 无 trace 复测矩阵 + node5 initiator 换空闲核对照）
+
+**背景**：P3-42 证明 target 换空闲核后 target 侧多毫秒长尾完全消失（B：0 条 >500µs、max total 117.6µs、
+t10 p99.99 389µs/max 427µs；A 对照 9 条 1.1~8.1ms、t10 p99.99 8151µs/max 22053µs），nonvoluntary
+切换 +15k/+24k → +5.3k/+438。本批：① 用**干净配置（target 空闲核、关闭 SPDK_URMA_TRACE/DUMP_SEC）**
+确认修复并建立新的读时延基线；② 测 node5 initiator 换空闲核对剩余 initiator-only 长尾（B run5 3.2ms/
+run11 1.1ms）的影响。**正式数据一律 `-t 10`（`-t 1` 短跑基线偏差，P3-40/41/42 已确认；可附 1 条 `-t 1`
+对照留证）；node3 可动（仅以不同 -m 起 target）；node5 跑 urma_perf（不改代码不重编）。**
+
+**A. node3 起 target（空闲核、无 trace）**：
+- 按 P3-42 方法重新确认一对 <128 的 0% busy 核（若 [17,49] 仍空闲可沿用；`ps -eLo psr | sort -n |
+  uniq -c | sort -n | head -20` + 2s `/proc/stat` 采样）；
+- 启动（**不带** SPDK_URMA_TRACE/DUMP_SEC）：
+```bash
+sudo -n env LD_LIBRARY_PATH=/home/l00955908/nds_work/deps/usr/lib64:/usr/lib64 \
+  setsid nohup ./build/bin/nvmf_tgt -m [<c1>,<c2>] -c /home/l00955908/nds_work/run/p308_tgt.json \
+  -r /tmp/p308_rpc.sock > /tmp/p343_tgt.log 2>&1 < /dev/null &
+```
+确认 4420 LISTEN、reactor psr∈{c1,c2}。
+
+**B. node5 干净基线（无 SPDK_URMA_TRACE）**：
+```bash
+unset SPDK_URMA_TRACE
+P=./build/examples/urma_perf
+# B0 短跑对照（留证，预期仍偏高）：
+$P -M npu -T 1 -b 1 -o 4096 -t 1 -w read -r "trtype:URMA adrfam:IPv4 traddr:141.61.84.149 trsvcid:4420 subnqn:nqn.2026-01.io.spdk:urma-gpu-test"
+# B1 基线矩阵（每条 -t 10，以下命令都带同一 -r 参数）：
+$P -M npu -T 1 -b 1 -o 4096  -t 10 -w read   ×2
+$P -M npu -T 1 -b 1 -o 4096  -t 30 -w read   ×1（看 p99.99/max 是否随时长稳定）
+$P -M npu -T 1 -b 1 -o 65536 -t 10 -w read
+$P -M npu -T 1 -b 8 -o 4096  -t 10 -w read
+$P -M npu -T 1 -b 8 -o 65536 -t 10 -w read
+$P -M cpu -T 1 -b 1 -o 4096  -t 10 -w read（对照）
+```
+每条记录完整 latency_us 行与预检/errors；每条后 dmesg 检查（WARN/Oops）。
+
+**C. node5 initiator 换空闲核对照**：
+- node5 找空闲核（`ps -eLo psr | sort -n | uniq -c | sort -n | head -15`；nproc 384；选 0% busy 核；
+  `-m` 掩码或列表，P3-38 曾用 `-m 0x10` → core4）；
+- 用空闲核跑 `-M npu -T 1 -b 1 -o 4096 -t 10 -w read` ×2（记 `thread=0 core=?` 确认落核），与 B1 默认核
+  结果对比；并记录 initiator 线程 nonvoluntary ctxt_switches 前后增量（`ps -eLo pid,tid,psr,pcpu,stat,comm |
+  grep urma_perf`；`/proc/<tid>/status | grep ctxt_switches`）。
+
+**D. 收尾**：停 target；保持 node5 直通态；dmesg 无异常；带回 A/B/C 时延行与判读。注明「批次 P3-43 完毕」。

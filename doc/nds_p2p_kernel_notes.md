@@ -333,7 +333,13 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
   （占 98.9~99.9%），其余阶段 <=18.7us；全部 47075 条 w9 avg 59.8 / p99 71.2 / p99.99 174.8 / max 4160.4us；
   w10 偶有 238/392us；run2/4/8 有 3.4~12.1ms initiator-only 超出（target trace 无对应行）→ 均指向
   「node3 target reactor 线程被抢占/停顿」假设。
-- 下一步（P3-42）：核归属/上下文切换取证 + 换空闲核（-m 掩码）对照复测，验证 reactor 抢占假设。
+- P3-42 reactor 抢占验证：场景 A（-m 0x3，core0/1）nonvoluntary +15403/+24488、9 条 >500us（1.1~8.1ms，
+  多在 wpush、1 笔 w9）、t10 p99.99 8151/max 22053us；场景 B（空闲核 -m [17,49]）nonvoluntary +5323/+438、
+  **0 条 >500us**、total max 117.6us、t10 p99.99 389/max 427us → target reactor 被 CPU 抢占是 target 侧
+  多毫秒长尾主因（DPDK RTE_MAX_LCORE=128：只能用 <128 的核；-m 支持 [c1,c2] 列表语法）。
+  另：-t 1 短跑基线（avg 205~318us）明显差于 -t 10（avg 84.5~98.5us）→ 有 ~1s 预热效应，正式数据用 -t 10+；
+  之前“开 trace 变差”即 -t 1 短跑效应。
+- 下一步（P3-43）：target 空闲核 + 无 trace 干净基线与矩阵确认；node5 initiator 换空闲核看残余 initiator-only 长尾。
 
 ---
 
@@ -363,4 +369,5 @@ UMMU 翻译表（ctx->ummu_dev 对应的域）→ 远端 WR 直达 HBM
 | 2026-12-29 | P3-39 | 长尾分层第二批：node3 裸盘 O_DIRECT 4KB 单在途读探针 + node3 负载核实 | 裸盘 p99.99 68us / avg 9.7us，无毫秒长尾（仅冷启动一次 6.5ms）；SMART 健康；node3 loadavg 3.3~4.6 为平台组件 → SSD/块层排除，长尾在 target/URMA/initiator 路径 |
 | 2026-12-29 | P3-40 | 长尾分层第三批：target/URMA 侧停顿取证（SPDK_URMA_TRACE=1 per-I/O trace + target 分阶段 dump） | 6/39038 行 target service 4.1~10.0ms，initiator 发包 <=81us、离群一一对应 → 长尾在 target 服务段 parse->rsp 内（peek->parse 干净）；exec(SSD) 占 82~85%；开 trace 基线整体变差（待查） |
 | 2026-12-29 | P3-41 | rx trace 增加 exec/cpl/push/rsp0 时间戳 → 重编 nvmf_tgt → 12 轮复测，把 >500us 归因到具体阶段 | ✅ 4 笔 >500us 长尾全在 target W9(exec→cpl) 1.8~4.2ms；w9 avg 59.8/p99.99 174.8us；其余阶段 <=18.7us；run2/4/8 有 3.4~12.1ms initiator-only 超出（无 target 对应行） |
-| 2026-12-29 | P3-42 | 长尾主因取证：reactor 核归属/ctxt_switches + 换空闲核(-m)复测 | ⏳ 待回执 |
+| 2026-12-29 | P3-42 | 长尾主因取证：reactor 核归属/ctxt_switches + 换空闲核(-m)复测 | ✅ 主因坐实：默认核 -m 0x3 9 条 >500us（1.1~8.1ms，多在 wpush）、t10 max 22053us；空闲核 -m [17,49] 0 条 >500us、max 117.6us、t10 p99.99 389us；nonvoluntary +15k/+24k→+5.3k/+438 → reactor 被 CPU 抢占是 target 侧长尾主因 |
+| 2026-12-29 | P3-43 | 修复确认+干净基线：target 空闲核无 trace 复测矩阵 + node5 initiator 换空闲核对照 | ⏳ 待回执 |
