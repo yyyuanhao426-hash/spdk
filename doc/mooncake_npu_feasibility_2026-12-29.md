@@ -107,6 +107,10 @@
 
 ## 3. 第一版"a 场景直读"最小改动清单（remote memory → NPU HBM，4MB 1/1）
 
+> **实现状态（2026-12-29）**：已按本清单完成第一版代码（本地 Mooncake 分支 `npu-adapt`，提交 `2e62d18`，改 4 文件
+> 179 insertions/24 deletions），补丁见 `doc/agents/patches/mooncake-npu/0001-feat-npu-Ascend-NPU-support-for-UB-gdr-peermem-path-.patch`
+> （基于 Mooncake `523256d`）；对应测试批次 P3-56（指令 #171，提交 `4bc225f2d`）。
+
 **目标**：node3 提供 memory segment（Mooncake memory provider，host DRAM），node5 以 `stress_cluster_bench` 读端把 4MB 数据
 经 UB transport 直接 DMA 写入 NPU HBM（`is_gpu_seg=1`，无 host staging）。
 
