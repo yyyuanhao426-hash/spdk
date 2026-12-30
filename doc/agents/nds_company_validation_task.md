@@ -13552,3 +13552,39 @@ MC_URMA_JETTY_PRIORITY=1 ./build/mooncake-store/benchmarks/stress_cluster_bench 
 - 若默认仍失败而 A 成功：说明 env/日志路径不一致，带 `URMA jetty priority=` 行与 rc 行回报。
 
 **C. 收尾**：清理 node3/node5 进程与临时目录（保留 `/tmp/p176_*` 证据）；带回 A/B 全部材料，注明「批次 P3-56 续-5 完毕」；若 A/B 全通过，同时注明「a 场景冒烟通过」，本批可进入性能基线测量（4MB 1/1 顺序/随机，≤1500 keys，先冒烟数据）。
+
+### 指令 2026-12-30 #177：批次 P3-56 续-6（应用补丁 0007 修 bench worker 线程 ACL context → --verify=true 通过；补 顺序/随机 10s 冒烟读数）
+
+**背景**：#176 已确认 URMA 数据面通（默认 env：`priority=1 trans_mode=1 tp_type=ctp`、`Peer jetty id ... tp_type=ctp`；NO_POST_FAIL；journal 无 `tp_type unmatched`；抽出 `--verify=false` 10s：failed=0、avg 4953.86 MiB/s、Avg 806.79µs / P50 819.20 / P99 1261.57）。唯一遗留：`--verify=true` 时 bench 的 `CheckBuffer` 在 read worker 线程调 `aclrtMemcpy(D2H)` → `aclError 107002`（`ACL_ERROR_RT_CONTEXT_NULL`，worker 线程未绑设备/无 context）→ `exit(1)`。这是 bench 自身问题（同一轮 warmup 45 key 全 `read_ok`），与 URMA 无关。
+**补丁 0007**（只改 bench）。本指令验证 verify 通过并补冒烟读数。
+
+**A. 应用补丁 0007 + 重编 bench（node5）**
+- 补丁：`doc/agents/patches/mooncake-npu/0007-fix-npu-ensure-per-thread-ACL-context-before-aclrtMe.patch`（3094 B，md5 `a12855ed99009117817db497029d4410`，基于 `f363224`（0006 之后），改 1 文件 +37：`mooncake-store/benchmarks/stress_cluster_bench.cpp`——新增 `EnsureAclThreadContext()`（`thread_local`：若无当前 context 则 `aclrtSetDevice(FLAGS_gpu_device)`，仍无则 `aclrtCreateContext`+`aclrtSetCurrentContext`），在 `FillBuffer(void*, size_t)` 与 `CheckBuffer(...)` 入口（`buffer_is_gpu_` 时，USE_ASCEND）调用）。
+- 流程照旧：校验 md5 → 传 node5 → `cd /root/mooncake-npu && patch -p1 < 0007-*.patch`（1 文件，无 .rej/.orig）→
+```bash
+export PATH=/root/nds_work/tools/cmake-3.27.9/bin:/root/nds_work/tools/ninja-1.12.1:$PATH
+source /etc/profile.d/ascend_cann.sh
+export LD_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64:/root/nds_work/mooncake_deps/usr/local/lib:$LD_LIBRARY_PATH
+cd /root/mooncake-npu
+cmake --build build --target stress_cluster_bench -j$(nproc) 2>&1 | tee /tmp/p177_build.log; echo BUILD_RC=$?
+md5sum build/mooncake-store/benchmarks/stress_cluster_bench
+```
+（0007 只动 bench 源文件；`mooncake_master` 不变，node3 不需要重新部署/重编 master；node3 的 bench 仅用于 writer 预填且传 `MC_STORE_MEMCPY=1`，可不换。）
+
+**B. 重跑 a 场景（node3 master+预填 200 keys 照 #175 C；node5 reader 环境同 #173 D3，默认 env，不设 MC_URMA_* 覆盖）**
+1) **B1 verify=true**（10s）——验证数据正确性：
+```bash
+./build/mooncake-store/benchmarks/stress_cluster_bench \
+  --scenario=segment_read --role=reader --local_hostname=141.61.85.186 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --gpu_mode=npu-peermem --gpu_device=0 \
+  --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=200 --warmup_keys=45 \
+  --verify=true --duration=10 --statis_interval=1 2>&1 | tee /tmp/p177_b1_verify.log
+```
+   - 判据：不再出现 `aclError 107002` / `CheckBuffer D2H` 错误；`Warmup complete` 后进入计时；日志出现 `Segment verification: errors=0`（或无 errors 行且 `failed: 0`）；`URMA jetty priority=1 trans_mode=1 tp_type=ctp`。带回末尾汇总 + `Segment verification` 行。
+2) **B2 verify=false 顺序**（10s，默认 shuffle）：同命令改 `--verify=false`，日志 `/tmp/p177_b2_seq.log`。带回完整 `FINAL SUMMARY` 行（Avg/P50/P90/P99/P99.9/P99.99、failed、queries、throughput）。
+3) **B3 verify=false 随机**：同 B2 追加 `--shuffle_seed=12345`，日志 `/tmp/p177_b3_rand.log`。带回完整 `FINAL SUMMARY` 行。
+   - 说明：B2/B3 是冒烟量（200 keys、10s），后续正式口径再对齐 GDR（`--warmup_keys=45 --statis_interval=5 --duration=60 --local_buffer_size=2G` 等）。
+- 若 B1 仍报 107002 或其他 ACL 错：带回该行原文 + 日志前后 30 行；若出现其他失败（如 verify mismatch）带回 `CheckBuffer`/mismatch 行，不要改源码。
+
+**C. 收尾**：清理 node3/node5 进程/临时目录（保留 `/tmp/p177_*` 证据）；带回 A/B 全部材料。若 B1 通过，明确写「a 场景冒烟（4MB 1/1，verify=true）通过，批次 P3-56 完毕」，并附 B2/B3 时延汇总（µs 各分位）。

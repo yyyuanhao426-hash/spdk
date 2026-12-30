@@ -1,0 +1,72 @@
+From bffc2a31c58fbc1763d754fd5bb50f98804a3801 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Wed, 30 Dec 2026 14:25:09 +0800
+Subject: [PATCH] fix(npu): ensure per-thread ACL context before aclrtMemcpy in
+ bench FillBuffer/CheckBuffer (fixes 107002 on worker-thread verify)
+
+---
+ .../benchmarks/stress_cluster_bench.cpp       | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/mooncake-store/benchmarks/stress_cluster_bench.cpp b/mooncake-store/benchmarks/stress_cluster_bench.cpp
+index 53a9d29..49d1567 100644
+--- a/mooncake-store/benchmarks/stress_cluster_bench.cpp
++++ b/mooncake-store/benchmarks/stress_cluster_bench.cpp
+@@ -458,6 +458,37 @@ static void ValidateGpuDevice(const GpuRuntimeConfig& cfg) {
+ #endif
+ }
+ 
++#if defined(USE_ASCEND)
++// ACL contexts are per-thread. Worker threads (read/write/verify) must bind
++// the device (and create a context if needed) before calling aclrtMemcpy;
++// otherwise ACL fails with 107002 (ACL_ERROR_RT_CONTEXT_NULL).
++static void EnsureAclThreadContext() {
++    static thread_local bool ensured = false;
++    if (ensured) return;
++    aclrtContext cur = nullptr;
++    if (aclrtGetCurrentContext(&cur) != ACL_SUCCESS || cur == nullptr) {
++        const aclError dev_err = aclrtSetDevice(FLAGS_gpu_device);
++        if (dev_err != ACL_SUCCESS) {
++            LOG(ERROR) << "EnsureAclThreadContext: aclrtSetDevice("
++                       << FLAGS_gpu_device << ") failed: aclError "
++                       << static_cast<int>(dev_err);
++        }
++        if (aclrtGetCurrentContext(&cur) != ACL_SUCCESS || cur == nullptr) {
++            aclrtContext ctx = nullptr;
++            const aclError ctx_err = aclrtCreateContext(&ctx, FLAGS_gpu_device);
++            if (ctx_err != ACL_SUCCESS || ctx == nullptr) {
++                LOG(ERROR) << "EnsureAclThreadContext: aclrtCreateContext("
++                           << FLAGS_gpu_device << ") failed: aclError "
++                           << static_cast<int>(ctx_err);
++            } else {
++                (void)aclrtSetCurrentContext(ctx);
++            }
++        }
++    }
++    ensured = true;
++}
++#endif
++
+ static void ApplyGpuEnv(const GpuRuntimeConfig& cfg) {
+     if (!FLAGS_gpu_mode.empty()) {
+         ::setenv("MC_UB_GPU_MODE", cfg.mode.c_str(), 1);
+@@ -2230,6 +2261,9 @@ class StressBenchmark {
+     void FillBuffer(void* destination, size_t seed) {
+         void* target = destination;
+         static thread_local std::vector<uint8_t> shadow;
++#if defined(USE_ASCEND)
++        if (buffer_is_gpu_) EnsureAclThreadContext();
++#endif
+         if (buffer_is_gpu_) {
+             if (shadow.size() != FLAGS_value_size) {
+                 shadow.assign(FLAGS_value_size, 0);
+@@ -2271,6 +2305,9 @@ class StressBenchmark {
+         if (size != FLAGS_value_size) return false;
+         const void* compare_data = data;
+         static thread_local std::vector<uint8_t> shadow;
++#if defined(USE_ASCEND)
++        if (buffer_is_gpu_) EnsureAclThreadContext();
++#endif
+ #if defined(USE_CUDA)
+         if (buffer_is_gpu_) {
+             shadow.resize(size);
