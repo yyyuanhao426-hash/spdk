@@ -13874,3 +13874,40 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
    - 判读：若 10s 内 1.6 万次 query 而 `TcpActiveOpens` 增量 ≈1（复用连接）→ RPC 不是重连问题；若增量 ≈ query 数（每次新建连接）→ 每次 connect+RPC 多 RTT，是 query 376µs 的主因（后续可看 coro_rpc client pool 复用配置）。
 2) `taskset` 绑核仍按原 B 做（node5 4 核；B1 workers 默认、B2 workers=1）；另可加一组 B3：**node3 master 用 `taskset -c <node3某性能核>` 启动**（只绑我们自身进程，不改 node3 系统），其余同 B1，看 master 侧唤醒是否影响 query。
 3) 其余（A 段亲和信息、D 收尾）同原 #183。
+
+### 回执导入 2026-12-30 #P362 / 批次 P3-62 完成（#183 回执）
+
+**判定：node5 绑核（taskset 0-3）显著提升 a 场景（Avg 592→469µs、吞吐 6746→8525 MiB/s）；跨机 query 376µs 确认不是重连（15.8k query 仅 +10 ActiveOpens）；master 绑 node3 单核更差（弃用）。**
+- B1（绑核 0-3，workers=2）：Avg 468.74 / P50 434.18 / P99 1097.73 / P99.9 1425.41 / 吞吐 8525 MiB/s；query 348.3 / read 140.3。
+- B2（绑核 + workers=1）：Avg 467.65 / P50 450.56 / P99 966.65 / P99.9 1064.96 / P99.99 1490.94 / 吞吐 8544；query 339.9 / read 135.2。
+- B3（node3 master 绑 CPU1）：Avg 510.61，尾部长，弃用。
+- C 诊断（未绑核）：TcpActiveOpens 前 1214 后 1224（+10），TIME_WAIT +5（15801 query）→ 连接复用正常；query 仍 372µs。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.10。
+
+### 指令 2026-12-31 #184：批次 P3-63（query 340~385µs 继续定位：分布 + node5 NIC/NUMA 归属 + 换 NUMA 绑核对照）
+
+**背景**：绑核后 read 已到 135~140µs（裸 86 + ~50），总 Avg ~468µs（GDR 跨机 a 1/1 421.8µs 已很近）；剩余大头是 query_us 340~385µs（GDR 跨机 ~100µs）。连接已确认复用；node5 只有 NUMA0（0-95）与 NUMA2（192-287）有内存，NIC/NPU 的 NUMA 归属未知。本批：先看 query_us 分布（均值是否被长尾拉高），再按 NIC 所在 NUMA 换绑核对照。不改源码。
+
+**A. 已有日志的 query_us 分布（不重跑）**
+- 从现有日志（node5 `/tmp/p183_b1_pin.log`、`p183_b2_pin_w1.log`、`p183_c_query_tcp.log` 或本地 `run/p183_*.log`）解析 `get_into_breakdown` 的 `query_us[...]` 与 `read_us[...]`，给每组：n、mean、min、p50、p90、p99、max（µs）。贴解析小脚本/命令。
+
+**B. node5 网络路径与 NUMA 归属（只读）**
+```bash
+ip -o route get 141.61.84.149
+ip -o -4 addr show | head -20
+IFACE=$(ip -o route get 141.61.84.149 | sed -n 's/.*dev \([^ ]*\).*/\1/p'); echo IFACE=$IFACE
+cat /sys/class/net/$IFACE/device/numa_node 2>/dev/null
+readlink -f /sys/class/net/$IFACE/device 2>/dev/null
+grep -i "$IFACE" /proc/interrupts | head -5
+cat /sys/class/net/$IFACE/queues/rx-0/rps_cpus 2>/dev/null
+```
+- 另记录 node5 `lscpu -e` 的 NUMA0/2 CPU 范围已知（0-95、192-287）；带回 B 全部输出。
+
+**C. 换 NUMA 绑核对照（10k keys；node3 master+预填照 #182 B；a 场景 env 同 B1：`MC_HIFREQ_LOG_SAMPLE_RATE=0.01 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；`--gpu_mode=npu-peermem --duration=10 --statis_interval=1 --verify=false --shuffle_seed=0 --num_keys=10000 --local_buffer_size=2147483648 --warmup_keys=45`；workers 默认）**
+1) C1：`taskset -c 192-195`（NUMA2）→ `/tmp/p184_c1_numa2.log`；
+2) C2：`taskset -c 0-3,192-195`（两内存节点各 4 核）→ `/tmp/p184_c2_both.log`；
+3) C3（可选）：若 B 显示 IFACE 在别的 node/或 IRQ 绑核明显，可再试对应核。
+- 每组给 FINAL SUMMARY（Avg/P50/P99/吞吐）+ query_us/read_us 的 mean 与 p50（从采样 breakdown 算）；对照 B1（0-3：Avg 468.74 / query 348.3 / read 140.3）。
+- 判读：若换到 NIC 所在 NUMA 后 query 明显下降 → NUMA/中断路径影响；若 query 仍 340+ → 基本是 RTT/协议/主机侧处理，再决定下一步（如 query 分布是长尾还是整体偏高等）。
+
+**D. 收尾**：停 master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p184_*`）；注明「批次 P3-63 完毕」，带回 A/B/C 全部材料。

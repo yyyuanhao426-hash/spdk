@@ -311,3 +311,20 @@
   - workers=1 使 read_us 264.9→186.1（wait 241→165），Avg 592→560、吞吐 +5.7%，P50 大降（590→483），但尾部（P99.99 3637）变差；query 不变。
   - b 比 a 慢 ~4×，差距集中在 read wait（+~1.6ms）→ staging H2D `aclrtMemcpy`（4MB 同步拷贝在完成线程）成本；a<b 目标方向成立。
   - 对照 GDR 已用过的调优手段：sleep0 / 1MiB slice / 日志静默 / hot cache=0 都已对齐；**尚未做 CPU 绑核（GDR 用 numactl --cpunodebind=0）**；GDR 的 HBM 锁频为 GPU 特有（我们 npu-smi 功率/温度稳定）。
+
+### 7.10 绑核与跨机 query 定位（2026-12-30，批次 P3-62 / #183）
+
+- node5 亲和：Kunpeng 950 7592C，lscpu -e：NUMA0=CPU0-95（有内存 64GB），NUMA1=96-191（无内存），NUMA2=192-287（64GB），NUMA3=288-383（无内存）；uburma/davinci 的 numa_node 未暴露（读空）；`taskset`/`nstat`/`ss` 有，无 `numactl`。
+- a 场景（10k keys 10s，GDR env，采样 0.01，µs）：
+
+| 组 | Avg | P50 | P99 | P99.9 | P99.99 | 吞吐 MiB/s | query_us | read_us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| #182 R0（未绑核） | 592.42 | 589.82 | 1081.34 | 1490.94 | 1802.24 | 6746 | 376.5 | 264.9 |
+| B1 node5 `taskset -c 0-3` workers=2 | **468.74** | **434.18** | 1097.73 | 1425.41 | 2883.58 | **8525** | 348.3 | **140.3** |
+| B2 绑核 + `MC_WORKERS_PER_CTX=1` | **467.65** | 450.56 | 966.65 | 1064.96 | 1490.94 | **8544** | 339.9 | **135.2** |
+| B3 node3 master 绑 CPU1（单核） | 510.61 | 462.85 | 1359.87 | 4128.77 | 10486 | 7825 | 385.7 | 146.8 |
+| C 跨机 query 诊断（未绑核） | 633.70 | 663.55 | 1097.73 | 1179.65 | 1687.55 | 6306 | 372.2 | 302.8 |
+
+- **绑核（taskset 0-3）收益显著**：read_us 264.9→140.3（wait 241→124），Avg 592→469µs、吞吐 +26%；workers=1 在绑核基础上再改善尾部（P99.9 1425→1065、P99.99 2884→1491），Avg 基本持平（467.65）。
+- **master 绑 node3 单核更差**（Avg 511、尾部长），弃用。
+- **跨机 query 376µs 不是重连**：10s 15,801 次 query，node5 `TcpActiveOpens` 仅 +10、TIME_WAIT +5（连接复用）；node3 侧无 node5 残留 ESTAB。query_us 仍 340~385µs（GDR 跨机 ~100µs），疑与 node5↔node3 RTT 抖动（TCP echo p99 659µs）/唤醒有关，且 node5 仅 NUMA0/2 有内存（绑核 0-3 属 NUMA0，NIC/NPU 的 NUMA 归属未确认）→ 下一批 #184 查 query_us 分布 + 按 NIC 所在 NUMA 绑核对照。
