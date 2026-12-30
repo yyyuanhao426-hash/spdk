@@ -13862,3 +13862,15 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 - 给每组 FINAL SUMMARY + query_us/read_us 均值 + `Segment [0]` 行；若 query_us 从 ~376 降到 ~tens µs 且总 Avg 相应下降 → 证实 query 主要是跨机 RPC/网络开销。
 
 **D. 收尾**：停 node5 master、node3 writer、清 `/tmp/mc_run`（保留 `/tmp/p183_*`）；注明「批次 P3-62 完毕」，带回 A/B/C 全部材料。
+
+### 指令 #183 修正/补充（2026-12-30，用户明确）：master 必须跨机，取消“master 同机”组；改为“跨机 query 开销定位”
+
+**用户口径明确**：GDR 早期 35µs 是 master 同机时的数；之后 GDR 明确 **master 跨机**，第六次测试 query mean ≈100µs。本项目同样要求 **master 跨机（master 在 node3，reader 在 node5）**，作为正式口径；master 挪到 node5 的同机方案**不作为目标，已取消（若已跑，仅留作内部参考，不进入对比表）**。
+
+**替代 C 组（master 保持 node3；定位我们跨机 query 376µs vs GDR 跨机 ~100µs 差在哪）**
+1) 取 10k keys 数据集（照原 B 准备），跑一次 a 场景 10s（同 #182 R0 env，`MC_HIFREQ_LOG_SAMPLE_RATE=0.01`），前后采样 TCP 连接统计：
+   - node5：`nstat -az TcpActiveOpens 2>/dev/null || true`、`ss -tan '( dport = :50051 )' | head -20`（看 ESTABLISHED / TIME_WAIT 数量）；跑前、跑后各一次；若 `nstat` 没有，用 `cat /proc/net/netstat | grep -E "TcpExt|IpExt"` 或 `cat /proc/net/snmp | grep Tcp` 前后差分。
+   - node3：`ss -tan 'sport = :50051' | head -20`（或 `ss -ltn` 旁连接数）跑前/跑后。
+   - 判读：若 10s 内 1.6 万次 query 而 `TcpActiveOpens` 增量 ≈1（复用连接）→ RPC 不是重连问题；若增量 ≈ query 数（每次新建连接）→ 每次 connect+RPC 多 RTT，是 query 376µs 的主因（后续可看 coro_rpc client pool 复用配置）。
+2) `taskset` 绑核仍按原 B 做（node5 4 核；B1 workers 默认、B2 workers=1）；另可加一组 B3：**node3 master 用 `taskset -c <node3某性能核>` 启动**（只绑我们自身进程，不改 node3 系统），其余同 B1，看 master 侧唤醒是否影响 query。
+3) 其余（A 段亲和信息、D 收尾）同原 #183。
