@@ -13199,3 +13199,53 @@ source /etc/profile.d/ascend_cann.sh
 
 **D. 收尾**：停 master/provider/reader 等残留进程；node3/node5 不留残留进程；记录所有新增路径/二进制 md5/构建产物位置；
 注明「批次 P3-56 完毕」（若编译卡住，同样按此标记并带回卡点）。
+
+### #171 补充（2026-12-30）：授权搬运 node3 依赖到 node5 独立目录 + 新补丁 0002 + 更新构建参数
+
+**决策：采用候选 1（把 node3 上已装好的依赖搬到 node5 的独立目录），不做系统安装、不改 node3 系统状态；另授权把 cmake（已搬）与依赖一起仅通过 PATH/CMAKE_PREFIX_PATH 使用。**
+
+**1) 补丁更新（已推 `nds_v2`，目录 `doc/agents/patches/mooncake-npu/`）**
+- `0001-feat-npu-...patch`（同前，a 场景 NPU 数据面，4 文件）
+- **新增 `0002-build-npu-add-USE_ASCEND_HCCL-option-skip-HCCL-MPI-w.patch`**：新增 `USE_ASCEND_HCCL` 选项（默认 ON，OFF 时不构建 HCCL/MPI/ascend_transport、不链 `hccl/MPI::MPI`，只链 `ascendcl`）；`FindUrma.cmake` 支持本地 `UMDK_ROOT`（不再 FetchContent 拉 atomgit）；`common.cmake` 加该 option。
+- **新增 `spdiag/include/spdiag/*.h`**（astral spdiag commit `46b7b843`，离线 mock 头文件，约 70KB）。
+- node5 上已有 /root/mooncake-npu（已应用 0001）：把 `0002` 拷到 node5 后 `patch -p1 < 0002...`（预期 5 文件、无 .rej）；把 `spdiag/` 目录拷到 `/root/mooncake-npu/spdiag/`（供 `-DMOONCAKE_SPDIAG_SOURCE_DIR=/root/mooncake-npu/spdiag`）。
+
+**2) 从 node3 搬依赖到 node5（只读源、独立目录 `/root/nds_work/mooncake_deps`）**
+- node5 侧缺：yaml-cpp/gflags/glog/jsoncpp(/json)、yalantinglibs；node3 都有（另有 boost 1.83、cmake configs）。在 node3 只读打包（示例，按实际存在项调整；`/tmp/mc_deps` 仅临时目录）：
+```bash
+mkdir -p /tmp/mc_deps/usr/include /tmp/mc_deps/usr/lib64 /tmp/mc_deps/usr/local/include /tmp/mc_deps/usr/local/lib /tmp/mc_deps/usr/lib64/cmake /tmp/mc_deps/usr/local/lib/cmake
+for d in yaml-cpp gflags glog json jsoncpp; do [ -d /usr/include/$d ] && cp -a /usr/include/$d /tmp/mc_deps/usr/include/; done
+[ -d /usr/include/boost ] && cp -a /usr/include/boost /tmp/mc_deps/usr/include/
+[ -d /usr/local/include/ylt ] && cp -a /usr/local/include/ylt /tmp/mc_deps/usr/local/include/
+for l in /usr/lib64/libyaml-cpp* /usr/lib64/libgflags* /usr/lib64/libglog* /usr/lib64/libjsoncpp*; do [ -e "$l" ] && cp -a "$l" /tmp/mc_deps/usr/lib64/; done
+for c in yaml-cpp gflags glog jsoncpp; do [ -d /usr/lib64/cmake/$c ] && cp -a /usr/lib64/cmake/$c /tmp/mc_deps/usr/lib64/cmake/; done
+[ -d /usr/local/lib/cmake/yalantinglibs ] && cp -a /usr/local/lib/cmake/yalantinglibs /tmp/mc_deps/usr/local/lib/cmake/
+tar czf /tmp/mc_deps.tgz -C /tmp/mc_deps .
+```
+  合规传输（去后缀→恢复→md5 一致）到 node5，解压到 `/root/nds_work/mooncake_deps/`（得到 `usr/include/...`、`usr/lib64/...`、`usr/local/...`）。解压后：
+  - 检查 `ldd` 各 `libyaml-cpp/gflags/glog/jsoncpp*.so`，把 node5 缺的传递依赖也一并补拷到 `/root/nds_work/mooncake_deps/usr/lib64/`（从 node3 同法拷贝；若无法判断就把 ldd 输出带回）；
+  - 检查 Python3 dev 是否可用：`python3 -c 'import sysconfig;print(sysconfig.get_paths()["include"])'` 后看 `Python.h` 是否存在；如不存在从 node3 拷贝对应 `/usr/include/python3.*`（或把 `python3-config --includes` 与 node3 的路径带回，等 dev 决定是否放宽 CMake）。**注意 rpc_communicator 的 CMake 里 `find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)` 可能需要 Python.h**。
+
+**3) 更新后的 cmake 参数（替换原 B 段第 2 步）**
+```bash
+source /etc/profile.d/ascend_cann.sh
+export PATH=/root/nds_work/tools/cmake-3.27.9/bin:/root/nds_work/tools/ninja-1.12.1:$PATH
+export LD_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64:/root/nds_work/mooncake_deps/usr/local/lib:$LD_LIBRARY_PATH
+cd /root/mooncake-npu
+cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_UB=ON -DUSE_ASCEND=ON -DUSE_ASCEND_HCCL=OFF -DUSE_CUDA=OFF \
+  -DUSE_NOF=OFF -DUSE_NOF_URMA=OFF -DUSE_NOF_GPU_DIRECT=OFF \
+  -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DWITH_STORE_RUST=OFF -DWITH_STORE_GO=OFF -DWITH_RUST_EXAMPLE=OFF \
+  -DUMDK_ROOT=/root/nds_work/ccdkcompat \
+  -DMOONCAKE_SPDIAG_SOURCE_DIR=/root/mooncake-npu/spdiag \
+  -DCMAKE_PREFIX_PATH="/root/nds_work/mooncake_deps/usr;/root/nds_work/mooncake_deps/usr/local" \
+  -DCMAKE_INCLUDE_PATH=/root/nds_work/mooncake_deps/usr/include \
+  -DCMAKE_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64 \
+  -DCMAKE_CXX_FLAGS="-I/root/nds_work/mooncake_deps/usr/include -I/root/nds_work/mooncake_deps/usr/local/include" \
+  -DCMAKE_C_FLAGS="-I/root/nds_work/mooncake_deps/usr/include -I/root/nds_work/mooncake_deps/usr/local/include" \
+  -DCMAKE_EXE_LINKER_FLAGS="-L/root/nds_work/mooncake_deps/usr/lib64 -L/root/nds_work/mooncake_deps/usr/local/lib -Wl,-rpath,/root/nds_work/mooncake_deps/usr/lib64 -Wl,-rpath,/root/nds_work/mooncake_deps/usr/local/lib" \
+  -DCMAKE_SHARED_LINKER_FLAGS="-L/root/nds_work/mooncake_deps/usr/lib64 -Wl,-rpath,/root/nds_work/mooncake_deps/usr/lib64"
+```
+- 要求：cmake 日志出现 `Using local UMDK headers: .../ccdkcompat/...`、`URMA headers expose urma_seg_cfg_t::is_gpu_seg; gdr-peermem enabled`、`SpDiag: Layer 0 SPDIAG_DISABLE headers`、`ub transport is enabled`；没有出现任何 FetchContent 下载/域名解析错误。若仍有依赖找不到（例如 cmake config 里写死 `/usr/lib64` 路径、缺 Python.h、缺 libgflags 传递依赖等），把**完整报错原文**带回；可尝试把对应 config dir 通过 `-D<X>_DIR=` 指到 `/root/nds_work/mooncake_deps/...`；不要改系统目录、不要装系统包。
+- 编译：`cmake --build build --target stress_cluster_bench mooncake_master -j$(nproc)`（目标产物路径 `build/mooncake-store/benchmarks/stress_cluster_bench`、`build/mooncake-store/src/mooncake_master`（记录实际路径/md5/ldd））。失败则原文带回编译报错（前 100 行与最后 60 行），不要改源码。
+- 编译通过后，按原 P3-56 C 段跑 a 场景冒烟（node3 master+memory provider；node5 reader `--gpu_mode=npu-peermem --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 --warmup_keys=45 --verify=true`，`MC_EID_INDEX=6`，`LD_LIBRARY_PATH` 包含 deps 与 UMDK lib）。运行期若 node3 也需 Mooncake 二进制，可把 node5 构建产物中 master/reader 所需二进制拷到 node3（记录 ldd 所需共享库，必要时一并带 deps 的 lib64）；**任何一步失败：原文带回，不反复试错。**

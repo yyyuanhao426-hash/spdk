@@ -1,0 +1,153 @@
+From fc6dcffc88ef3bebdd097d189c1360cb93efcee3 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Wed, 30 Dec 2026 10:08:51 +0800
+Subject: [PATCH 2/2] build(npu): add USE_ASCEND_HCCL option (skip HCCL/MPI
+ when off) and local UMDK_ROOT support in FindUrma
+
+---
+ mooncake-common/FindUrma.cmake                | 64 +++++++++++++++----
+ mooncake-common/common.cmake                  |  3 +
+ mooncake-transfer-engine/CMakeLists.txt       |  2 +-
+ mooncake-transfer-engine/src/CMakeLists.txt   |  8 ++-
+ .../src/transport/CMakeLists.txt              |  6 +-
+ 5 files changed, 64 insertions(+), 19 deletions(-)
+
+diff --git a/mooncake-common/FindUrma.cmake b/mooncake-common/FindUrma.cmake
+index 6a1d08b..6547d10 100644
+--- a/mooncake-common/FindUrma.cmake
++++ b/mooncake-common/FindUrma.cmake
+@@ -1,20 +1,56 @@
+-include(FetchContent)
++# Local UMDK headers (offline builds): -DUMDK_ROOT=<prefix containing
++# include/ub/umdk/urma/urma_api.h>, or env UMDK_ROOT.
++if(NOT UMDK_ROOT AND DEFINED ENV{UMDK_ROOT})
++  set(UMDK_ROOT "$ENV{UMDK_ROOT}")
++endif()
++if(NOT UMDK_ROOT)
++  set(UMDK_ROOT "" CACHE PATH "Prefix of a local UMDK tree containing urma_api.h")
++endif()
+ 
+-# UMDK 头文件库
+-FetchContent_Declare(
+-        urma
+-        GIT_REPOSITORY https://atomgit.com/openeuler/umdk.git
+-        GIT_TAG        v25.12.0.B081
+-)
++if(UMDK_ROOT)
++  find_path(
++    URMA_API_INCLUDE_DIR urma_api.h
++    PATHS ${UMDK_ROOT}/include/ub/umdk/urma
++          ${UMDK_ROOT}/include/ub/umdk
++          ${UMDK_ROOT}/include
++          ${UMDK_ROOT}/src/urma/lib/urma/core/include
++    NO_DEFAULT_PATH)
++  if(NOT URMA_API_INCLUDE_DIR)
++    message(FATAL_ERROR
++            "UMDK_ROOT=${UMDK_ROOT} is set but urma_api.h was not found under it")
++  endif()
++  find_path(
++    URMA_BOND_INCLUDE_DIR urma_bond_api.h
++    PATHS ${UMDK_ROOT}/include/ub/umdk/urma
++          ${UMDK_ROOT}/include/ub/umdk
++          ${UMDK_ROOT}/include
++          ${UMDK_ROOT}/src/urma/lib/urma/bond/include
++    NO_DEFAULT_PATH)
++  set(urma_INCLUDE_DIR "${URMA_API_INCLUDE_DIR}")
++  if(URMA_BOND_INCLUDE_DIR AND NOT URMA_BOND_INCLUDE_DIR STREQUAL
++                                URMA_API_INCLUDE_DIR)
++    list(APPEND urma_INCLUDE_DIR "${URMA_BOND_INCLUDE_DIR}")
++  endif()
++  message(STATUS "Using local UMDK headers: ${urma_INCLUDE_DIR}")
++else()
++  include(FetchContent)
+ 
+-FetchContent_MakeAvailable(urma)
++  # UMDK 头文件库
++  FetchContent_Declare(
++          urma
++          GIT_REPOSITORY https://atomgit.com/openeuler/umdk.git
++          GIT_TAG        v25.12.0.B081
++  )
+ 
+-# 输出实际路径，确认位置
+-message(STATUS "URMA source dir: ${urma_SOURCE_DIR}")
+-message(STATUS "URMA binary dir: ${urma_BINARY_DIR}")
++  FetchContent_MakeAvailable(urma)
+ 
+-# 假设 UMDK 头文件在其 include 目录下
+-set(urma_INCLUDE_DIR ${urma_SOURCE_DIR}/src/urma/lib/urma/core/include ${urma_SOURCE_DIR}/src/urma/lib/urma/bond/include)
++  # 输出实际路径，确认位置
++  message(STATUS "URMA source dir: ${urma_SOURCE_DIR}")
++  message(STATUS "URMA binary dir: ${urma_BINARY_DIR}")
++
++  # 假设 UMDK 头文件在其 include 目录下
++  set(urma_INCLUDE_DIR ${urma_SOURCE_DIR}/src/urma/lib/urma/core/include ${urma_SOURCE_DIR}/src/urma/lib/urma/bond/include)
++endif()
+ 
+ # 添加到需要的目标
+-message(STATUS "urma_INCLUDE_DIR: ${urma_INCLUDE_DIR}")
+\ No newline at end of file
++message(STATUS "urma_INCLUDE_DIR: ${urma_INCLUDE_DIR}")
+diff --git a/mooncake-common/common.cmake b/mooncake-common/common.cmake
+index 7bd129a..d9b7887 100644
+--- a/mooncake-common/common.cmake
++++ b/mooncake-common/common.cmake
+@@ -86,6 +86,9 @@ option(USE_NVMEOF "option for using NVMe over Fabric" OFF)
+ option(USE_TCP "option for using TCP transport" ON)
+ option(USE_BAREX "option for using accl-barex transport" OFF)
+ option(USE_ASCEND "option for using npu with HCCL" OFF)
++option(USE_ASCEND_HCCL
++       "Build/bring up the Ascend HCCL transport when USE_ASCEND=ON (requires HCCL + MPI; set OFF to use Ascend NPU only through the UB transport)"
++       ON)
+ option(USE_ASCEND_DIRECT "option for using ascend npu with adxl engine" OFF)
+ option(USE_UBSHMEM "option for using ascend npu with shmem" OFF)
+ option(USE_ASCEND_HETEROGENEOUS
+diff --git a/mooncake-transfer-engine/CMakeLists.txt b/mooncake-transfer-engine/CMakeLists.txt
+index 121c397..0f68795 100644
+--- a/mooncake-transfer-engine/CMakeLists.txt
++++ b/mooncake-transfer-engine/CMakeLists.txt
+@@ -16,7 +16,7 @@ if (NOT GLOBAL_CONFIG)
+                    ${CMAKE_CURRENT_BINARY_DIR}/mooncake-common-src)
+ endif() # GLOBAL_CONFIG
+ 
+-if (USE_ASCEND)
++if (USE_ASCEND AND USE_ASCEND_HCCL)
+   include(../mooncake-common/FindMpi.cmake)
+   file(GLOB ASCEND_TOOLKIT_ROOT "/usr/local/Ascend/ascend-toolkit/latest/*-linux")
+   set(ASCEND_INCLUDE_DIR "${ASCEND_TOOLKIT_ROOT}/include")
+diff --git a/mooncake-transfer-engine/src/CMakeLists.txt b/mooncake-transfer-engine/src/CMakeLists.txt
+index ed0c4c5..60f08ec 100644
+--- a/mooncake-transfer-engine/src/CMakeLists.txt
++++ b/mooncake-transfer-engine/src/CMakeLists.txt
+@@ -142,8 +142,12 @@ if(USE_MLU)
+ endif()
+ 
+ if(USE_ASCEND)
+-  target_link_libraries(transfer_engine PUBLIC ascendcl hccl ascend_transport
+-                                               MPI::MPI)
++  if(USE_ASCEND_HCCL)
++    target_link_libraries(transfer_engine PUBLIC ascendcl hccl ascend_transport
++                                                 MPI::MPI)
++  else()
++    target_link_libraries(transfer_engine PUBLIC ascendcl)
++  endif()
+ endif()
+ 
+ if(USE_ASCEND_DIRECT)
+diff --git a/mooncake-transfer-engine/src/transport/CMakeLists.txt b/mooncake-transfer-engine/src/transport/CMakeLists.txt
+index fa093d2..553fda0 100644
+--- a/mooncake-transfer-engine/src/transport/CMakeLists.txt
++++ b/mooncake-transfer-engine/src/transport/CMakeLists.txt
+@@ -41,8 +41,10 @@ endif()
+ if(USE_ASCEND_DIRECT)
+   add_subdirectory(ascend_transport)
+ elseif(USE_ASCEND)
+-  add_subdirectory(ascend_transport)
+-  target_sources(transport PUBLIC $<TARGET_OBJECTS:ascend_transport>)
++  if(USE_ASCEND_HCCL)
++    add_subdirectory(ascend_transport)
++    target_sources(transport PUBLIC $<TARGET_OBJECTS:ascend_transport>)
++  endif()
+ endif()
+ 
+ if(USE_ASCEND_HETEROGENEOUS)
