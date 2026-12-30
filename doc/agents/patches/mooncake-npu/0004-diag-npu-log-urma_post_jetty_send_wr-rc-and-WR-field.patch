@@ -1,0 +1,67 @@
+From fb76a51e134f3599c5abe2976c56ff91f15091f1 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Wed, 30 Dec 2026 11:40:11 +0800
+Subject: [PATCH] diag(npu): log urma_post_jetty_send_wr rc and WR fields on
+ failure; zero-init SGE arrays
+
+---
+ .../kunpeng_transport/urma/urma_endpoint.cpp  | 39 +++++++++++++++++--
+ 1 file changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
+index 69d358e..f870cc4 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
+@@ -1242,8 +1242,8 @@ int UrmaEndpoint::submitPostSend(
+     // chip 亲和(用 bondp_jfs_wr_t 带 src/dst_chip_id)由 NUMA 亲和开关控制；
+     // bonding 模式本身(设备级)由 multipath 在 openDevice 设置。
+     const bool numa_affinity = context_->numa_affinity();
+-    urma_sge_t l_sge_list[wr_count];
+-    urma_sge_t r_sge_list[wr_count];
++    urma_sge_t l_sge_list[wr_count] = {};
++    urma_sge_t r_sge_list[wr_count] = {};
+ 
+     // 两分支共用：填一个 WR 的公共字段（SGE 方向、opcode、flag、tjetty、user_ctx + slice 记账）
+     auto fill_common = [&](urma_jfs_wr_t& wr, Transport::Slice* slice,
+@@ -1338,7 +1338,40 @@ int UrmaEndpoint::submitPostSend(
+         }
+         rc = urma_post_jetty_send_wr(jetty_list_[jetty_index], &wr_list[0], &bad_wr);
+         if (rc) {
+-            PLOG(ERROR) << "Failed to urma_post_jetty_send_wr";
++            static std::atomic<uint64_t> post_fail_log_cnt{0};
++            const uint64_t fail_n =
++                post_fail_log_cnt.fetch_add(1, std::memory_order_relaxed);
++            if (fail_n < 16) {
++                const auto& w0 = wr_list[0];
++                const auto* tip = imported_jetty_map_.count(jetty_list_[jetty_index])
++                                      ? imported_jetty_map_[jetty_list_[jetty_index]]
++                                      : nullptr;
++                LOG(ERROR) << "Failed to urma_post_jetty_send_wr rc=" << rc
++                           << " errno=" << errno
++                           << " jetty_id=" << jetty_list_[jetty_index]->jetty_id.id
++                           << " jetty_trans_mode="
++                           << (int)jetty_list_[jetty_index]->jetty_cfg.jfs_cfg.trans_mode
++                           << " wr_count=" << wr_count
++                           << " opcode=" << (int)w0.opcode
++                           << " flag=0x" << std::hex << w0.flag.value << std::dec
++                           << " tjetty=" << (void*)w0.tjetty
++                           << " tjetty_id=" << (tip ? tip->id.id : 0U)
++                           << " tjetty_trans_mode=" << (tip ? (int)tip->trans_mode : -1)
++                           << " tjetty_tpn=" << (tip ? (int)tip->tp.tpn : -1)
++                           << " src_sge=" << (void*)w0.rw.src.sge
++                           << " src_num=" << w0.rw.src.num_sge
++                           << " dst_sge=" << (void*)w0.rw.dst.sge
++                           << " dst_num=" << w0.rw.dst.num_sge
++                           << " bad_wr=" << (void*)bad_wr
++                           << " src_addr=0x" << (w0.rw.src.sge ? w0.rw.src.sge[0].addr : 0ULL)
++                           << " src_len=" << (w0.rw.src.sge ? w0.rw.src.sge[0].len : 0U)
++                           << " src_tseg=" << (void*)(w0.rw.src.sge ? w0.rw.src.sge[0].tseg : nullptr)
++                           << " dst_addr=0x" << (w0.rw.dst.sge ? w0.rw.dst.sge[0].addr : 0ULL)
++                           << " dst_len=" << (w0.rw.dst.sge ? w0.rw.dst.sge[0].len : 0U)
++                           << " dst_tseg=" << (void*)(w0.rw.dst.sge ? w0.rw.dst.sge[0].tseg : nullptr);
++            } else {
++                PLOG(ERROR) << "Failed to urma_post_jetty_send_wr";
++            }
+             while (bad_wr) {
+                 int i = bad_wr - wr_list;
+                 ++failed_post_count;

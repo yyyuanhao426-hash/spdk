@@ -13336,3 +13336,69 @@ cd /root/mooncake-npu
 **第 4 步：D 段收尾与回执**
 - 停掉 node3/node5 上本批起的 metadata/master/provider/reader 等残留进程；node3 仅清理本批临时目录/进程，不动他人文件与系统配置。
 - 回执包含：0003 应用结果（文件列表/无 .rej）、重编结果（BUILD_RC、日志路径、二进制路径/md5、ldd 关键行、--help 关键行）、a 场景实际命令行与完整输出、dmesg 判据行、残留进程清理确认、所有新增路径；最后注明「批次 P3-56 完毕」（编译或冒烟失败则注明「批次 P3-56 阻塞」+ 卡点）。
+
+### 指令 2026-12-30 #173：批次 P3-56 续-2（a 场景 data-plane 失败取证：已有日志关键行提取 + 诊断补丁 0004 打出 rc/WR 现场）
+
+**背景**：#172 编译通过（BUILD_RC=0）、a 场景冒烟失败：两端数据面 `urma_post_jetty_send_wr` 均失败（node5 reader 首次失败 errno=115 后续 0；node3 writer 自环 put errno=22），控制面/jetty 导入/is_gpu_seg=1 注册/GPU P2P pin+SG 均正常，与 MC_SLICE_SIZE 无关。
+**根因未定**：现有日志只打了 `PLOG`（打印的是 errno，不是 `urma_post_jetty_send_wr` 的返回值 rc）；且未确认 UMDK 库自身（`UDMA_LOG_ERR`/`urma` 日志）在失败前有没有打出具体校验失败行；也未确认编译用头 `/root/nds_work/ccdkcompat/include/ub/umdk/urma` 与两端运行期 `/usr/lib64/liburma.so` 的版本/结构体布局是否一致。本指令只做取证 + 打一次诊断日志，不改功能逻辑。
+
+**A. 已有日志取证（不重编、只读；优先用你本地留档 `run/p356_a_smoke_node5.log`，也可用 node5 `/tmp/p356_a_smoke.log`）**
+```bash
+L=/tmp/p356_a_smoke.log      # node5；或本地留档文件
+# A1) UMDK 库侧报错（udma/bondp/urma 的 stderr 日志；可能关键字）
+grep -n -m 60 -E "UDMA|udma|JETTY post|JFS overflow|sge num|parse wr|post sq wr|Invalid parameter|URMA_LOG|urma_create|urma_import|urma_register" "$L"
+# A2) 第一次 post 失败前后原文（前 80 行 / 后 30 行）
+n=$(grep -n -m1 "Failed to urma_post_jetty_send_wr" "$L" | cut -d: -f1); echo N=$n; sed -n "$((n-80)),$((n+30))p" "$L"
+# A3) 建链/建 jetty/导入/握手/设备与传输模式关键行
+grep -n -m 100 -E "Create jetty success|urma_create_jetty_breakdown|urma_import_jetty_breakdown|urma_active_setup_breakdown|urma_do_setup_all_breakdown|urma_bind_jetty_breakdown|Selected URMA device|transport mode|EID : |Handshake|urma_init|urma_trans_mode|max_wr|num_jetty|context_ ==" "$L"
+# A4) gdr 注册与 direct transfer 行
+grep -n -m 30 -E "\[ub_gdr\]|Register memory region|is_gpu_seg" "$L"
+```
+带回以上 4 段的实际输出（A1 若为空要明确写“无匹配行”）。
+
+**B. 头/库一致性核查（node5 与 node3 都做，只读）**
+```bash
+md5sum /usr/lib64/liburma.so* /usr/lib64/liburma_*.so* 2>/dev/null
+ls -l /usr/lib64/liburma* 2>/dev/null
+# node5：
+ldd /root/mooncake-npu/build/mooncake-store/benchmarks/stress_cluster_bench | grep -i urma
+strings /usr/lib64/liburma.so.0 | grep -E "JETTY post sq wr failed|JFS overflow|sge num or opcode|failed to parse wr|Invalid parameter" | head -10
+diff -u /usr/include/ub/umdk/urma/urma_types.h /root/nds_work/ccdkcompat/include/ub/umdk/urma/urma_types.h | head -120
+# 把 node5 的 ccdkcompat 头带回（只取 urma_types.h 与 urma_api.h 两个文件，按既有方式回传）：
+md5sum /root/nds_work/ccdkcompat/include/ub/umdk/urma/urma_types.h /root/nds_work/ccdkcompat/include/ub/umdk/urma/urma_api.h
+# node3：若存在 /usr/include/ub/umdk/urma，记录其 urma_types.h md5，并带回文件
+```
+若 `diff` 无差异，明确写“ccdkcompat == /usr/include（仅 is_gpu_seg 追加）”；若有差异，带回 diff 前 120 行。
+
+**C. 快速对照（不重编，node5 单点）：确认 node5 当前 liburma + 既有探针仍正常**
+```bash
+ls -l /root/p336_ndr_probe
+# 同机 loopback 4KB×1000（按探针实际用法）：server 后台 & client
+/root/p336_ndr_probe --role server --port 18600 --op read --size 4096 --iters 1000 --local-mem host &
+sleep 1
+/root/p336_ndr_probe --role client --peer 127.0.0.1 --port 18600 --op read --size 4096 --iters 1000 --local-mem host
+wait
+```
+带回探针一行结果（`NDR ...`）。若探针失败或参数名不同，记录实际 `--help` 并跳过。
+
+**D. 应用诊断补丁 0004 + 增量重编 + 重跑 reader**
+- 补丁：`doc/agents/patches/mooncake-npu/0004-diag-npu-log-urma_post_jetty_send_wr-rc-and-WR-field.patch`（4093 B，md5 `3e079f166c47560e0f85a02a901be96f`，基于 `6a32439`，改 1 文件 +36/-3：`urma_endpoint.cpp`）
+  - 内容：① `l_sge_list`/`r_sge_list` 零初始化（消除未初始化 `user_tseg` 等字段）；② 非 NUMA 分支 post 失败时前 16 次打印一行 `Failed to urma_post_jetty_send_wr rc=.. errno=.. jetty_id=.. jetty_trans_mode=.. wr_count=.. opcode=.. flag=.. tjetty=.. tjetty_id=.. tjetty_trans_mode=.. tjetty_tpn=.. src_sge/src_num/dst_sge/dst_num/addr/len/tseg`。
+- 按既有方式传 node5 → 校验 → `cd /root/mooncake-npu && patch -p1 < 0004-*.patch`（预期 1 文件，无 .rej/.orig）。
+- 增量重编（同 #172 环境变量）：
+```bash
+export PATH=/root/nds_work/tools/cmake-3.27.9/bin:/root/nds_work/tools/ninja-1.12.1:$PATH
+source /etc/profile.d/ascend_cann.sh
+export LD_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64:/root/nds_work/mooncake_deps/usr/local/lib:$LD_LIBRARY_PATH
+cd /root/mooncake-npu
+cmake --build build --target stress_cluster_bench -j$(nproc) 2>&1 | tee /tmp/p356_build4.log; echo BUILD_RC=$?
+```
+  预期只重编 `urma_endpoint.cpp.o` + 链接 `transfer_engine`/bench；失败带回原文。
+- 重跑 a 场景（沿用 #172 第 3 步你实测成功的命令；先确保 node3 无残留 8080/50051 监听、master 里无旧 segment）：
+  - node3 起 master+metadata：`MC_EID_INDEX=6 /tmp/mc_run/mooncake_master --port 50051 --metrics_port 9003 --enable_http_metadata_server=true --http_metadata_server_port=8080 --http_metadata_server_host=0.0.0.0`
+  - node3 预填（把上次的 `/tmp/mc_run` 重新部署或从本地包解开）：`MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench --scenario=segment_write --role=writer --local_hostname=141.61.84.149 --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=200 --global_segment_size=4294967296 --replica_num=1 --verify=true --wait_seconds=900`
+  - node5 reader（环境同 #172 第 3 步，含 `LD_PRELOAD=/usr/local/Ascend/driver/lib64/driver/libascend_hal.so`）同原命令跑 10s，日志 `/tmp/p356_a_smoke4.log`。
+  - 带回：`grep -n -m 30 -E "Failed to urma_post_jetty_send_wr|UDMA|udma|JFS overflow|sge num|parse wr|JETTY post" /tmp/p356_a_smoke4.log` 全部输出；以及 reader 汇总尾部原文；若这次 verify 通过，直接带回时延结果。
+- **D2 可选对照（仅当 D 仍失败且未定位到库侧报错时做）**：同一命令加 `MC_URMA_TRANS_MODE=RC` 再跑一次 reader（不重编），带回新的 `Failed to urma_post_jetty_send_wr rc=...` 行与是否绑定成功（日志中 `Bind jetty success`）。
+
+**E. 收尾**：清理 node3/node5 进程与临时目录（保留 /tmp/p356_a_smoke4.log、/tmp/p356_build4.log 证据）；带回 A/B/C/D 全部材料，注明「批次 P3-56 取证完毕」。
