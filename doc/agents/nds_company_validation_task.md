@@ -14063,3 +14063,36 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 **C. 回执**：A 组筛查表 + 判定；B 组 12 轮逐轮 + 汇总表（avg=3 轮均、分位=3 轮中位；a/b × 顺序/随机；含 Avg/P50/P90/P99/P99.9/P99.99/吞吐/query 合计 wrap）；与 GDR 基准对照（a 278.07 / b 383.90µs），以及 a 比 b 的降幅；附一份 A 组最优配置 10s、0.01 采样的 query/read 均值。
 
 **D. 收尾**：停本批进程（路径前缀）、清 `/tmp/mc_run`、保留 `/tmp/p188_*`；注明「批次 P3-67 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-67 完成（#188 回执）
+
+**判定：a 最优配置正式 60s×3 出炉——顺序 304.11 / 随机 312.50µs（GDR 278.07 的 1.094×/1.124×）；b 顺序 683.97 / 随机 678.21µs（GDR 383.90 的 1.782×/1.767×）；a 比 b 降低 55.5%/53.9%。**
+- 逐轮：a seq 297.93/292.36/322.03，a rand 281.29/343.24/312.97；b seq 665.48/696.31/690.13，b rand 696.72/686.15/651.75；12 轮 failed=0、门禁命中（a `direct_read_*`覆盖/staged=0；b `staged_bytes`覆盖 + `[staging-pin] pinned=1`）。
+- 10s/0.01 分项：a（w1+1MiB）query 184.3/96、read 152.2/102；b（w1+4M+PIN）query 286.2/289、read 451.6/427。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.17。
+
+### 指令 2026-12-31 #189：批次 P3-68（a/b 细筛：10s×9 组，继续压 query/read；node3 master + 10k keys 同 #186）
+
+**节点权限（用户 2026-12-31 明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停（node3 上 `/home/Mooncake/.../mooncake_master` 再次出现 PID 1501918，如影响测试按此处理；etcd 可不动）；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器。收尾用路径前缀清理本批进程。
+
+**公共**：node3 部署 `/tmp/mc_run`（md5 9c0b950f…）、master（8080/50051/9003）、预填 10k keys（`--key_include_value_size=true --verify=false`，48GiB 段，记 `SEG`）；node5 基础 env 同 #186；reader 参数模板同 #186 B（10s，`--statis_interval=1`，`--key_include_value_size=true`，`--segments=$SEG` 等）。本批全部 10s，开 `MC_HIFREQ_LOG_SAMPLE_RATE=0.01` 采 query/read 分项；`taskset -c 192-195,239`（除注明）。基础 env `MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304` + `MC_WORKERS_PER_CTX=1`。
+
+**A. a 场景细筛（`--gpu_mode=npu-peermem`，slice 默认 1MiB）**
+- A0 基线复测：`w1` + 1MiB（对照 #188 A2 346.12）；
+- A1：`w1` + `MC_SLICE_SIZE=4194304`；
+- A2：`w1` + 1MiB + 先 `ethtool -K enp38s0 gro off`（运行前记录原值，跑完恢复；看 query 尾部/RTT 是否改善）；
+- A3：`w1` + 1MiB + 去掉 `MC_STORE_LOCAL_HOT_CACHE_SIZE=0`（默认热缓存，看 query mean 是否下降）；
+- A4：`w1` + 1MiB + `MC_SLICE_SIZE=262144`（复测，确认）。
+- 记 Avg/P50/P99/P99.9、吞吐、query mean/p50、read mean/p50；判是否优于 #188 正式 a 304.11µs（10s 基线本身 ~346µs，按同批 A0 对照）。
+
+**B. b 场景细筛（`--gpu_mode=npu-staging` + `MC_UB_STAGING_POOL_PIN=1` + `w1`，slice 4MB）**
+- B0 基线复测：`w1` + 4MB + PIN（对照 #188 A3 709.72）；
+- B1：B0 + `taskset -c 192-207,239`（16 核，看 copy/query 是否因核多分离而改善）；
+- B2：B0 + `MC_UB_STAGING_POOL_SIZE=4294967296`（4GiB）；
+- B3：`w1` + `MC_SLICE_SIZE=2097152` + PIN（2MB slice）；
+- B4：B0 + 去掉 `MC_STORE_LOCAL_HOT_CACHE_SIZE=0`（默认热缓存，看 query）。
+- 记同上；判是否优于 #188 正式 b ~680µs（10s 基线 ~710µs，按同批 B0 对照）。
+
+**C. 诊断补充（只读）**：跑 a 基线期间每 2s 采 `cat /sys/devices/system/cpu/cpu192/cpufreq/scaling_cur_freq`（及 193-195）与 `npu-smi info -t usages -i 0` 一次，看是否有频率变化。
+
+**D. 回执与收尾**：A/B 两组筛查表 + 对比结论（哪些胜出，供下一批 60s×3 正式复测）；清理同前（`/tmp/p189_*` 保留）；注明「批次 P3-68 完毕」。
