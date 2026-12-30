@@ -14032,3 +14032,34 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 - **B3**：按 #186 B 模板（60s、`--segments`、`--key_include_value_size=true`、b PIN）再跑 1 轮，确认 60s 下是否稳定 ~760µs；
 - **B4**：按 #185 C2 模板（10s、无 `--segments`/无 suffix）再跑 1 轮，确认 10s 下是否仍 ~586µs；
 - 运行中每 2s 采一次 node5 `npu-smi info -t usages -i 0`（或等价的 HBM/PCIe 频率/功率）与 `cat /sys/devices/system/cpu/cpu192/cpufreq/scaling_cur_freq`（及 cpu193/194/195），判断 60s 持续负载下是否降频；并在 b 的 breakdown 里区分 `copy` 与 `wait`（若可）。
+
+### 回执导入 2026-12-31 批次 P3-66 完成（#187 回执）
+
+**判定：a 最优 = `MC_WORKERS_PER_CTX=1`（10s 366.39µs / 10905 MiB/s，-18% vs S0）；b 最优 = 基线 + `MC_WORKERS_PER_CTX=1`（631.13µs / 6334 MiB/s，-21% vs B0），4MB slice 次之（699.75µs）；#186 b 的 559µs 未在 10s 复现（B0 两次 801/811），b 轮间波动大、非时长导致；pin 均命中。**
+- 网络诊断：enp38s0=r8169，rx-usecs=0，IRQ39 全在 CPU239；绑核后 echo RTT p50 58.4µs（未绑核 354µs），但仍有离群（max 200ms 级）；node3 已独占（loadavg 3.6）。
+- S1 workers=1 最优；S2 256K slice 次之（386.17）；S3 扩 16 核 548、S4 去 239 540 → 4 核+IRQ 核结构最优。
+- b：B0 800.88/811.41；B1 256K 839.38；B2 4M 699.75；B0+w1 631.13。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.16。
+
+### 指令 2026-12-31 #188：批次 P3-67（a/b 组合预筛 + 最优配置 60s×3 正式复测（含 query/read 分项））
+
+**节点权限（用户 2026-12-31 明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器。收尾用路径前缀清理本批进程。
+
+**公共**：node3 部署 `/tmp/mc_run`（md5 9c0b950f…）、master（8080/50051/9003）、预填 10k keys（`--key_include_value_size=true --verify=false`，48GiB 段，记 `SEG`）；node5 基础 env 同 #186；reader 参数模板同 #186 B（`--scenario=segment_read --role=reader --local_hostname=141.61.85.186 --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 --protocol=ub --device_name=udmac0d1e2 --gpu_device=0 --replica_num=1 --nof_replica_num=0 --global_segment_size=0 --segments=$SEG --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=10000 --warmup_keys=45 --statis_interval=5 --duration=<60|10> --verify=false --local_buffer_size=2147483648 --key_include_value_size=true`）；默认 env `MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；`taskset -c 192-195,239`。
+
+**A. 10s 组合预筛（5 组，均 `--statis_interval=1`；同时设 `MC_HIFREQ_LOG_SAMPLE_RATE=0.01` 采 query_us/read_us，另可保留每轮 FINAL SUMMARY；若采样开销影响 Avg 则同时再跑一次 `=0` 的对照）**
+1) a：`MC_WORKERS_PER_CTX=1 MC_SLICE_SIZE=262144`（S1+S2 组合）；
+2) a：`MC_WORKERS_PER_CTX=1 MC_SLICE_SIZE=1048576`（S1 复测，作 A1 对照）；
+3) b：`MC_WORKERS_PER_CTX=1 MC_SLICE_SIZE=4194304` + PIN env（B0+w1+4M 组合）；
+4) b：`MC_WORKERS_PER_CTX=1 MC_SLICE_SIZE=1048576` + PIN env（B0+w1 复测）；
+5) b：`MC_SLICE_SIZE=4194304` + PIN env（B2 复测，不带 w1）。
+- 记 Avg/P50/P99/P99.9、吞吐、query mean/p50、read mean/p50（0.01 采样）；判定各组是否优于 #187 最佳（a 366.39、b 631.13）。
+
+**B. 60s×3 正式复测（`MC_HIFREQ_LOG_SAMPLE_RATE=0`，每配置 顺序 seed=0 ×3 + 随机 seed=20261230 ×3）**
+- **a 配置**：`MC_WORKERS_PER_CTX=1 MC_SLICE_SIZE=<A 组最优：1MiB 或 256KB>`（`--gpu_mode=npu-peermem`；`--statis_interval=5`）；
+- **b 配置**：`MC_WORKERS_PER_CTX=1 MC_SLICE_SIZE=<A 组最优：1MiB 或 4MB>` + `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648`（`--gpu_mode=npu-staging`）；
+- 记录每轮 `FINAL SUMMARY`、`Measurement phase=...` 门禁（a：`direct_read_*`/`staged_bytes=0`；b：`staged_bytes`/`[staging-pin]`/`pinned=1`）、wrap 次数、failed（必须 0）、journal/dmesg 检查。共 12 轮×60s。
+
+**C. 回执**：A 组筛查表 + 判定；B 组 12 轮逐轮 + 汇总表（avg=3 轮均、分位=3 轮中位；a/b × 顺序/随机；含 Avg/P50/P90/P99/P99.9/P99.99/吞吐/query 合计 wrap）；与 GDR 基准对照（a 278.07 / b 383.90µs），以及 a 比 b 的降幅；附一份 A 组最优配置 10s、0.01 采样的 query/read 均值。
+
+**D. 收尾**：停本批进程（路径前缀）、清 `/tmp/mc_run`、保留 `/tmp/p188_*`；注明「批次 P3-67 完毕」。
