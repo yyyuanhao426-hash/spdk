@@ -13988,3 +13988,40 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 **C. 回执汇总**：给出 12 轮原始关键行 + 汇总表（a/b × 顺序/随机：**avg=3 轮均值，P50/P90/P99/P99.9/P99.99=3 轮中位数**；分列 3 轮值；吞吐；query/read 可选）；与 GDR/GDS 基准对照（4MB 1/1：a 278.07 / b 383.90µs）。
 
 **D. 收尾**：停本批进程（node3 用路径前缀/精确 PID，勿伤系统服务；他人干扰进程如按独占口径停过则注明）、清 `/tmp/mc_run`（保留 `/tmp/p186_*`）；注明「批次 P3-65 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-65 完成（#186 回执）
+
+**判定：a/b 官方口径正式数据出炉——a 顺序 343.09 / 随机 335.66µs（GDR 基准 1.21~1.23×）；b 顺序 700.63 / 随机 764.67µs（1.83~1.99×）；a 比 b 时延低 51%/56%，吞吐 2.0~2.3×。**
+- 汇总（avg=3轮均值，分位=3轮中位）：a 顺序 343.09（P50 247.81/P99 884.74/P99.9 999.42，11674.80 MiB/s）；a 随机 335.66（P50 237.57/P99 876.54/P99.9 983.04，12035.12 MiB/s）；b 顺序 700.63（P50 770.05/P99 1245.18，5838.80 MiB/s）；b 随机 764.67（P50 770.05/P99 1245.18，5229.91 MiB/s）。
+- 环境：`taskset -c 192-195,239`、`--key_include_value_size=true` 预填、`--segments/--global_segment_size=0/--replica_num=1 --nof_replica_num=0/--local_buffer_size=2147483648`、GDR env；b 加 `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648`（判据 `[staging-pin] aclrtMallocHost...`、`pinned=1`、`staged_bytes` 覆盖命中）。
+- 异常点：b 顺序 r1 559.61µs / 7144.7 MiB/s 明显快于其余 5 轮（754~785µs / 5092~5297）；a 顺序各轮 360.20/320.71/348.37（r1 Max 43030.87µs 大长尾）；a 随机 341.17/374.60/291.20。
+- 节点处置：按独占口径停掉 node3 非本任务 `nvmf_tgt`(930408)、`mooncake_master`(841354)，记录在案；etcd(841256) 未动。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.15。
+
+### 指令 2026-12-31 #187：批次 P3-66（a 继续优化筛查 + b 异常/切片复核；10s 一轮筛选，10k keys，node3 master + 预填 10k 同 #186）
+
+**节点权限（用户 2026-12-31 明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器。收尾用路径前缀清理本批进程。
+
+**公共**：node3 部署 `/tmp/mc_run`（md5 9c0b950f…）、master（8080/50051/9003）、预填 10k keys 同 #186 A3（`--key_include_value_size=true --verify=false`，段 48GiB，记 `SEG`）；node5 基础 env 同 #186；参数模板同 #186 B（`--scenario=segment_read --role=reader ... --replica_num=1 --nof_replica_num=0 --global_segment_size=0 --segments=$SEG --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=10000 --warmup_keys=45 --statis_interval=1 --duration=10 --verify=false --local_buffer_size=2147483648 --key_include_value_size=true`）；默认 env `MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；顺序 `--shuffle_seed=0`。
+
+**A. 网络/中断只读诊断（node5）**
+- `ethtool -i/-c/-k/-g enp38s0`（合并/环大小/offload）、`cat /sys/class/net/enp38s0/queues/*/rps_cpus`、`grep enp38s0 /proc/interrupts`（前后各一次）；
+- `taskset -c 192-195,239 ping -c 20 141.61.84.149` 与 `taskset -c 192-195,239` 的 TCP echo（32B×1000，向 node3 临时服务）延迟分布；
+- 另查 node3：`taskset` 视角 master CPU、`nproc`/loadavg（确认已独占、无他人干扰）。
+
+**B. a 场景 10s 筛查（均 `taskset -c 192-195,239`，除 S3/S4）**
+- S0 基线（npu-peermem，workers 默认，1MiB slice）；
+- S1 `MC_WORKERS_PER_CTX=1`；
+- S2 `MC_SLICE_SIZE=262144`；
+- S3 `taskset -c 192-207,239`（16 核 + IRQ 核）；
+- S4 `taskset -c 192-195`（不含 239，仅作对照，预计差）；
+- 每组记 Avg/P50/P99/P99.9、吞吐、failed。
+- 若 S0~S3 中某组 Avg ≤ 315µs 或 query/read 明显下降，判为候选胜出（记录淘汰理由）。
+
+**C. b 场景 10s 复核（均 `taskset -c 192-195,239`，`--gpu_mode=npu-staging` + PIN env）**
+- B0 基线（1MiB slice）跑 2 次，看 r1 那种 559µs 是否复现；
+- B1 `MC_SLICE_SIZE=262144`；
+- B2 `MC_SLICE_SIZE=4194304`；
+- 记 Avg/P50/P99、吞吐、query/read（可加一个混合：B0 + `MC_WORKERS_PER_CTX=1`）。
+
+**D. 收尾与回执**：12 组（B/C）汇总表（组/参数/Avg/P50/P99/P99.9/吞吐/备注），诊断结果原文；如确认胜出配置，下一批做 60s×3 正式复测；清理同前；注明「批次 P3-66 完毕」。

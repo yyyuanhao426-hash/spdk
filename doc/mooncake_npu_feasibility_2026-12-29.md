@@ -394,3 +394,21 @@ GDR 4090D、1/1、avg（µs），S/R：
 - **PIN 使 b 降 2.34×（1372.62→586.76µs，吞吐 2913→6814 MiB/s）**；GDR 文档 E3-N/NOF-269 的思路（staging 池必须 pinned）在 NPU 上成立。
 - 现状对照 GDR（4090D 1/1）：a 343~399µs vs 278.07（1.23~1.43×）；b 586.76µs vs 383.90（1.53×）；**a 仍比 b 快 ~1.5×**（目标 1 成立）。
 - 下一步 #186：按 GDR 官方口径（`--segments`、`--global_segment_size=0`、`--replica_num=1 --nof_replica_num=0`、`--key_include_value_size=true`、`--local_buffer_size=2G`、`--duration=60 --warmup_keys=45 --statis_interval=5 --verify=false`，采样 0）做 a/b 各 3×60s 顺序+随机正式复测（10k keys；注明 wrap 次数），并记录 `Measurement` 门禁行。
+
+### 7.15 a/b 场景 GDR 官方口径正式复测（2026-12-31，批次 P3-65 / #186，10k keys，60s×3 顺序+随机）
+
+环境：node3 master + 10k keys（`--key_include_value_size=true`，段 141.61.84.149:13970）/ node5 reader；`taskset -c 192-195,239`；env `MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；参数含 `--replica_num=1 --nof_replica_num=0 --global_segment_size=0 --segments=... --local_buffer_size=2147483648 --warmup_keys=45 --statis_interval=5 --duration=60 --verify=false --key_include_value_size=true`；b 加 `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648`。12 轮全部 failed=0、门禁命中、journal/dmesg 干净。
+
+| 组 | Avg µs | P50 | P90 | P99 | P99.9 | P99.99 | 吞吐 MiB/s | 3轮 queries | wrap/60s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| a 顺序 | 343.09 | 247.81 | 671.74 | 884.74 | 999.42 | 1327.10 | 11674.80 | 526,010 | ~17 |
+| a 随机 | 335.66 | 237.57 | 655.36 | 876.54 | 983.04 | 1294.34 | 12035.12 | 542,288 | ~18 |
+| b 顺序 | 700.63 | 770.05 | 1024.00 | 1245.18 | 1425.41 | 1703.93 | 5838.80 | 262,928 | ~8.8 |
+| b 随机 | 764.67 | 770.05 | 1015.81 | 1245.18 | 1425.41 | 1835.01 | 5229.91 | 235,660 | ~7.9 |
+
+（逐轮：a seq Avg 360.20/320.71/348.37，a rand 341.17/374.60/291.20；b seq 559.61/785.02/757.25（r1 异常快），b rand 755.00/784.33/754.67）
+
+对照 GDR/GDS（4MB 1/1，4090D）：a 278.07µs → 我们 1.21~1.23×；b 383.90µs → 我们 1.83~1.99×；**a 比 b 时延低 51%（顺序：343.09 vs 700.63）/ 56%（随机：335.66 vs 764.67）；吞吐 2.0~2.3×**。
+节点处置（用户独占口径）：node3 停掉非本任务 `nvmf_tgt`(930408)、`/home/Mooncake/.../mooncake_master`(841354)；etcd(841256) 未动。
+
+下一步 #187：a 继续优化（workers=1、256K slice、扩 cpuset、网卡回合并/echo RTT），b 复核 r1 异常与切片对照。
