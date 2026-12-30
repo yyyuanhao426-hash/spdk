@@ -1,0 +1,114 @@
+From dcc3bfd20483d08a71fb36e48220de23b808be96 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Wed, 30 Dec 2026 15:06:28 +0800
+Subject: [PATCH] fix(npu): ensure per-thread ACL context for staging copies in
+ UB worker threads (ub_transport copyDeviceToHost/HostToDevice; add
+ ub_gpu_hbm_device_id)
+
+---
+ .../include/ub_allocator.h                    |  4 ++
+ .../kunpeng_transport/ub_allocator.cpp        | 12 ++++++
+ .../kunpeng_transport/ub_transport.cpp        | 41 +++++++++++++++++++
+ 3 files changed, 57 insertions(+)
+
+diff --git a/mooncake-transfer-engine/include/ub_allocator.h b/mooncake-transfer-engine/include/ub_allocator.h
+index 380775e..53a002f 100644
+--- a/mooncake-transfer-engine/include/ub_allocator.h
++++ b/mooncake-transfer-engine/include/ub_allocator.h
+@@ -23,6 +23,10 @@ void ub_free_gpu_hbm(void* ptr);
+ // Query whether the pointer was allocated by ub_allocate_gpu_hbm.
+ bool ub_is_gpu_hbm(void* ptr);
+ 
++// Return the device id recorded at allocation for a GPU HBM pointer, or -1
++// if the pointer is unknown.
++int ub_gpu_hbm_device_id(void* ptr);
++
+ bool ub_is_store_memory(void* addr, size_t length);
+ 
+ }  // namespace mooncake
+\ No newline at end of file
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
+index 9b08cbe..3056ca9 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp
+@@ -272,6 +272,18 @@ bool ub_is_gpu_hbm(void* ptr) {
+ #endif
+ }
+ 
++int ub_gpu_hbm_device_id(void* ptr) {
++#if defined(USE_CUDA) || defined(USE_ASCEND)
++    if (!ptr) return -1;
++    std::lock_guard<std::mutex> gdr_lock(g_ub_gpu_hbm_mutex);
++    auto it = g_ub_gpu_hbm_devices.find(ptr);
++    return it == g_ub_gpu_hbm_devices.end() ? -1 : it->second;
++#else
++    (void)ptr;
++    return -1;
++#endif
++}
++
+ bool ub_is_store_memory(void* addr, size_t length) {
+     if (!addr || length == 0) return false;
+     auto addr_start = reinterpret_cast<uintptr_t>(addr);
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+index 2bfaa5d..0c5663b 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+@@ -224,9 +224,49 @@ int UbTransport::unregisterLogicalDeviceRegion(void* addr) {
+     return ERR_ADDRESS_NOT_REGISTERED;
+ }
+ 
++#if defined(USE_ASCEND)
++// ACL contexts are per-thread. Staging copies run in UB worker threads that
++// never called aclrtSetDevice; bind the NPU device (and create a context if
++// needed) on first use in each thread, otherwise aclrtMemcpy fails with
++// 107002 (ACL_ERROR_RT_CONTEXT_NULL).
++static void EnsureAclCopyThreadContext(const void* device_ptr) {
++    static thread_local int bound_device = -2;
++    if (bound_device >= 0) return;
++    int32_t cur = -1;
++    if (aclrtGetDevice(&cur) == ACL_SUCCESS && cur >= 0) {
++        bound_device = cur;
++        return;
++    }
++    int dev = ub_gpu_hbm_device_id(const_cast<void*>(device_ptr));
++    if (dev < 0) dev = 0;
++    const aclError dev_err = aclrtSetDevice(dev);
++    if (dev_err != ACL_SUCCESS) {
++        LOG(ERROR) << "UbTransport: aclrtSetDevice(" << dev
++                   << ") failed in copy thread: aclError "
++                   << static_cast<int>(dev_err);
++        return;
++    }
++    aclrtContext ctx = nullptr;
++    if (aclrtGetCurrentContext(&ctx) != ACL_SUCCESS || ctx == nullptr) {
++        aclrtContext created = nullptr;
++        const aclError ctx_err = aclrtCreateContext(&created, dev);
++        if (ctx_err == ACL_SUCCESS && created != nullptr) {
++            (void)aclrtSetCurrentContext(created);
++        } else {
++            LOG(ERROR) << "UbTransport: aclrtCreateContext(" << dev
++                       << ") failed in copy thread: aclError "
++                       << static_cast<int>(ctx_err);
++            return;
++        }
++    }
++    bound_device = dev;
++}
++#endif
++
+ bool UbTransport::copyDeviceToHost(void* dst, const void* src,
+                                    size_t size) const {
+ #if defined(USE_ASCEND)
++    EnsureAclCopyThreadContext(src);
+     return aclrtMemcpy(dst, size, src, size, ACL_MEMCPY_DEVICE_TO_HOST) ==
+            ACL_SUCCESS;
+ #elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+@@ -244,6 +284,7 @@ bool UbTransport::copyDeviceToHost(void* dst, const void* src,
+ bool UbTransport::copyHostToDevice(void* dst, const void* src,
+                                    size_t size) const {
+ #if defined(USE_ASCEND)
++    EnsureAclCopyThreadContext(dst);
+     return aclrtMemcpy(dst, size, src, size, ACL_MEMCPY_HOST_TO_DEVICE) ==
+            ACL_SUCCESS;
+ #elif defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \

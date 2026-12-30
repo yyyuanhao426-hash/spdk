@@ -13721,3 +13721,52 @@ EOF
 - 若 R2 明显降低 read_us、R3 明显降低 query_us → 分别证实“唤醒开销”和“Query RPC 开销”假设。
 
 **C. 收尾**：停 echo/master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p180_*`）；注明「批次 P3-59 完毕」，带回 A + B 全部材料。
+
+### 指令 2026-12-30 #181：批次 P3-60（优先打通 NPU b 场景：DRAM 数据源 + staging 中转；应用补丁 0008 修 staging 拷贝线程 ACL context）
+
+**决策（用户 2026-12-30）**：
+- 优先打通 **b 场景**（远端 memory/DRAM 源 + 中转 `--gpu_mode=npu-staging`/`staging`，远端数据先读入 node5 host staging buffer 再 aclrtMemcpy 到 HBM）；
+- **#180（P3-59）暂缓**：其 A 段节点基线（CPU/governor/ping/RTT）以后调 a 时再做；本批不用做 #180。
+- 后续 a/b 正式与调优数据量：**≥10,000 keys（40GiB）**（800 keys 仅作冒烟）；本批 b 冒烟可先用 200 keys，验证通过后下一批统一 10k keys 做 a/b 正式对照。
+
+**A. 应用补丁 0008 + 重编 bench（node5）**
+- 补丁：`doc/agents/patches/mooncake-npu/0008-fix-npu-ensure-per-thread-ACL-context-for-staging-co.patch`（4962 B，md5 `cd2c04dfb07498e58b04f8fdc421f329`，基于 `bffc2a3`（0007 之后），改 3 文件 +57：`include/ub_allocator.h` 新增 `ub_gpu_hbm_device_id`；`ub_allocator.cpp` 实现（返回分配时记录的 device id，查不到 -1）；`ub_transport.cpp` 新增 `EnsureAclCopyThreadContext(const void*)`（thread_local：无 device/context 时 `aclrtSetDevice` + `aclrtCreateContext`/`aclrtSetCurrentContext`），在 `copyDeviceToHost`/`copyHostToDevice` 的 `aclrtMemcpy` 前调用）。
+- 流程照旧：md5 校验 → 传 node5 → `cd /root/mooncake-npu && patch -p1 < 0008-*.patch`（3 文件，无 .rej/.orig）→
+```bash
+export PATH=/root/nds_work/tools/cmake-3.27.9/bin:/root/nds_work/tools/ninja-1.12.1:$PATH
+source /etc/profile.d/ascend_cann.sh
+export LD_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64:/root/nds_work/mooncake_deps/usr/local/lib:$LD_LIBRARY_PATH
+cd /root/mooncake-npu
+cmake --build build --target stress_cluster_bench -j$(nproc) 2>&1 | tee /tmp/p181_build.log; echo BUILD_RC=$?
+md5sum build/mooncake-store/benchmarks/stress_cluster_bench
+```
+
+**B. b 场景冒烟（4MB 1/1，200 keys，10s，verify=true）**
+- node3：部署 `/tmp/mc_run`、起 master（同 #178 A）；预填 200 keys / 段 2GiB：
+```bash
+MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
+  --scenario=segment_write --role=writer --local_hostname=141.61.84.149 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 \
+  --num_keys=200 --global_segment_size=2147483648 --replica_num=1 --verify=true --wait_seconds=1800
+```
+  判据：200 succeeded、errors=0。
+- node5 reader（基础 env 同 #173 D3 + GDR 口径 env；`--gpu_mode=npu-staging`）：
+```bash
+export MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 \
+       MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304
+./build/mooncake-store/benchmarks/stress_cluster_bench \
+  --scenario=segment_read --role=reader --local_hostname=141.61.85.186 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --gpu_mode=npu-staging --gpu_device=0 \
+  --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=200 \
+  --warmup_keys=45 --statis_interval=1 --duration=10 --local_buffer_size=2147483648 \
+  --verify=true --shuffle_seed=0 2>&1 | tee /tmp/p181_b_verify.log
+```
+- 判据（带回命中行）：`Set MC_UB_GPU_MODE=staging` / `UbTransport GPU mode: staging`；出现 staging 注册行（如 `registered logical device region`/`registerLogicalDeviceRegion`）；无 `Failed to urma_post_jetty_send_wr`；无 `aclError`（尤其 107002）/`H2D staging copy failed`；`Segment verification: errors=0`、`failed: 0`；`direction=read ... status=posted`（说明走 staging lease）。
+- 若失败：带回完整日志相关行（含首条 ERROR 前后 30 行）、node5 journal `grep -E "UDMA|ubcore|uburma|tp_type"` 窗口行、`dmesg` 末 40 行；不要改源码/试错。
+
+**C. b 冒烟数据（B 通过后，verify=false，10s，顺序）**
+同命令改 `--verify=false --statis_interval=1`，日志 `/tmp/p181_b_seq.log`；带回 FINAL SUMMARY 原文（Avg/P50/P90/P99/P99.9/P99.99、throughput、failed）。可再跑一次 `--gpu_mode=staging`（不写 npu 别名）确认归一化一致（可选）。
+
+**D. 收尾**：停 master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p181_*` 证据）；注明「批次 P3-60 完毕」；若 B/C 通过写「NPU b 场景冒烟通过（staging 中转）」。带回 A/B/C 全部材料。
