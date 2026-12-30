@@ -13941,3 +13941,10 @@ cat /sys/class/net/$IFACE/queues/rx-0/rps_cpus 2>/dev/null
 - 对比 C1 vs C2：pin 后 b 的 wait/read/Avg 降幅；对照 GDR 文档（pin 使 copy 414→336µs）。
 
 **D. 收尾**：停 master/writer/reader（node3 用路径前缀 pkill，勿伤 `/home/Mooncake/...` 他人进程）、清 `/tmp/mc_run`（保留 `/tmp/p185_*`）；注明「批次 P3-64 完毕」，带回 A/B/C 全部材料与 `BEST_CPUSET`。
+
+### 用户口径（2026-12-31）：node3 与 node5 为独占节点（“佛挡杀佛”）
+
+- **node3（141.61.84.149）与 node5（141.61.85.186）均由本项目独占**；此前“node3 是他人机器、只读/不碰他人进程”的限制取消。
+- 任何干扰测试的进程（包括 node3 上 `/home/Mooncake/outputs/bin/mooncake_master --rpc_port=17701` 等）可先记录 PID/命令行，再按 PID 停止/杀掉；不需要刻意避开；仍建议记录被停进程信息。
+- 需要为准入/性能排除的系统因素（CPU 频率/governor、IRQ 亲和、irqbalance、网卡参数等）可调整，但：改动前记录原值，能回退的保留回退方法；不卸载/重装基础驱动模块（udma/uburma/ubcore 等），不重启机器（除非用户另行批准）。
+- 清理时优先按完整路径/精确 PID，避免误杀本批自己进程或系统服务；node3 上他人的 qemu/vfio 若占盘/内存也按“独占”处理，先记录再停。
