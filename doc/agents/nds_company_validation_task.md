@@ -13402,3 +13402,53 @@ cmake --build build --target stress_cluster_bench -j$(nproc) 2>&1 | tee /tmp/p35
 - **D2 可选对照（仅当 D 仍失败且未定位到库侧报错时做）**：同一命令加 `MC_URMA_TRANS_MODE=RC` 再跑一次 reader（不重编），带回新的 `Failed to urma_post_jetty_send_wr rc=...` 行与是否绑定成功（日志中 `Bind jetty success`）。
 
 **E. 收尾**：清理 node3/node5 进程与临时目录（保留 /tmp/p356_a_smoke4.log、/tmp/p356_build4.log 证据）；带回 A/B/C/D 全部材料，注明「批次 P3-56 取证完毕」。
+
+### 指令 2026-12-30 #174：批次 P3-56 续-3（定位 rc=22：URMA 日志走 syslog，取 node5/node3 syslog + 对照 lib/头结构定义）
+
+**背景**：#173 已拿到 rc=22（URMA_EINVAL）与 WR 现场：`jetty_trans_mode=1(RM)`、`opcode=0x10(READ)`、`flag=0x20(complete_enable)`、`src/dst num_sge=1`、`len=65536`、`tjetty_id=8026/8027`、`tjetty_trans_mode=1`、`tjetty_tpn=8388615`、`wr_count=64`；`bad_wr=&wr_list[0]`；SGE 已零初始化；stderr 无任何 UMDK 库日志。RC 对照 `urma_import_jetty` 直接失败（status[-1]，35ms）。探针在同 liburma/设备/RM/4KB host 下正常。
+**关键线索（dev 判读）**：UMDK 库的默认日志函数是 `syslog(level, ...)`（`urma_log.c: urma_default_log_func`），**不写 stderr**——所以之前日志里看不到库侧报错。库的具体拒绝原因（core `URMA_LOG_ERR("Invalid parameter...")` 或 provider 的报错）应在节点 syslog 里。本指令只读取证，不再改代码。
+
+**A. 取节点 syslog（node5 和 node3 都做，只读）**
+```bash
+# 1) 先看有哪些日志设施
+ls -l /var/log/messages* /var/log/syslog* 2>/dev/null
+systemctl is-active rsyslog systemd-journald 2>/dev/null
+# 2) 时间窗口覆盖 #172 的 11:30 与 #173 的 11:56/11:57（2026-12-30，CST）
+journalctl --since "2026-12-30 11:20:00" --until "2026-12-30 12:10:00" 2>/dev/null | grep -iE "urma|udma|jetty|sge|uburma|bondp|Invalid param" | tail -300
+# 3) 若 journalctl 无输出或没有 journal，直接读文本日志（两种都试）：
+grep -iE "URMA|UDMA|jetty|sge|Invalid param" /var/log/messages /var/log/messages-* /var/log/syslog 2>/dev/null | tail -300
+# 4) 内核侧窗口日志（之前只看过 WARN/Oops，这次看全部 uburma/udma/ubcore）：
+dmesg -T 2>/dev/null | grep -iE "uburma|ubcore|udma|jetty|tpn|seg" | tail -120
+```
+带回 A2/A3 的原文（若为空明确写「syslog 无匹配」并贴出 `ls -l /var/log/messages*` 与 `systemctl is-active` 结果）。
+
+**B. 时间窗口后仍无日志时：现场捕获一次（只做一次，短跑）**
+```bash
+# 1) 开启实时捕获（二选一，按 A 里实际存在的设施）
+#    journal 有： (journalctl -f -o short-precise > /tmp/p174_syslog.txt 2>&1 &)
+#    仅文件日志： (tail -F /var/log/messages > /tmp/p174_syslog.txt 2>&1 &)
+# 2) 若 liburma 支持 URMA_LOG_LEVEL，则加 URMA_LOG_LEVEL=debug；先确认 env 名：
+strings /usr/lib64/liburma.so.0 | grep -E "^URMA_LOG|LOG_LEVEL|LOG_FILE|LOG_SEPARATOR" | head -20
+# 3) 按 #173 D3 流程：node3 起 master(8080/50051)+预填(200 keys, MC_STORE_MEMCPY=1)，node5 跑 reader 3~5s（--duration=3），
+#    环境同 #173 D3（含 LD_PRELOAD=libascend_hal.so、MC_EID_INDEX=6）
+# 4) 停 reader 后汇总：
+grep -iE "urma|udma|jetty|sge|Invalid param" /tmp/p174_syslog.txt | head -200
+# 5) 结束后清理 node3/node5 进程与 /tmp/mc_run
+```
+
+**C. 库与结构体对照（只读，理解 rc=22 的校验点）**
+```bash
+# 1) 运行期会加载哪些 urma 库（provider 可能在别的 .so 里）
+ls -l /usr/lib64/liburma* /usr/lib64/*urma* 2>/dev/null
+for f in /usr/lib64/liburma*.so*; do echo "== $f"; strings "$f" | grep -icE "JETTY post|overflow|sge num|Invalid parameter"; done
+# 2) liburma.so.0 的导出符号（确认核心+provider 是否同库）
+nm -D /usr/lib64/liburma.so.0 | grep -E "urma_post_jetty_send_wr|udma_u_post|bondp_post|post_jetty" | head -20
+# 3) node5 头文件里关键结构体原文（带回，用于对比我们本地 umdk 源码头布局）：
+H=/usr/include/ub/umdk/urma/urma_types.h
+for pat in "urma_sge" "urma_sg " "urma_rw_wr" "urma_jfs_wr " "urma_jfs_wr_flag" "urma_jfs_cfg" "urma_jetty_cfg" "urma_target_jetty" "urma_seg_cfg"; do
+  echo "===== $pat"; awk -v p="$pat" 'index($0,"typedef")>0{f=1} f{print} f&&/;/{f=0}' "$H" | grep -n -A40 -m1 "$pat" | head -60
+done
+# 或者更简单：把 run/p356_node5_usrinclude_urma_types.h 作为回执附件上传。
+```
+
+**D. 收尾**：无残留进程/临时目录；注明「批次 P3-56 续-3 取证完毕」，带回 A/B/C 材料。
