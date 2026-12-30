@@ -328,3 +328,19 @@
 - **绑核（taskset 0-3）收益显著**：read_us 264.9→140.3（wait 241→124），Avg 592→469µs、吞吐 +26%；workers=1 在绑核基础上再改善尾部（P99.9 1425→1065、P99.99 2884→1491），Avg 基本持平（467.65）。
 - **master 绑 node3 单核更差**（Avg 511、尾部长），弃用。
 - **跨机 query 376µs 不是重连**：10s 15,801 次 query，node5 `TcpActiveOpens` 仅 +10、TIME_WAIT +5（连接复用）；node3 侧无 node5 残留 ESTAB。query_us 仍 340~385µs（GDR 跨机 ~100µs），疑与 node5↔node3 RTT 抖动（TCP echo p99 659µs）/唤醒有关，且 node5 仅 NUMA0/2 有内存（绑核 0-3 属 NUMA0，NIC/NPU 的 NUMA 归属未确认）→ 下一批 #184 查 query_us 分布 + 按 NIC 所在 NUMA 绑核对照。
+
+### 7.11 GDR/GDS 对端最新基准（2026-12 当前阶段 NOF-268/269，用户转来的资料摘要）
+
+资料：`GDR_GDS_项目交接_给NDR_NDS.md`（§3 方法 / §4 结果全表 / §5 踩坑）、`taskbooks/NOF-268.md`（a/c 9 档）、`NOF-269.md`（b/d staging）、`HANDOVER.md` 尾部（NOF-268/269 回执）。**这些文件当前不在本机工作区**（用户仅转来结果速览）。
+
+GDR 4090D、1/1、avg（µs），S/R：
+
+| size | a GDR+mem | c GDS+NoF | b staging+mem | d staging+NoF |
+|---|---:|---:|---:|---:|
+| 4MB | **278.07 / 279.64** | 352.86 / 524.75 | **383.90 / 382.99** | 442.73 / 669.27 |
+| 8MB | 436.80 / 440.40 | 562.61 / 702.29 | 633.05 / 637.28 | 775.52 / 964.01 |
+
+对照我们的现状（4MB 1/1，10k keys，10s，顺序）：
+- a：绑核后 468.74µs（GDR 278.07 → 仍慢 1.69×；GDR 4MB a 是跨机 master 口径的当前阶段数，比旧 421.8µs 更低，说明 GDR 当前阶段还有新优化/配置）；
+- b：2491µs（GDR 383.90 → 慢 6.5×，主因 staging H2D `aclrtMemcpy` 占 wait ~1.8ms）；
+- c/d 我们尚未实现（NoF NPU 直读/中转）。
