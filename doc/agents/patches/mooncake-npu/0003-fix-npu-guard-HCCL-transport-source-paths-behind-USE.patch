@@ -1,0 +1,90 @@
+From 6a32439bd04e2f4566d7f6fd471193dcdb8b6081 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Wed, 30 Dec 2026 10:57:31 +0800
+Subject: [PATCH] fix(npu): guard HCCL transport source paths behind
+ USE_ASCEND_HCCL (multi_transport, transfer_engine_impl)
+
+---
+ mooncake-common/common.cmake                          | 3 +++
+ mooncake-transfer-engine/src/multi_transport.cpp      | 5 +++--
+ mooncake-transfer-engine/src/transfer_engine_impl.cpp | 9 +++++----
+ 3 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/mooncake-common/common.cmake b/mooncake-common/common.cmake
+index d9b7887..5619290 100644
+--- a/mooncake-common/common.cmake
++++ b/mooncake-common/common.cmake
+@@ -482,6 +482,9 @@ if(USE_ASCEND)
+   set(ASCEND_DEVLIB_DIR "${ASCEND_TOOLKIT_ROOT}/devlib")
+   link_directories(${ASCEND_DEVLIB_DIR})
+   add_compile_definitions(USE_ASCEND)
++  if(USE_ASCEND_HCCL)
++    add_compile_definitions(USE_ASCEND_HCCL)
++  endif()
+ endif()
+ 
+ if(USE_ASCEND_DIRECT)
+diff --git a/mooncake-transfer-engine/src/multi_transport.cpp b/mooncake-transfer-engine/src/multi_transport.cpp
+index 2c8d539..933487f 100644
+--- a/mooncake-transfer-engine/src/multi_transport.cpp
++++ b/mooncake-transfer-engine/src/multi_transport.cpp
+@@ -37,7 +37,8 @@
+ #ifdef USE_ASCEND_DIRECT
+ #include "transport/ascend_transport/ascend_direct_transport/ascend_direct_transport.h"
+ #endif
+-#if defined(USE_ASCEND) && !defined(USE_ASCEND_DIRECT)
++#if defined(USE_ASCEND) && defined(USE_ASCEND_HCCL) && \
++    !defined(USE_ASCEND_DIRECT)
+ #include "transport/ascend_transport/hccl_transport/hccl_transport.h"
+ #endif
+ #ifdef USE_ASCEND_HETEROGENEOUS
+@@ -358,7 +359,7 @@ Transport* MultiTransport::installTransport(const std::string& proto,
+         transport = new AscendDirectTransport();
+     }
+ #endif
+-#ifdef USE_ASCEND
++#if defined(USE_ASCEND) && defined(USE_ASCEND_HCCL)
+     else if (std::string(proto) == "ascend") {
+         transport = new HcclTransport();
+     }
+diff --git a/mooncake-transfer-engine/src/transfer_engine_impl.cpp b/mooncake-transfer-engine/src/transfer_engine_impl.cpp
+index f133bc2..95d841c 100644
+--- a/mooncake-transfer-engine/src/transfer_engine_impl.cpp
++++ b/mooncake-transfer-engine/src/transfer_engine_impl.cpp
+@@ -97,7 +97,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
+     }
+ #endif
+ 
+-#ifdef USE_ASCEND
++#if defined(USE_ASCEND) && defined(USE_ASCEND_HCCL)
+     // The only difference in initializing the Ascend Transport is that the
+     // `local_server_name` must include the physical NPU card ID. The format
+     // changes from `ip:port` to `ip:port:npu_x`, e.g., `"0.0.0.0:12345:npu_2"`.
+@@ -143,7 +143,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
+                 LOG(ERROR) << "P2P: No valid port found for local TCP service.";
+                 return -1;
+             }
+-#if defined(USE_ASCEND)
++#if defined(USE_ASCEND) && defined(USE_ASCEND_HCCL)
+             // The current version of Ascend Transport does not support IPv6,
+             // but it will be added in a future release.
+             local_server_name_ =
+@@ -190,7 +190,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
+               << "";
+ 
+     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
+-#ifdef USE_ASCEND
++#if defined(USE_ASCEND) && defined(USE_ASCEND_HCCL)
+     std::string mutable_server_name =
+         local_server_name_ + ":npu_" + std::to_string(devicePhyId);
+     multi_transports_ =
+@@ -223,7 +223,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
+ #endif
+     }
+ 
+-#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
++#if defined(USE_ASCEND_DIRECT) || \
++    (defined(USE_ASCEND) && defined(USE_ASCEND_HCCL))
+     Transport* ascend_transport =
+         multi_transports_->installTransport("ascend", local_topology_);
+     if (!ascend_transport) {

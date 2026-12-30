@@ -13249,3 +13249,31 @@ cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release \
 - 要求：cmake 日志出现 `Using local UMDK headers: .../ccdkcompat/...`、`URMA headers expose urma_seg_cfg_t::is_gpu_seg; gdr-peermem enabled`、`SpDiag: Layer 0 SPDIAG_DISABLE headers`、`ub transport is enabled`；没有出现任何 FetchContent 下载/域名解析错误。若仍有依赖找不到（例如 cmake config 里写死 `/usr/lib64` 路径、缺 Python.h、缺 libgflags 传递依赖等），把**完整报错原文**带回；可尝试把对应 config dir 通过 `-D<X>_DIR=` 指到 `/root/nds_work/mooncake_deps/...`；不要改系统目录、不要装系统包。
 - 编译：`cmake --build build --target stress_cluster_bench mooncake_master -j$(nproc)`（目标产物路径 `build/mooncake-store/benchmarks/stress_cluster_bench`、`build/mooncake-store/src/mooncake_master`（记录实际路径/md5/ldd））。失败则原文带回编译报错（前 100 行与最后 60 行），不要改源码。
 - 编译通过后，按原 P3-56 C 段跑 a 场景冒烟（node3 master+memory provider；node5 reader `--gpu_mode=npu-peermem --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 --warmup_keys=45 --verify=true`，`MC_EID_INDEX=6`，`LD_LIBRARY_PATH` 包含 deps 与 UMDK lib）。运行期若 node3 也需 Mooncake 二进制，可把 node5 构建产物中 master/reader 所需二进制拷到 node3（记录 ldd 所需共享库，必要时一并带 deps 的 lib64）；**任何一步失败：原文带回，不反复试错。**
+
+### #171 补充 2（2026-12-30）：补丁 0003（修复 `USE_ASCEND_HCCL=OFF` 时源码仍走 HCCL 导致 `multi_transport.cpp` 编译失败）
+
+**根因确认**：0002 的 `USE_ASCEND_HCCL=OFF` 只裁剪了 CMake 层的构建与链接，源码中 `USE_ASCEND` 宏仍然被 `add_compile_definitions(USE_ASCEND)` 定义，
+`multi_transport.cpp`（include `hccl_transport.h`、`new HcclTransport()`）与 `transfer_engine_impl.cpp`（`:npu_` server name、`installTransport("ascend")`
+等）没有区分 `USE_ASCEND_HCCL`，于是仍去编 HCCL 头 → `hccl_transport_mem_c.h` 引用 CANN 未公开的 `adapter_hccp_common.h` 等 18 个内部头而失败。
+其余 123 个目标已编译通过，修复后增量编译只需补该 2 个文件并链接。
+
+**补丁**：`doc/agents/patches/mooncake-npu/0003-fix-npu-guard-HCCL-transport-source-paths-behind-USE.patch`
+（3885 B，md5 `b12636cf3074097f18d055ddf63f87a9`，基于 `fc6dcff`，改 3 文件 +11/-6）：
+- `mooncake-common/common.cmake`：`if(USE_ASCEND)` 内 `if(USE_ASCEND_HCCL) add_compile_definitions(USE_ASCEND_HCCL) endif()`；
+- `mooncake-transfer-engine/src/multi_transport.cpp`：两处 `USE_ASCEND` 改为 `defined(USE_ASCEND) && defined(USE_ASCEND_HCCL)`（include `hccl_transport.h`、`new HcclTransport()`）；
+- `mooncake-transfer-engine/src/transfer_engine_impl.cpp`：L100/L146/L193 的 HCCL 专属逻辑（`parseHostNameWithPortAscend`、IPv6 处理、`:npu_` server name）加 `USE_ASCEND_HCCL` 条件；
+  L226 `installTransport("ascend")` 改为 `#if defined(USE_ASCEND_DIRECT) || (defined(USE_ASCEND) && defined(USE_ASCEND_HCCL))`，否则落入 `#else` 分支经 `USE_UB` 安装 `ub` transport（即本批要用的路径）。
+
+**node5 操作**（在已应用 0001+0002 的 `/root/mooncake-npu` 上）：
+```bash
+cd /root/mooncake-npu
+patch -p1 < 0003-*.patch          # 预期 3 文件：common.cmake / multi_transport.cpp / transfer_engine_impl.cpp，无 .rej/.orig
+# 增量重编（common.cmake 变更会自动触发 cmake 重新 configure；若重配时沿用上次全部参数即可，
+# 记得保留你上次加在 CMAKE_CXX_FLAGS/C_FLAGS 里的 -I.../mooncake_deps/usr/local/include/ylt/thirdparty 与 -I.../ylt/standalone）
+export PATH=/root/nds_work/tools/cmake-3.27.9/bin:/root/nds_work/tools/ninja-1.12.1:$PATH
+source /etc/profile.d/ascend_cann.sh
+cmake --build build --target stress_cluster_bench mooncake_master -j$(nproc)
+```
+- 预期 `multi_transport.cpp.o` 通过，`transfer_engine` 与 `stress_cluster_bench`/`mooncake_master` 链接成功；确认 `ldd` 中无 `libhccl.so`/`libmpi.so`、有 `libascendcl.so` 与 `liburma.so`，`--help` 含 `--gpu_mode` 与 `npu-peermem`。
+- 若仍有编译/链接错误：带回原文（FAILED 列表 + 前 120 行 + 末 60 行），不要改源码。
+- 编译通过后按原 P3-56 C 段继续 a 场景冒烟（node3 master+memory provider；node5 reader `--gpu_mode=npu-peermem --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 --warmup_keys=45 --verify=true`，`MC_EID_INDEX=6`，`LD_LIBRARY_PATH` 含 deps + UMDK lib），带回完整输出与 dmesg 判据；随后 D 段清理并注明「批次 P3-56 完毕」。
