@@ -13250,7 +13250,9 @@ cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release \
 - 编译：`cmake --build build --target stress_cluster_bench mooncake_master -j$(nproc)`（目标产物路径 `build/mooncake-store/benchmarks/stress_cluster_bench`、`build/mooncake-store/src/mooncake_master`（记录实际路径/md5/ldd））。失败则原文带回编译报错（前 100 行与最后 60 行），不要改源码。
 - 编译通过后，按原 P3-56 C 段跑 a 场景冒烟（node3 master+memory provider；node5 reader `--gpu_mode=npu-peermem --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 --warmup_keys=45 --verify=true`，`MC_EID_INDEX=6`，`LD_LIBRARY_PATH` 包含 deps 与 UMDK lib）。运行期若 node3 也需 Mooncake 二进制，可把 node5 构建产物中 master/reader 所需二进制拷到 node3（记录 ldd 所需共享库，必要时一并带 deps 的 lib64）；**任何一步失败：原文带回，不反复试错。**
 
-### #171 补充 2（2026-12-30）：补丁 0003（修复 `USE_ASCEND_HCCL=OFF` 时源码仍走 HCCL 导致 `multi_transport.cpp` 编译失败）
+### 指令 2026-12-30 #172：批次 P3-56 续（应用补丁 0003 → 增量重编 Mooncake → a 场景冒烟 → 收尾）
+
+**前置**：指令 #171 及其补充 1 已完成 A 段与 B 段 configure：node5 依赖在 `/root/nds_work/mooncake_deps`，cmake 3.27.9 / ninja 1.12.1 在 `/root/nds_work/tools/`，`/root/mooncake-npu` 已应用 0001+0002，124 个编译目标中 123 个已通过，仅 `multi_transport.cpp` 因 HCCL 源码 guard 缺失失败。本指令（即 #171 补充 2 的正式指令编号）完成剩下的 B 段尾 + C 段 a 场景冒烟 + D 段收尾。
 
 **根因确认**：0002 的 `USE_ASCEND_HCCL=OFF` 只裁剪了 CMake 层的构建与链接，源码中 `USE_ASCEND` 宏仍然被 `add_compile_definitions(USE_ASCEND)` 定义，
 `multi_transport.cpp`（include `hccl_transport.h`、`new HcclTransport()`）与 `transfer_engine_impl.cpp`（`:npu_` server name、`installTransport("ascend")`
@@ -13264,16 +13266,73 @@ cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release \
 - `mooncake-transfer-engine/src/transfer_engine_impl.cpp`：L100/L146/L193 的 HCCL 专属逻辑（`parseHostNameWithPortAscend`、IPv6 处理、`:npu_` server name）加 `USE_ASCEND_HCCL` 条件；
   L226 `installTransport("ascend")` 改为 `#if defined(USE_ASCEND_DIRECT) || (defined(USE_ASCEND) && defined(USE_ASCEND_HCCL))`，否则落入 `#else` 分支经 `USE_UB` 安装 `ub` transport（即本批要用的路径）。
 
-**node5 操作**（在已应用 0001+0002 的 `/root/mooncake-npu` 上）：
+**第 0 步：拉取与取补丁**
+- 把 `spdk-urma` 拉取到 `856226f92`（分支 `nds_v2`），确认 `doc/agents/patches/mooncake-npu/0003-fix-npu-guard-HCCL-transport-source-paths-behind-USE.patch` 存在（3885 B，md5 `b12636cf3074097f18d055ddf63f87a9`）。
+
+**第 1 步：node5 应用补丁**（在已应用 0001+0002 的 `/root/mooncake-npu` 上）
+- 把 `0003` 补丁按既有方式传到 node5（去后缀传 → 恢复后缀 → 校验 md5 一致），然后：
 ```bash
 cd /root/mooncake-npu
-patch -p1 < 0003-*.patch          # 预期 3 文件：common.cmake / multi_transport.cpp / transfer_engine_impl.cpp，无 .rej/.orig
-# 增量重编（common.cmake 变更会自动触发 cmake 重新 configure；若重配时沿用上次全部参数即可，
-# 记得保留你上次加在 CMAKE_CXX_FLAGS/C_FLAGS 里的 -I.../mooncake_deps/usr/local/include/ylt/thirdparty 与 -I.../ylt/standalone）
+patch -p1 < 0003-fix-npu-guard-HCCL-transport-source-paths-behind-USE.patch
+# 预期 3 文件：mooncake-common/common.cmake、mooncake-transfer-engine/src/multi_transport.cpp、
+# mooncake-transfer-engine/src/transfer_engine_impl.cpp；不得出现 .rej/.orig
+```
+
+**第 2 步：增量重编**（node5）
+```bash
 export PATH=/root/nds_work/tools/cmake-3.27.9/bin:/root/nds_work/tools/ninja-1.12.1:$PATH
 source /etc/profile.d/ascend_cann.sh
-cmake --build build --target stress_cluster_bench mooncake_master -j$(nproc)
+export LD_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64:/root/nds_work/mooncake_deps/usr/local/lib:$LD_LIBRARY_PATH
+cd /root/mooncake-npu
+cmake --build build --target stress_cluster_bench mooncake_master -j$(nproc) 2>&1 | tee /tmp/p356_build3.log
+echo BUILD_RC=$?
 ```
-- 预期 `multi_transport.cpp.o` 通过，`transfer_engine` 与 `stress_cluster_bench`/`mooncake_master` 链接成功；确认 `ldd` 中无 `libhccl.so`/`libmpi.so`、有 `libascendcl.so` 与 `liburma.so`，`--help` 含 `--gpu_mode` 与 `npu-peermem`。
-- 若仍有编译/链接错误：带回原文（FAILED 列表 + 前 120 行 + 末 60 行），不要改源码。
-- 编译通过后按原 P3-56 C 段继续 a 场景冒烟（node3 master+memory provider；node5 reader `--gpu_mode=npu-peermem --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 --warmup_keys=45 --verify=true`，`MC_EID_INDEX=6`，`LD_LIBRARY_PATH` 含 deps + UMDK lib），带回完整输出与 dmesg 判据；随后 D 段清理并注明「批次 P3-56 完毕」。
+- 说明：`common.cmake` 变更会使 ninja 自动重跑上次缓存的 configure（CMakeCache 里已含上次全部参数与 ylt 头路径）；若自动重配报错或需手动重配，完整重配命令如下（即补充 1 的参数 + 上次实测追加的 ylt 两个 `-I`，ylt 路径按实际存在目录核对）：
+```bash
+cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_UB=ON -DUSE_ASCEND=ON -DUSE_ASCEND_HCCL=OFF -DUSE_CUDA=OFF \
+  -DUSE_NOF=OFF -DUSE_NOF_URMA=OFF -DUSE_NOF_GPU_DIRECT=OFF \
+  -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DWITH_STORE_RUST=OFF -DWITH_STORE_GO=OFF -DWITH_RUST_EXAMPLE=OFF \
+  -DUMDK_ROOT=/root/nds_work/ccdkcompat \
+  -DMOONCAKE_SPDIAG_SOURCE_DIR=/root/mooncake-npu/spdiag \
+  -DCMAKE_PREFIX_PATH="/root/nds_work/mooncake_deps/usr;/root/nds_work/mooncake_deps/usr/local" \
+  -DCMAKE_INCLUDE_PATH=/root/nds_work/mooncake_deps/usr/include \
+  -DCMAKE_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64 \
+  -DCMAKE_CXX_FLAGS="-I/root/nds_work/mooncake_deps/usr/include -I/root/nds_work/mooncake_deps/usr/local/include -I/root/nds_work/mooncake_deps/usr/local/include/ylt/thirdparty -I/root/nds_work/mooncake_deps/usr/local/include/ylt/standalone" \
+  -DCMAKE_C_FLAGS="-I/root/nds_work/mooncake_deps/usr/include -I/root/nds_work/mooncake_deps/usr/local/include -I/root/nds_work/mooncake_deps/usr/local/include/ylt/thirdparty -I/root/nds_work/mooncake_deps/usr/local/include/ylt/standalone" \
+  -DCMAKE_EXE_LINKER_FLAGS="-L/root/nds_work/mooncake_deps/usr/lib64 -L/root/nds_work/mooncake_deps/usr/local/lib -Wl,-rpath,/root/nds_work/mooncake_deps/usr/lib64 -Wl,-rpath,/root/nds_work/mooncake_deps/usr/local/lib" \
+  -DCMAKE_SHARED_LINKER_FLAGS="-L/root/nds_work/mooncake_deps/usr/lib64 -Wl,-rpath,/root/nds_work/mooncake_deps/usr/lib64"
+```
+- **判据**：`BUILD_RC=0`；`multi_transport.cpp.o` 编译通过；`transfer_engine`、`stress_cluster_bench`、`mooncake_master` 链接成功。记录两个二进制的实际路径与 md5；`ldd` 中应无 `libhccl.so`/`libmpi.so`、有 `libascendcl.so` 与 `liburma.so`；`--help` 含 `--gpu_mode` 且含 `npu-peermem`（或 gdr-peermem）。
+- **若仍失败**：带回原文（`FAILED` 列表 + 前 120 行 + 末 60 行），不要改源码/装系统包，按 D 段清理后注明「批次 P3-56 阻塞」并带回卡点。
+
+**第 3 步：a 场景冒烟（编译通过后；node3↔node5，远端内存 → NPU HBM 直读）**
+1) node3（141.61.84.149）：起 metadata + master + memory provider
+   - 若 node3 无 Mooncake 构建，把 node5 编出的 `mooncake_master`、`stress_cluster_bench`（及 `ldd` 需要的共享库，可从 `mooncake_deps` 一并带）拷到 node3 的独立临时目录（如 `/tmp/mc_run`，结束后清理）；记录拷贝清单与二进制 md5。
+   - 运行环境：`LD_LIBRARY_PATH` 含 node3 上含 `is_gpu_seg` 的 `liburma.so` 所在目录与所带 deps 库；`MC_EID_INDEX=6`；设备 `udmac0d1e2`。
+   - 启动顺序（按实际 `--help` 修正参数并记录实际命令行）：metadata server（如 `http://0.0.0.0:8080/metadata`）→ `mooncake_master --port 50051 --metrics_port 9003` → memory provider（`--global_segment_size 4GB --protocol ub`，设备 `udmac0d1e2`）。
+   - 预填：用 `stress_cluster_bench` 写 100~1000 keys（4MB、1/1，如 `--scenario=segment_write` 或 bench `--help` 实际支持的模式），记录实际命令行与写入 key 数，记作 N。
+2) node5 读端（reader）：
+```bash
+source /etc/profile.d/ascend_cann.sh
+export LD_LIBRARY_PATH=<UMDK lib 目录>:/root/nds_work/mooncake_deps/usr/lib64:/root/nds_work/mooncake_deps/usr/local/lib:$LD_LIBRARY_PATH
+export MC_EID_INDEX=6
+cd /root/mooncake-npu
+./build/mooncake-store/benchmarks/stress_cluster_bench \
+  --scenario=segment_read --role=reader \
+  --local_hostname=<node5 ip> \
+  --metadata_server=http://141.61.84.149:8080/metadata \
+  --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 \
+  --gpu_mode=npu-peermem --gpu_device=0 \
+  --value_size=4194304 --batch_size=1 --num_threads=1 \
+  --num_keys=<N> --warmup_keys=45 --verify=true \
+  --duration=10 --statis_interval=1 2>&1 | tee /tmp/p356_a_smoke.log
+```
+   - `--gpu_mode` 别名 `npu-peermem` 会被归一化为 `gdr-peermem`，日志显示 `gdr-peermem` 属预期；参数名/环境名若与实际 `--help` 不符，按实际修正并记录。
+   - **判据**：reader 日志出现 `UbTransport GPU mode: gdr-peermem`、`registerLocalMemory ... is_gpu_seg=1`（或 `[ub_gdr] registering GPU region` / `direct transfer gpu_va=`）；`verify` 通过；node5 `dmesg` 出现 `npu_bridge` / `GPU P2P pin + SG build OK`（peer-memory 生效）且无 WARN/Oops；带回本次运行完整输出（avg/p50/p99 等）与耗时、实际命令。
+   - 若失败：带回完整日志、`dmesg`、`--help` 相关行，不要反复试错。
+
+**第 4 步：D 段收尾与回执**
+- 停掉 node3/node5 上本批起的 metadata/master/provider/reader 等残留进程；node3 仅清理本批临时目录/进程，不动他人文件与系统配置。
+- 回执包含：0003 应用结果（文件列表/无 .rej）、重编结果（BUILD_RC、日志路径、二进制路径/md5、ldd 关键行、--help 关键行）、a 场景实际命令行与完整输出、dmesg 判据行、残留进程清理确认、所有新增路径；最后注明「批次 P3-56 完毕」（编译或冒烟失败则注明「批次 P3-56 阻塞」+ 卡点）。
