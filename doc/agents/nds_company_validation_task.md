@@ -13588,3 +13588,54 @@ md5sum build/mooncake-store/benchmarks/stress_cluster_bench
 - 若 B1 仍报 107002 或其他 ACL 错：带回该行原文 + 日志前后 30 行；若出现其他失败（如 verify mismatch）带回 `CheckBuffer`/mismatch 行，不要改源码。
 
 **C. 收尾**：清理 node3/node5 进程/临时目录（保留 `/tmp/p177_*` 证据）；带回 A/B 全部材料。若 B1 通过，明确写「a 场景冒烟（4MB 1/1，verify=true）通过，批次 P3-56 完毕」，并附 B2/B3 时延汇总（µs 各分位）。
+
+### 回执导入 2026-12-30 #P356 / 批次 P3-56 完成（#177 回执）
+
+**判定：a 场景冒烟（4MB 1/1，verify=true）通过；批次 P3-56 完毕。**
+- 0007 应用/重编 BUILD_RC=0（bench md5 ad4052462d8dfa877b5e43d819a31408）；`verify=true` 10s：**无 `aclError 107002`**、`Segment verification: errors=0`、`failed: 0`、`URMA jetty priority=1 trans_mode=1 tp_type=ctp`、`Peer jetty id=8048 tp_type=ctp`；GPU 判据 `UbTransport GPU mode: gdr-peermem`/`is_gpu_seg=1`/`effective_path=ub/gdr-peermem`；journal 无 `tp_type unmatched`/`JETTY post sq wr failed`；dmesg 无 WARN/Oops。
+- 读数（4MB 1/1 200 keys 10s，µs）：verify=true Avg 1140.16/P50 1146.88/P90 1310.72/P99 1425.41/P99.9 1474.56/P99.99 1908.54（818.97 MiB/s）；verify=false 顺序 Avg 925.92/P50 917.50/P90 1114.11/P99 1277.95/P99.9 1359.87/P99.99 1507.33（4317.38 MiB/s）；verify=false 随机 Avg 825.95/P50 835.58/P90 1064.96/P99 1277.95/P99.9 1605.63/P99.99 1760.78（4839.66 MiB/s）。
+- 补丁序列 0001-0007 已全应用；实施记录与实测数据已写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7。
+- 收尾干净；node3/node5 无残留进程/端口。
+
+### 指令 2026-12-30 #178：批次 P3-57（Mooncake NPU a 场景正式口径：4MB 1/1 顺序/随机，60s × 3 轮，对齐 GDR 口径）
+
+**背景**：P3-56 a 场景冒烟通过；当前 10s 冒烟为单轮且同配置差异 ~15%（806.79 vs 925.92µs）。本批按 GDR 口径（`HANDOVER.md` §3.1）采集正式数据，与 GDR a（4090D，avg 275.78~277.68µs / 14.06~14.16 GiB/s）对比。只做 a（memory 源）；不动代码/系统。
+
+**A. 环境准备（同 #177；环境干净优先）**
+- node3 重新部署 `/tmp/mc_run`（用现有包 `run/p356_mc_run_tgz`，master a8195f72…、bench 0005 版 59e911a5…，仅用于 writer 预填）；起 master：
+  `/tmp/mc_run/mooncake_master --port 50051 --metrics_port 9003 --enable_http_metadata_server=true --http_metadata_server_port=8080 --http_metadata_server_host=0.0.0.0`；`sudo ss -ltn` 确认 8080/50051。
+- 预填 800 keys（3.2GB；段开到 8GiB，确保不溢出）：
+```bash
+MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
+  --scenario=segment_write --role=writer --local_hostname=141.61.84.149 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 \
+  --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=800 \
+  --global_segment_size=8589934592 --replica_num=1 --verify=true --wait_seconds=1800
+```
+  判据：`All segments write complete: 800 succeeded, 0 failed`、`Segment verification: errors=0`。
+- node5 记录一次 `npu-smi info`（频率/功耗快照）；reader 环境照旧（`ascend_cann.sh`、`LD_LIBRARY_PATH` deps、`MC_EID_INDEX=6`、`LD_PRELOAD=/usr/local/Ascend/driver/lib64/driver/libascend_hal.so`）。
+- 先确认 bench 支持 `--local_buffer_size`：`./build/mooncake-store/benchmarks/stress_cluster_bench --help 2>&1 | grep -E "local_buffer_size|shuffle_seed"`；有则用 `--local_buffer_size=2G`，没有则去掉该参数并注明。
+
+**B. 正式 6 轮（每轮独立进程、60s；同一 master+segment 复用，reader 只读）**
+公共 env（GDR 口径）：`MC_HIFREQ_LOG_SAMPLE_RATE=0`、`MC_STORE_LOCAL_HOT_CACHE_SIZE=0`、`MC_SLICE_SIZE=1048576`、`MC_STORE_UB_POLL_SLEEP_US=0`、`SPDK_URMA_MAX_IO_SIZE=4194304`。
+命令模板：
+```bash
+MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 \
+MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304 \
+./build/mooncake-store/benchmarks/stress_cluster_bench \
+  --scenario=segment_read --role=reader --local_hostname=141.61.85.186 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --gpu_mode=npu-peermem --gpu_device=0 \
+  --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=800 \
+  --warmup_keys=45 --statis_interval=5 --duration=60 --local_buffer_size=2G \
+  --verify=false --shuffle_seed=<0 顺序 | 20261230 随机> 2>&1 | tee /tmp/p178_<seq|rand>_r<N>.log
+```
+- **顺序**：`--shuffle_seed=0` 跑 3 轮（`/tmp/p178_seq_r1..r3.log`）；**随机**：`--shuffle_seed=20261230` 跑 3 轮（`/tmp/p178_rand_r1..r3.log`）。
+- 每轮记录：`FINAL SUMMARY` 原文（Total queries/failed、Avg/P50/P90/P99/P99.9/P99.99、Throughput avg）、`URMA jetty priority=1 ... tp_type=ctp` 行、有无 `Failed to urma_post_jetty_send_wr`/`aclError`；轮间可 `sleep 5`。
+- 结束时 `npu-smi info` 再记一次；`journalctl --since <开始时间>` grep `tp_type unmatched|JETTY post sq wr failed|ubcore_import_jetty failed` 应为空；dmesg 无 WARN/Oops。
+- 回执给出：6 轮原始行 + 汇总表（顺序、随机各一行：**avg 取 3 轮均值，P50/P90/P99/P99.9/P99.99 取 3 轮中位数**；不记 Min/Max，另可分列 3 轮值）。若某一轮异常（如 failed>0、verify/ACL/journal 异常），单列原因并重跑该轮一次。
+
+**C.（可选，快速）验证修复后 writer 直写 URMA 是否恢复**：node3 用 0007 版 bench（如从 node5 拷）或现版，不设 `MC_STORE_MEMCPY=1`，跑 `--scenario=segment_write --role=writer ... --num_keys=10 --global_segment_size=1073741824 --verify=true --wait_seconds=10` 10 key 短尝试；成功则注明（说明 CTP 修复也解决了同机 loopback put），失败带回首条错误即可，不深究。
+
+**D. 收尾**：停 master/writer/reader 及残留，`rm -rf /tmp/mc_run`；保留 `/tmp/p178_*` 证据；核对无残留进程/端口；注明「批次 P3-57 完毕」。

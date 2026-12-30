@@ -187,3 +187,51 @@
   `examples/nvme/urma_perf/urma_perf_npu.c`（NPU provider 样例）。
 - 现成参考文档：`D:\gds性能\repos\Mooncake\docs\yin\mooncake_bench_merge_gdr_nof.md`（GDR 合并改动/文件清单）、
   `D:\gds性能\repos\Mooncake\docs\yin\Deployment\mooncake_deployment_gdr.md`（部署与运行命令）、`D:\gds性能\handover-repo\HANDOVER.md`（GDR/GDS 四场景口径与历史）。
+
+## 7. 实施与实测记录（2026-12-30 更新，phase 1 a 场景已通过）
+
+### 7.1 补丁序列（`doc/agents/patches/mooncake-npu/`，均基于 Mooncake `523256d`）
+
+| 补丁 | 内容 | 状态 |
+|---|---|---|
+| 0001 | NPU 数据面（`ub_allocator.cpp` ACL HBM 分配/识别、`ub_transport.cpp` npu-peermem 别名 + ACL 设备指针/拷贝、bench ACL 化与 `--gpu_mode` 别名） | 已应用 |
+| 0002 | build：`USE_ASCEND_HCCL` 选项（OFF 时跳 HCCL/MPI/ascend_transport）+ `FindUrma.cmake` 本地 `UMDK_ROOT` | 已应用 |
+| 0003 | 源码 HCCL guard：`common.cmake` 定义 `USE_ASCEND_HCCL`；`multi_transport.cpp`/`transfer_engine_impl.cpp` 的 HCCL 路径加条件 | 已应用 |
+| 0004 | 诊断：post 失败打印 rc/WR/jetty/sge 现场（前 16 次）+ SGE 数组零初始化（消未初始化 `user_tseg`） | 已应用（可留） |
+| 0005 | jetty priority 从 `dev_cap.priority_info` 自动选（按 trans_mode）+ env 覆盖 `MC_URMA_JETTY_PRIORITY`/`MC_URMA_TP_TYPE` | 已应用 |
+| 0006 | **对齐 CTP**：priority 按实际 `MC_URMA_TP_TYPE`（默认 ctp）选同型 priority（默认自动=1）；日志补 import `tp_type=` | 已应用（关键修复） |
+| 0007 | bench `EnsureAclThreadContext()`：worker 线程无 ACL context 时 `aclrtSetDevice`/`aclrtCreateContext`（修 verify 时 `aclError 107002`） | 已应用 |
+
+### 7.2 a 场景关键排障（根因链，供后续 b/c/d 复用）
+
+1. **HCCL 源码 guard 缺失**（0002 只裁 CMake）：`multi_transport.cpp` 仍编 HCCL 头 → 缺 CANN 内部头 `adapter_hccp_common.h`；0003 修复。
+2. **`urma_post_jetty_send_wr` rc=22**（两端、读写、任意 slice 均失败）：UMDK 库日志走 **syslog**（`/var/log/messages`，非 stderr）：
+   `[UDMA][udma_set_sqe:1022] tp_type unmatched. tp_type:1( ctp ); bind_tp_type:0x1( rtp).`
+   Mooncake 原硬编码 `jfs_cfg.priority=15` → 绑定 **RTP** TP，而 `rjetty.tp_type=URMA_CTP` → WR 侧 CTP 不匹配。
+   node5/node3 `dev_cap`：`rm_tp_cap=0x2`；`priority_info`：**prio 1/4 → CTP**，prio 0/2/3/5..15 → RTP。
+   0005 按 trans_mode（RM）选到 prio 0（RTP）仍在 post 被拒；`MC_URMA_TP_TYPE=rtp` 后 post 过但 node5 `import_jetty` RTP `exchange_tp_info` 30s 超时。
+   **修法=两端统一 CTP**：priority=1/4（CTP）+ import `tp_type=CTP`（0006 默认自动 prio=1），与 NDR 探针（RM+CTP+priority=1）一致。
+3. **node5 reader 需 `LD_PRELOAD=/usr/local/Ascend/driver/lib64/driver/libascend_hal.so`**：bench RPATH 里 CANN `devlib` 桩版 libascend_hal 压过真驱动 → `aclrtGetDeviceCount=0`。
+4. **bench verify `aclError 107002`（ACL_ERROR_RT_CONTEXT_NULL）**：ACL context 线程级，仅主线程 `aclrtSetDevice`，worker 线程 `CheckBuffer` 调 `aclrtMemcpy` 失败；0007 在每个线程首次用前绑定设备/建 context。
+5. 编译环境：node5 无外网，依赖从 node3 只读搬到 `/root/nds_work/mooncake_deps`；`cmake`/`ninja` 在 `/root/nds_work/tools`；UMDK 头 `/root/nds_work/ccdkcompat`（= `/usr/include/ub/umdk/urma` + `is_gpu_seg` 追加）与运行期 `/usr/lib64/liburma.so.0.1.0` 配套（provider 在 `/usr/lib64/urma/liburma-udma.so`）。
+
+### 7.3 a 场景实测（2026-12-30，node3 DRAM → node5 950PR HBM，Mooncake UB transport gdr-peermem）
+
+环境：默认 env（0006 自动 `priority=1 trans_mode=1 tp_type=ctp`），`--protocol=ub --device_name=udmac0d1e2 --gpu_mode=npu-peermem --gpu_device=0`，4MB、1/1、200 keys、10s（**冒烟量，非正式口径**）。单位 µs：
+
+| 轮次 | Avg | P50 | P90 | P99 | P99.9 | P99.99 | Avg 吞吐 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| verify=true（10s） | 1140.16 | 1146.88 | 1310.72 | 1425.41 | 1474.56 | 1908.54 | 818.97 MiB/s（含 D2H 校验开销） |
+| verify=false 顺序（10s） | 925.92 | 917.50 | 1114.11 | 1277.95 | 1359.87 | 1507.33 | 4317.38 MiB/s |
+| verify=false 随机 shuffle_seed=12345（10s） | 825.95 | 835.58 | 1064.96 | 1277.95 | 1605.63 | 1760.78 | 4839.66 MiB/s |
+| （上一轮 #176 verify=false 顺序 10s 对照） | 806.79 | 819.20 | 1040.38 | 1261.57 | 1376.26 | 1703.93 | 4953.86 MiB/s |
+
+判据：verify errors=0 / failed=0；GPU 路径命中 `UbTransport GPU mode: gdr-peermem`、`is_gpu_seg=1`、`effective_path=ub/gdr-peermem`；无 post 失败；journal 无 `tp_type unmatched`/`JETTY post sq wr failed`；dmesg 无 WARN/Oops（仅正常 `GPU P2P pin + SG build OK` / `phys_sg map ok`）。
+
+对照：GDR 项目 Mooncake a 场景（4090D + GDR 栈，60s 正式口径）avg 275.78~277.68µs / 14.06~14.16 GiB/s。我们当前为 10s 冒烟、200 keys、单轮，且两轮同配置差异约 15%（806.79 vs 925.92µs）→ 暂不能直接下结论，需按 GDR 口径（60s、warmup 45、statis 5、local_buffer_size 2G、更多 keys）重测后再比。
+
+### 7.4 下一步
+
+- **a 场景正式口径**：4MB、1/1、`--duration=60 --warmup_keys=45 --statis_interval=5 --local_buffer_size=2G`，顺序/随机各若干轮（聚合取均值/中位数），与 GDR a 275.78µs 对比。
+- **b 场景（staging）**：`--gpu_mode=staging`；预计 `ub_transport.cpp` 的 `copyDeviceToHost/HostToDevice`（`aclrtMemcpy`）在传输 worker 线程会遇同类 ACL context 问题，需按 0007 同法加 per-thread `EnsureAclThreadContext`。
+- **c/d 场景**：仍需 Store/NoF 的 NPU provider + GDR NoF SPDK 分支合并（见 §4/§5）。
