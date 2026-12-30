@@ -13948,3 +13948,43 @@ cat /sys/class/net/$IFACE/queues/rx-0/rps_cpus 2>/dev/null
 - 任何干扰测试的进程（包括 node3 上 `/home/Mooncake/outputs/bin/mooncake_master --rpc_port=17701` 等）可先记录 PID/命令行，再按 PID 停止/杀掉；不需要刻意避开；仍建议记录被停进程信息。
 - 需要为准入/性能排除的系统因素（CPU 频率/governor、IRQ 亲和、irqbalance、网卡参数等）可调整，但：改动前记录原值，能回退的保留回退方法；不卸载/重装基础驱动模块（udma/uburma/ubcore 等），不重启机器（除非用户另行批准）。
 - 清理时优先按完整路径/精确 PID，避免误杀本批自己进程或系统服务；node3 上他人的 qemu/vfio 若占盘/内存也按“独占”处理，先记录再停。
+
+### 回执导入 2026-12-31 #P364 / 批次 P3-64 完成（#185 回执）
+
+**判定：补丁 0009 staging pin 生效——b 场景 Avg 1372.62→586.76µs（2.34×）、吞吐 2912.98→6814.11 MiB/s；a 最优 cpuset=192-195,239（10s Avg 343~399µs）。**
+- 0009 应用/重编 BUILD_RC=0（bench md5 438b9fde24757e31ee9877a81ed3d845）。
+- a cpuset：`0-3,239` Avg 420.82；`192-195,239` Avg 398.65（query 210.4/101、read 195.5/196、吞吐 10023 MiB/s）；两次 192-195,239 = 343.06/398.65（轮间波动 ~15%）。
+- b：C1 无 pin Avg 1372.62（P50 1359.87，read 1085.6 剔异常，wait 1068.5）→ C2 PIN Avg **586.76**（P50 532.48，P99 1228.80，P99.9 1490.94，吞吐 6814.11 MiB/s，query 159.4/109，read 454.7/432，wait 438.2）；C3 verify=true errors=0/failed=0；判据 `[staging-pin] aclrtMallocHost staging pool OK size=2147483648`、`pinned=1` 命中。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.14。
+
+### 指令 2026-12-31 #186：批次 P3-65（a/b 场景 GDR 官方口径正式复测：60s×3 顺序+随机，10k keys，最佳 cpuset + b PIN）
+
+**节点权限（用户 2026-12-31 明确，写进本批）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**。任何干扰测试的进程（如 node3 上 `/home/Mooncake/outputs/bin/mooncake_master --rpc_port=17701`、占内存/占盘的 qemu/vfio 等）可先记录 PID/cmdline 再按 PID 停掉；需要排除的系统因素（irqbalance/IRQ 亲和/governor/网卡参数）可调整但记录原值可回退；不卸载/重装基础驱动模块（udma/uburma/ubcore）、不重启机器。收尾仍按精确路径清理本批进程。
+
+**目标**：按 GDR/GDS 官方口径（§3.1）做 a 与 b 的正式 60s×3 顺序/随机数据，对齐参数（`--segments`、`--global_segment_size=0`、`--replica_num=1 --nof_replica_num=0`、`--key_include_value_size=true`、`--local_buffer_size=2147483648`、`--warmup_keys=45 --statis_interval=5 --duration=60 --verify=false`，`MC_HIFREQ_LOG_SAMPLE_RATE=0`），并使用已验证的 `taskset -c 192-195,239` 与 b 的 `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648`。
+
+**A. 环境与数据集（node3 + node5）**
+1) 先确认 bench 参数：`./build/mooncake-store/benchmarks/stress_cluster_bench --help 2>&1 | grep -E "key_include_value_size|master_admin_port|segments|global_segment_size"`（若 `master_admin_port` 不存在则后续不带并注明）。
+2) node3 部署 `/tmp/mc_run`（md5 9c0b950f181d4d18d439f0404fb6522b）；起 master（同 #178 A，监听 8080/50051/9003）。
+3) 预填 10k keys（**带 `--key_include_value_size=true`**，使 key 命名与 GDR 一致；writer verify=false 按 GDR 口径；段 48GiB）：
+```bash
+MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
+  --scenario=segment_write --role=writer --local_hostname=141.61.84.149 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 \
+  --num_keys=10000 --global_segment_size=51539607552 --replica_num=1 \
+  --key_include_value_size=true --verify=false --wait_seconds=3600
+```
+   判据：`All segments write complete: 10000 succeeded, 0 failed`；记段名 `SEG=141.61.84.149:<port>`；若 writer 因 key_include_value_size 或其它报错，记录原文并回退为不带该参数（同时后续 reader 也不带）。
+4) node5 基础 env 同 #173 D3（含 `LD_PRELOAD=libascend_hal.so`、`MC_EID_INDEX=6`、LD_LIBRARY_PATH deps）。
+
+**B. 正式轮（每轮独立进程；公共：`taskset -c 192-195,239`，env `MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；公共参数 `--scenario=segment_read --role=reader --local_hostname=141.61.85.186 --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 --protocol=ub --device_name=udmac0d1e2 --gpu_device=0 --replica_num=1 --nof_replica_num=0 --global_segment_size=0 --segments=$SEG --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=10000 --warmup_keys=45 --statis_interval=5 --duration=60 --verify=false --local_buffer_size=2147483648 --key_include_value_size=true`（若 A3 回退则去掉）；可选加 `--master_admin_port=9003`（若 help 支持））**
+- **a**（`--gpu_mode=npu-peermem`）：顺序 `--shuffle_seed=0` 3 轮（`/tmp/p186_a_seq_r{1,2,3}.log`）、随机 `--shuffle_seed=20261230` 3 轮（`/tmp/p186_a_rand_r{1,2,3}.log`）。
+- **b**（`--gpu_mode=npu-staging`，env 追加 `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648`）：顺序 3 轮（`/tmp/p186_b_seq_r{1,2,3}.log`）、随机 3 轮（`/tmp/p186_b_rand_r{1,2,3}.log`）。
+- 每轮记：`FINAL SUMMARY`（Total queries/failed、Avg/P50/P90/P99/P99.9/P99.99、Throughput avg）、`Measurement phase=...` 门禁行（a：`direct_read_submitted_bytes`/`staged_bytes`；b：`staged_bytes` + `[staging-pin]`/`pinned=1` 行）、wrap 次数（Total queries / 10000，四舍五入，注明）。
+- 跑前/跑后 `npu-smi info` 功率/温度快照；`journalctl --since <开始>` grep `aclError|tp_type unmatched|post sq wr failed|H2D staging copy failed` 应为空；dmesg 无 WARN/Oops。
+- 若某轮 failed>0 或门禁异常：单列原因并重跑该轮一次。
+
+**C. 回执汇总**：给出 12 轮原始关键行 + 汇总表（a/b × 顺序/随机：**avg=3 轮均值，P50/P90/P99/P99.9/P99.99=3 轮中位数**；分列 3 轮值；吞吐；query/read 可选）；与 GDR/GDS 基准对照（4MB 1/1：a 278.07 / b 383.90µs）。
+
+**D. 收尾**：停本批进程（node3 用路径前缀/精确 PID，勿伤系统服务；他人干扰进程如按独占口径停过则注明）、清 `/tmp/mc_run`（保留 `/tmp/p186_*`）；注明「批次 P3-65 完毕」。

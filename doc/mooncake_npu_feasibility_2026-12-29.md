@@ -376,3 +376,21 @@ GDR 4090D、1/1、avg（µs），S/R：
 
 - **判读**：把 NIC IRQ 所在核 239 纳入进程 cpuset 后，query mean 348→164µs（p50 285→89）、总 Avg 468.74→343.06µs（repeat 395.19）、吞吐 8525→11648 MiB/s；C4（多一核但不含 239）反而更差 → 差异就是是否包含 IRQ 核 239（client 网络线程与 IRQ 同核/同 NUMA，省去跨 NUMA 唤醒）。至此 a 时延 = query ~164（p50 89）+ read ~181（p50 153），已接近 GDR 跨机 a 278.07µs（1.23×~1.42×）。
 - 注意：node3 上有另一 root 进程 `/home/Mooncake/outputs/bin/mooncake_master --rpc_port=17701`（非本任务），后续 pkill 必须用路径前缀，勿用 `pkill -x mooncake_master`。
+
+### 7.14 cpuset 复测 + staging pin（2026-12-31，批次 P3-64 / #185）
+
+- 补丁 0009 应用/重编 BUILD_RC=0（bench md5 438b9fde24757e31ee9877a81ed3d845）。
+- a cpuset 复测（10k keys 10s，µs）：`0-3,239` Avg 420.82（P50 425.98，query 285.3/324，read 143.9/113，吞吐 9493 MiB/s）；`192-195,239` Avg **398.65**（P50 364.54，query 210.4/101，read 195.5/196，吞吐 10023 MiB/s）；两次 192-195,239 实测 343.06（#184）/398.65（#185）→ 轮间波动 ~15%，**BEST_CPUSET=192-195,239**。
+- b staging pin 对照（同 cpuset 192-195,239，10k keys，10s，µs）：
+
+| 组 | Avg | P50 | P90 | P99 | P99.9 | 吞吐 MiB/s | query mean/p50 | read mean/p50 | wait |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| C1 无 pin（1GiB, pinned=0） | 1372.62 | 1359.87 | 1605.63 | 1818.62 | 2195.45 | 2912.98 | 308.9 / 285 | 1085.6* / 1069 | 1068.5* |
+| C2 PIN（2GiB, pinned=1） | **586.76** | **532.48** | 778.24 | 1228.80 | 1490.94 | **6814.11** | 159.4 / 109 | **454.7 / 432** | **438.2** |
+
+（*C1 剔除 1 个 254ms 首读异常样本；C2 n=194 无异常）
+
+- 判据命中：`[staging-pin] aclrtMallocHost staging pool OK size=2147483648`、`registered CPU staging pool base=0x100000c00000 size=2147483648 pinned=1`、`staged_bytes=` 覆盖、verify=true（C3）`Segment verification: errors=0`/failed=0、无 aclError/H2D copy failed。
+- **PIN 使 b 降 2.34×（1372.62→586.76µs，吞吐 2913→6814 MiB/s）**；GDR 文档 E3-N/NOF-269 的思路（staging 池必须 pinned）在 NPU 上成立。
+- 现状对照 GDR（4090D 1/1）：a 343~399µs vs 278.07（1.23~1.43×）；b 586.76µs vs 383.90（1.53×）；**a 仍比 b 快 ~1.5×**（目标 1 成立）。
+- 下一步 #186：按 GDR 官方口径（`--segments`、`--global_segment_size=0`、`--replica_num=1 --nof_replica_num=0`、`--key_include_value_size=true`、`--local_buffer_size=2G`、`--duration=60 --warmup_keys=45 --statis_interval=5 --verify=false`，采样 0）做 a/b 各 3×60s 顺序+随机正式复测（10k keys；注明 wrap 次数），并记录 `Measurement` 门禁行。
