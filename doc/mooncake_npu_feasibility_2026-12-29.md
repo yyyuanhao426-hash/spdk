@@ -235,3 +235,10 @@
 - **a 场景正式口径**：4MB、1/1、`--duration=60 --warmup_keys=45 --statis_interval=5 --local_buffer_size=2G`，顺序/随机各若干轮（聚合取均值/中位数），与 GDR a 275.78µs 对比。
 - **b 场景（staging）**：`--gpu_mode=staging`；预计 `ub_transport.cpp` 的 `copyDeviceToHost/HostToDevice`（`aclrtMemcpy`）在传输 worker 线程会遇同类 ACL context 问题，需按 0007 同法加 per-thread `EnsureAclThreadContext`。
 - **c/d 场景**：仍需 Store/NoF 的 NPU provider + GDR NoF SPDK 分支合并（见 §4/§5）。
+
+### 7.5 验收目标（2026-12-30 用户明确）
+
+1. **直读（a / gdr-peermem）必须比中转（b / staging）快**：同一 host/同 env/同参数下 a < b（GDR 基线：a 278µs vs b 383µs，a 快约 27%）。
+2. **NDR 与 GDR 同层性能应大致相当**：
+   - 裸 URMA 层：4MB 1/1 两端都应接近 400G 线速（4MiB/50GB/s≈83.9µs）；我们 NDR 裸探针 4MB avg 85.6µs 已达标；GDR 目前只有 100KiB 裸 peermem 数据（9.91µs），4MB 同法数据需向 GDR dev agent 索取或确认。
+   - Mooncake 栈层：NPU a（4MB 1/1）应与 GDR Mooncake a（275.78~277.68µs）相当；当前 #176/#177 冒烟 806~926µs 是未对齐口径（日志采样 1.0 / poll sleep 50µs / 64KB 切片 64 WR），先看 #178 正式口径结果再按拆解逼近。
