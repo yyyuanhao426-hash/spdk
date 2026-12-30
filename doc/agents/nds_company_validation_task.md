@@ -14025,3 +14025,10 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 - 记 Avg/P50/P99、吞吐、query/read（可加一个混合：B0 + `MC_WORKERS_PER_CTX=1`）。
 
 **D. 收尾与回执**：12 组（B/C）汇总表（组/参数/Avg/P50/P99/P99.9/吞吐/备注），诊断结果原文；如确认胜出配置，下一批做 60s×3 正式复测；清理同前；注明「批次 P3-66 完毕」。
+
+#### #187 补充（对 b 586.76 vs 700~765 的解释需求）
+
+#185 C2 的 b=586.76µs 只是 10s 单轮筛选（且参数与 #186 略有差异：未带 `--segments`/`--key_include_value_size`，`statis_interval=1`）；#186 正式 60s 6 轮里仅 seq r1=559.61µs 与该值接近，其余 5 轮 754~785µs。请在 #187 C 组中额外做：
+- **B3**：按 #186 B 模板（60s、`--segments`、`--key_include_value_size=true`、b PIN）再跑 1 轮，确认 60s 下是否稳定 ~760µs；
+- **B4**：按 #185 C2 模板（10s、无 `--segments`/无 suffix）再跑 1 轮，确认 10s 下是否仍 ~586µs；
+- 运行中每 2s 采一次 node5 `npu-smi info -t usages -i 0`（或等价的 HBM/PCIe 频率/功率）与 `cat /sys/devices/system/cpu/cpu192/cpufreq/scaling_cur_freq`（及 cpu193/194/195），判断 60s 持续负载下是否降频；并在 b 的 breakdown 里区分 `copy` 与 `wait`（若可）。
