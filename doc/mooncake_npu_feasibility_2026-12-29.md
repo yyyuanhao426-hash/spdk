@@ -292,3 +292,22 @@
 - 对比：a（gdr-peermem，正式口径 800 keys 60s）avg 644.40µs / 6203.55 MiB/s → **a 比 b 快约 3.6×**（方向符合目标 1）；但 b 比 GDR b（383µs）慢约 6×，a 比 GDR a（276µs）慢 2.3×。
 - 已知坑（本轮用 `--segments=<远端段>` 规避）：staging 模式 reader 自身也发布了 UB 段（2×1GiB per-NUMA）与 1GiB CPU staging pool，bench 自动发现把自身段算进去 → 读自身段 key 报 `ret=-704`/`Expected one replica`；疑似 reader 未设 `--global_segment_size=0` 所致（a 的 gdr-peermem 模式会强制清零）。下一批验证 `--global_segment_size=0` 是否能免 `--segments`（若可以则无需改码）。
 - 判读：b 的 read 路径含 H2D `aclrtMemcpy`（worker 线程内同步拷贝）+ 与 a 相同的 query/唤醒开销；下一步（#182）统一 10k keys 后拆 b 的 query/read（并做 a 的 workers=1/热缓存 对照）。
+
+### 7.9 10,000 keys 数据集对照与拆解（2026-12-30，批次 P3-61 / #182）
+
+- 数据集：node3 memory 段 48GiB，预填 10,000 keys（40GiB，写入 22.9s + verify 25.3s，errors=0）；段 `141.61.84.149:12752`。
+- 节点基线：node5 = Kunpeng 950 7592C 384 CPU（2×96×2）/ L3 546MiB / governor 全 performance / cpuidle `LPI-1 lat=300`（深 idle 唤醒延迟 300µs 量级）/ 无 numactl；node3 = 308 CPU 4 NUMA（各 ~575GiB）；ping RTT avg 0.283ms；TCP echo（32B，node5↔node3）avg 116.0 / **p50 68.6** / p99 659.2µs。
+- a 场景（10k keys，4MB 1/1，10s，verify=false，采样 0.01，µs）：
+
+| 组 | Avg | P50 | P99 | P99.9 | P99.99 | 吞吐 MiB/s | query_us | read_us |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| R0 基线（workers=2，hot cache=0） | 592.42 | 589.82 | 1081.34 | 1490.94 | 1802.24 | 6746.27 | 376.5 | 264.9 |
+| R1 `MC_WORKERS_PER_CTX=1` | **560.48** | **483.33** | 1294.34 | 1523.71 | 3637.25 | **7128.42** | 385.5 | **186.1** |
+| R2 默认热缓存 | 592.89 | 589.82 | 991.23 | 1163.26 | 1851.39 | 6742.20 | 354.4 | 231.8 |
+
+- b 场景（10k keys，`--gpu_mode=npu-staging --global_segment_size=0`，10s，verify=false）：D0（带 `--segments`）Avg 2491.46 / P50 2424.83 / P99 4521.98 / 1605.02 MiB/s；D0b（不带 `--segments`，`--global_segment_size=0` 免 `--segments` 验证通过，仅发现远端 1 段）Avg 2559.49 / 1562.43 MiB/s。breakdown：query 546~652µs、read 1859~2004µs（wait 1837~1983µs，含 staging H2D 拷贝）。
+- 判读：
+  - a 的 query_us 376µs 不随热缓存下降（R2 仅 -22µs）→ 基本是远程 master RPC（网络 RTT p50 68.6µs + coro_rpc/master 处理）而非 cache；占比仍最大（63%）。
+  - workers=1 使 read_us 264.9→186.1（wait 241→165），Avg 592→560、吞吐 +5.7%，P50 大降（590→483），但尾部（P99.99 3637）变差；query 不变。
+  - b 比 a 慢 ~4×，差距集中在 read wait（+~1.6ms）→ staging H2D `aclrtMemcpy`（4MB 同步拷贝在完成线程）成本；a<b 目标方向成立。
+  - 对照 GDR 已用过的调优手段：sleep0 / 1MiB slice / 日志静默 / hot cache=0 都已对齐；**尚未做 CPU 绑核（GDR 用 numactl --cpunodebind=0）**；GDR 的 HBM 锁频为 GPU 特有（我们 npu-smi 功率/温度稳定）。

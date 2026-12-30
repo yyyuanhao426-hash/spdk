@@ -13813,3 +13813,52 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 - D0 给：FINAL SUMMARY + `get_into_breakdown`（query_us/read_us）与 `transfer_data_breakdown`（submit_us/wait_us）均值 + `staged_bytes` 行；日志 `/tmp/p182_b_d0.log`、`/tmp/p182_b_d0b.log`。
 
 **E. 收尾**：停 echo/master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p182_*`）；注明「批次 P3-61 完毕」，带回 A（基线）+ B（预填）+ C（3 组）+ D（b 拆解）全部材料。
+
+### 回执导入 2026-12-30 #P361 / 批次 P3-61 完成（#182 回执）
+
+**判定：10k keys 对照/拆解完成。**
+- node5：Kunpeng 950 7592C、384 CPU、governor 全 performance、**cpuidle `LPI-1 lat=300`（深 idle 唤醒可达 300µs 量级）**、无 numactl；ping RTT avg 0.283ms；TCP echo p50 68.6µs。node3：308 CPU/4 NUMA，free 2208GiB。
+- 10k keys 预填成功（40GiB 段 48GiB，write 22.9s + verify 25.3s，errors=0）。
+- a（10k keys 10s）：R0 基线 Avg 592.42µs/6746 MiB/s（query 376.5 / read 264.9）；R1 `MC_WORKERS_PER_CTX=1` Avg 560.48µs/7128 MiB/s（query 385.5 / **read 186.1**，P50 483.33，尾部 P99.99 3637 变差）；R2 默认热缓存 Avg 592.89（query 354.4，仅 -22µs）。
+- b（10k keys 10s）：D0 Avg 2491.46µs/1605 MiB/s（query 546~652 / read 1859~2004，wait 1837~1983）；D0b 证明 **`--global_segment_size=0` 可免 `--segments`**（Discovered 1 仅远端段）。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.9。
+
+### 指令 2026-12-31 #183：批次 P3-62（a 场景 query 376µs / CPU 唤醒排查：CPU 绑核对照 + master 同机 RPC 对照）
+
+**背景**：#182 显示 a 场景 10k keys 下 query_us ~376µs（占 63%，热缓存只省 22µs → 疑远程 master RPC：TCP echo p50 68.6µs/RTT 波动）；read_us 在 workers=1 下已降到 186µs（61% 改善）；node5 cpuidle LPI-1 latency=300µs。GDR 曾用 `numactl --cpunodebind` 绑核、并保持 master 在对端节点（其 query 35µs）。本批两个对照（不改源码）：
+- B：CPU 绑核（node5 无 numactl，用 `taskset`），看 query/read/总 Avg 是否改善；
+- C：把 master 挪到 node5（reader 同机，localhost RPC），看 query_us 是否骤降到 ~几十µs、总 Avg 是否因此下降（验证 query 瓶颈是否就是跨机 RPC）。做完对照后按需要还原（停止 node5 master）。
+
+**A. 亲和信息（node5，只读）**
+```bash
+which taskset numactl 2>/dev/null
+readlink -f /sys/class/uburma/udmac0d1e2/device 2>/dev/null
+cat /sys/class/uburma/udmac0d1e2/device/numa_node 2>/dev/null
+ls /sys/devices/virtual/devdrv-class/ 2>/dev/null | head
+cat /sys/devices/virtual/devdrv-class/davinci0/numa_node 2>/dev/null; cat /sys/class/davinci0/device/numa_node 2>/dev/null
+lscpu -e=CPU,NODE,SOCKET,CORE,ONLINE 2>/dev/null | head -12
+```
+- 依据 ub/npu 的 numa_node 选同节点 4 个核作为 `<CORES>`（如 numa 0 → `0-3`；若查不到 numa 就用 `0-3` 并记录）；记 `taskset -c <CORES> true; echo $?` 可用性。
+
+**B. CPU 绑核对照（10k keys，node3 master+预填照 #182 B；a 场景 env 同 #182 C R0：`MC_HIFREQ_LOG_SAMPLE_RATE=0.01 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；`--gpu_mode=npu-peermem --duration=10 --statis_interval=1 --verify=false --shuffle_seed=0 --num_keys=10000 --local_buffer_size=2147483648 --warmup_keys=45`）**
+1) B1：`taskset -c <CORES> ./build/mooncake-store/benchmarks/stress_cluster_bench ...`（workers 默认）→ `/tmp/p183_b1_pin.log`；
+2) B2：同 B1 加 `MC_WORKERS_PER_CTX=1` → `/tmp/p183_b2_pin_w1.log`。
+- 每组给 FINAL SUMMARY（Avg/P50/P99/P99.9/吞吐）+ breakdown 的 query_us/read_us 均值（n）。
+
+**C. master 同机对照（node5 起 master；需重新预填 10k keys）**
+1) 停 node3 master/writer（保留 node3 内存段不是必须，重来）；node5 起 master（路径 `build/mooncake-store/src/mooncake_master`，若不在则 `cmake --build build --target mooncake_master -j$(nproc)`）：
+   `./build/mooncake-store/src/mooncake_master --port 50051 --metrics_port 9003 --enable_http_metadata_server=true --http_metadata_server_port=8080 --http_metadata_server_host=0.0.0.0`（监听 0.0.0.0，确认 node5 8080/50051）。
+2) node3 部署 `/tmp/mc_run`，用**指向 node5 master** 的参数预填 10k keys（段仍在 node3，48GiB）：
+```bash
+MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
+  --scenario=segment_write --role=writer --local_hostname=141.61.84.149 \
+  --metadata_server=http://141.61.85.186:8080/metadata --master_server=141.61.85.186:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 \
+  --num_keys=10000 --global_segment_size=51539607552 --replica_num=1 --verify=true --wait_seconds=1800
+```
+   判据：10000 succeeded、errors=0；记录段名 `SEG=141.61.84.149:<port>`。若跨机预填不通（连接/元数据失败），原文带回并跳过 C。
+3) node5 reader（master 指向本机；`--segments=$SEG` 或试 `--global_segment_size=0` 自动发现，二选一记录）：
+   env 同 B + `--gpu_mode=npu-peermem`；`--metadata_server=http://127.0.0.1:8080/metadata --master_server=127.0.0.1:50051`；其余参数同 B。跑 10s → `/tmp/p183_c1_localmaster.log`；再跑一次 `MC_WORKERS_PER_CTX=1` → `/tmp/p183_c2_localmaster_w1.log`。
+- 给每组 FINAL SUMMARY + query_us/read_us 均值 + `Segment [0]` 行；若 query_us 从 ~376 降到 ~tens µs 且总 Avg 相应下降 → 证实 query 主要是跨机 RPC/网络开销。
+
+**D. 收尾**：停 node5 master、node3 writer、清 `/tmp/mc_run`（保留 `/tmp/p183_*`）；注明「批次 P3-62 完毕」，带回 A/B/C 全部材料。
