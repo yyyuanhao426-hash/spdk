@@ -13911,3 +13911,33 @@ cat /sys/class/net/$IFACE/queues/rx-0/rps_cpus 2>/dev/null
 - 判读：若换到 NIC 所在 NUMA 后 query 明显下降 → NUMA/中断路径影响；若 query 仍 340+ → 基本是 RTT/协议/主机侧处理，再决定下一步（如 query 分布是长尾还是整体偏高等）。
 
 **D. 收尾**：停 master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p184_*`）；注明「批次 P3-63 完毕」，带回 A/B/C 全部材料。
+
+### 回执导入 2026-12-31 #P363 / 批次 P3-63 完成（#184 回执）
+
+**判定：query 340~385µs 根因命中——node5 的 NIC 中断绑死在 CPU239（NUMA2），把 239 纳入 cpuset 后 query mean 348→164µs（p50 285→89）、a Avg 468.74→343.06µs（repeat 395.19）、吞吐 8525→11648 MiB/s。**
+- 网络：`enp38s0`（r8169，numa_node=2），IRQ 39 唯一绑 CPU239；UB 设备无 numa_node。
+- query 分布（0-3 绑核）：mean 348 / p50 285 / p90 563 / p99 1008（主体 200~400µs，非长尾）。
+- cpuset 对照：C1(192-195) Avg 547.28；C2(0-3,192-195) 543.46；C3(192-195,239) **343.06**（repeat 395.19）；C4(192-196 不含239) 594.20。
+- 注意：node3 另有他人进程 `/home/Mooncake/outputs/bin/mooncake_master --rpc_port=17701`；pkill 必须用路径前缀，勿用 `pkill -x mooncake_master`。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.13。
+
+### 指令 2026-12-31 #185：批次 P3-64（a 最佳 cpuset 复测 + 应用补丁 0009 做 NPU staging pin 攻 b）
+
+**背景**：a 已到 343~395µs（对 GDR 278.07 还差 ~65~117µs）；b 仍 2491µs，GDR 文档（E3-N/NOF-269）指出 staging H2D 必须 pin 池（pageable 拷贝 414→336µs）。我已写好 NPU 版 **补丁 0009**：`MC_UB_STAGING_POOL_PIN=1` 时用 `aclrtMallocHost` 分配 UB staging 池（析构/失败路径配对 `aclrtFreeHost`），日志 `[staging-pin] aclrtMallocHost staging pool OK size=...`、`registered ... pinned=1`。本批：①补测 cpuset `0-3,239`（把 B1 的 read 优势与 C3 的 query 优势合并）；②应用 0009、重编 bench；③b 场景同 cpuset 对照（无 pin 基线 vs PIN）。不改系统配置；不碰 node3 他人进程。
+
+**A. 应用补丁 0009 + 重编（node5）**
+- 补丁：`doc/agents/patches/mooncake-npu/0009-feat-npu-MC_UB_STAGING_POOL_PIN-1-pins-NPU-staging-p.patch`（5020 B，md5 `8d13489516612dd0cfe5e57dbeaa67f5`，基于 `dcc3bfd`，改 2 文件 +51/-2：`ub_transport.h` 加 `staging_pool_pinned_`；`ub_transport.cpp` 新增 `stagingPoolPinEnabled()` + `acquireStaging` 分配/释放 + 析构/错误路径配对释放与日志）。
+- 照旧：md5 校验 → 传 node5 → `cd /root/mooncake-npu && patch -p1 < 0009-*.patch`（2 文件，无 .rej/.orig）→ `cmake --build build --target stress_cluster_bench -j$(nproc)`（BUILD_RC=0，记 bench md5）。
+
+**B. a 场景 cpuset 复测（10k keys，node3 master+预填 10k 照 #182 B；env 同 #184 B1；`--gpu_mode=npu-peermem --duration=10 --statis_interval=1 --verify=false --shuffle_seed=0 --num_keys=10000 --local_buffer_size=2147483648 --warmup_keys=45`；workers 默认）**
+1) B1：`taskset -c 0-3,239` → `/tmp/p185_a_0_3_239.log`；
+2) B2：`taskset -c 192-195,239`（=C3）复测一次 → `/tmp/p185_a_192_195_239.log`（确认与 343/395 同量级及波动）。
+- 每组给 FINAL SUMMARY + query/read mean/p50（采样 0.01）；据此选最佳 cpuset（记 `BEST_CPUSET`）。
+
+**C. b 场景 staging pin 对照（同 10k keys；`--gpu_mode=npu-staging --global_segment_size=0 --num_keys=10000 --verify=false --shuffle_seed=0 --duration=10 --statis_interval=1 --local_buffer_size=2147483648 --warmup_keys=45`；env 公共 `MC_HIFREQ_LOG_SAMPLE_RATE=0.01 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；前缀 `taskset -c $BEST_CPUSET`）**
+1) C1（无 pin 基线，同 cpuset）：不加 `MC_UB_STAGING_POOL_PIN` → `/tmp/p185_b_nopin.log`；判据行（`UbTransport GPU mode: staging`、`registered CPU staging pool ... pinned=0`、`staged_bytes=...`）；给 summary + query/read/wait 均值。
+2) C2（PIN）：加 `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648` → `/tmp/p185_b_pin.log`；**判据**：日志出现 `[staging-pin] aclrtMallocHost staging pool OK size=2147483648` + `registered CPU staging pool base=... size=2147483648 pinned=1`；无 aclError/H2D copy failed；给 summary（Avg/P50/P90/P99/P99.9/吞吐）+ query/read/wait 均值。
+3) C3（可选，验证正确性）：C2 同 env 改 `--verify=true --duration=5`（或 10s）→ `Segment verification: errors=0`、`failed: 0`；或若耗时可不做，注明。
+- 对比 C1 vs C2：pin 后 b 的 wait/read/Avg 降幅；对照 GDR 文档（pin 使 copy 414→336µs）。
+
+**D. 收尾**：停 master/writer/reader（node3 用路径前缀 pkill，勿伤 `/home/Mooncake/...` 他人进程）、清 `/tmp/mc_run`（保留 `/tmp/p185_*`）；注明「批次 P3-64 完毕」，带回 A/B/C 全部材料与 `BEST_CPUSET`。

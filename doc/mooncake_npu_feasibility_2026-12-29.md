@@ -358,3 +358,21 @@ GDR 4090D、1/1、avg（µs），S/R：
   5. **HBM 锁频**（GPU 专属）：不锁 17s 后 HBM 10251→405MHz，a 610.81→257.21µs；NPU 需在持续 DMA 下观察 npu-smi 频率/功耗（我们 3×60s avg 638/652/643 稳定，暂未见阶跃）。
   6. **BAR1 32G** 与 **E3-CK（NoF VMM pin ctx 回退）** 是 c/d 阶段参考，a/b 用不到。
 - **官方方法学**：9 档 IO size；NOF-268 每格 5 有效轮×60s、NOF-269 1 轮×60s；pilot 10s 定 N；c/d SSD 慢窗口需 filler（140×3MiB）或补丁；`--verify=false` 只验长度不验内容；门禁看日志 `direct_read_submitted_bytes`/`staged_bytes=0`/`cuda_io_submitted>0`/`[staging-pin]`。
+
+### 7.13 query 定位命中：NIC IRQ 绑核（CPU239，NUMA2）纳入 cpuset（2026-12-31，批次 P3-63 / #184）
+
+- node5 网络：`enp38s0`（r8169，BDF 0000:a1:00.0，**numa_node=2**），唯一中断 39 绑死在 **CPU239**（NUMA2）；RPS 关；irqbalance 在跑；UB 设备无 numa_node。
+- query_us 分布（10k keys 10s，采样 breakdown）：绑核 0-3 后 query mean 348 / **p50 285** / p90 563 / p99 1008；主体在 200~400µs（非长尾）×
+- cpuset 对照（a 场景 10k keys 10s，workers 默认，µs）：
+
+| 组 | cpuset | Avg | P50 | P99 | 吞吐 MiB/s | query mean/p50 | read mean/p50 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| B1（#183） | 0-3 | 468.74 | 434.18 | 1097.73 | 8525 | 348.3 / 285 | 140.3 / 111 |
+| C1 | 192-195 | 547.28 | 512.00 | 1064.96 | 7302 | 370.7 / 368 | 208.0 / 218 |
+| C2 | 0-3,192-195 | 543.46 | 483.33 | 1392.64 | 7350 | 397.6 / 377 | 163.1 / 119 |
+| C3 | **192-195,239** | **343.06** | 253.95 | 876.54 | **11648** | **164.1 / 89** | 181.2 / 153 |
+| C3 repeat | 192-195,239 | 395.19 | 364.54 | 892.93 | 10112 | 221.4 / 134 | 199.4 / 197 |
+| C4 对照 | 192-196（不含 239） | 594.20 | 573.44 | 1130.49 | 6726 | 367.1 / 322 | 242.9 / 234 |
+
+- **判读**：把 NIC IRQ 所在核 239 纳入进程 cpuset 后，query mean 348→164µs（p50 285→89）、总 Avg 468.74→343.06µs（repeat 395.19）、吞吐 8525→11648 MiB/s；C4（多一核但不含 239）反而更差 → 差异就是是否包含 IRQ 核 239（client 网络线程与 IRQ 同核/同 NUMA，省去跨 NUMA 唤醒）。至此 a 时延 = query ~164（p50 89）+ read ~181（p50 153），已接近 GDR 跨机 a 278.07µs（1.23×~1.42×）。
+- 注意：node3 上有另一 root 进程 `/home/Mooncake/outputs/bin/mooncake_master --rpc_port=17701`（非本任务），后续 pkill 必须用路径前缀，勿用 `pkill -x mooncake_master`。

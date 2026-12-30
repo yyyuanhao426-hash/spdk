@@ -1,0 +1,116 @@
+From cac76091af96a9e8f192dd03a9e159d6d3014a29 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Wed, 30 Dec 2026 16:14:58 +0800
+Subject: [PATCH] feat(npu): MC_UB_STAGING_POOL_PIN=1 pins NPU staging pool via
+ aclrtMallocHost (GDR E3-N/NOF-269 analogue), paired aclrtFreeHost
+
+---
+ .../kunpeng_transport/ub_transport.h          |  1 +
+ .../kunpeng_transport/ub_transport.cpp        | 52 ++++++++++++++++++-
+ 2 files changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h b/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h
+index 778b995..306d3f5 100644
+--- a/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h
++++ b/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h
+@@ -196,6 +196,7 @@ class UbTransport : public Transport {
+     std::vector<DeviceRegion> device_regions_;
+     std::mutex staging_pool_mutex_;
+     void* staging_pool_base_ = nullptr;
++    bool staging_pool_pinned_ = false;
+     size_t staging_pool_size_ = 0;
+     size_t staging_pool_offset_ = 0;
+     std::deque<std::pair<void*, size_t>> staging_free_list_;
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+index 0c5663b..703a29f 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+@@ -69,6 +69,16 @@ size_t getUbStagingPoolSize() {
+     }();
+     return pool_size;
+ }
++
++bool stagingPoolPinEnabled() {
++    static const bool enabled = [] {
++        const char* env = std::getenv("MC_UB_STAGING_POOL_PIN");
++        if (!env || !*env) return false;
++        std::string v(env);
++        return v == "1" || v == "true" || v == "on";
++    }();
++    return enabled;
++}
+ }  // namespace
+ 
+ UbTransport::UbTransport(UB_ENDPOINT_TYPE endpoint_type)
+@@ -80,9 +90,18 @@ UbTransport::~UbTransport() {
+ #endif
+     if (staging_pool_base_) {
+         unregisterLocalMemory(staging_pool_base_, true);
++#if defined(USE_ASCEND)
++        if (staging_pool_pinned_) {
++            aclrtFreeHost(staging_pool_base_);
++        } else {
++            ub_free_memory(staging_pool_base_);
++        }
++#else
+         ub_free_memory(staging_pool_base_);
++#endif
+         staging_pool_base_ = nullptr;
+         staging_pool_size_ = 0;
++        staging_pool_pinned_ = false;
+     }
+     metadata_->removeSegmentDesc(local_server_name_);
+     batch_desc_set_.clear();
+@@ -307,21 +326,50 @@ Status UbTransport::acquireStaging(size_t size, StagingLease& lease) {
+     std::lock_guard<std::mutex> lock(staging_pool_mutex_);
+     if (!staging_pool_base_) {
+         staging_pool_size_ = std::max(getUbStagingPoolSize(), aligned_size);
+-        staging_pool_base_ = ub_allocate_memory(alignment, staging_pool_size_);
++        staging_pool_pinned_ = false;
++#if defined(USE_ASCEND)
++        if (stagingPoolPinEnabled()) {
++            void* host_ptr = nullptr;
++            if (aclrtMallocHost(&host_ptr, staging_pool_size_) == ACL_SUCCESS &&
++                host_ptr != nullptr) {
++                staging_pool_base_ = host_ptr;
++                staging_pool_pinned_ = true;
++                LOG(INFO) << "[staging-pin] aclrtMallocHost staging pool OK size="
++                          << staging_pool_size_;
++            } else {
++                LOG(WARNING) << "[staging-pin] aclrtMallocHost failed size="
++                             << staging_pool_size_
++                             << ", fallback to pageable staging pool";
++            }
++        }
++#endif
++        if (!staging_pool_base_) {
++            staging_pool_base_ = ub_allocate_memory(alignment, staging_pool_size_);
++        }
+         if (!staging_pool_base_) {
+             return Status::Memory("UbTransport: allocate CPU staging pool");
+         }
+         int ret = registerLocalMemory(staging_pool_base_, staging_pool_size_,
+                                       kWildcardLocation, false, true);
+         if (ret) {
++#if defined(USE_ASCEND)
++            if (staging_pool_pinned_) {
++                aclrtFreeHost(staging_pool_base_);
++            } else {
++                ub_free_memory(staging_pool_base_);
++            }
++#else
+             ub_free_memory(staging_pool_base_);
++#endif
+             staging_pool_base_ = nullptr;
+             staging_pool_size_ = 0;
++            staging_pool_pinned_ = false;
+             return Status::Context(
+                 "UbTransport: register CPU staging pool failed");
+         }
+         LOG(INFO) << "UbTransport: registered CPU staging pool base="
+-                  << staging_pool_base_ << " size=" << staging_pool_size_;
++                  << staging_pool_base_ << " size=" << staging_pool_size_
++                  << " pinned=" << (staging_pool_pinned_ ? 1 : 0);
+     }
+ 
+     for (auto it = staging_free_list_.begin(); it != staging_free_list_.end();
