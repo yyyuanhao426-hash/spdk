@@ -13452,3 +13452,70 @@ done
 ```
 
 **D. 收尾**：无残留进程/临时目录；注明「批次 P3-56 续-3 取证完毕」，带回 A/B/C 材料。
+
+### 指令 2026-12-30 #175：批次 P3-56 续-4（借鉴 GDR E3-CW 结论：查 dev_cap/priority_info + 补丁 0005 让 jetty priority 按 trans_mode 自动选 RTP/CTP 并支持 env 覆盖）
+
+**背景（GDR 项目已有同类证据）**：GDR 项目 2026-11-12 的 E3-CV/E3-CW 记录（`D:\gds性能\handover-repo\HANDOVER.md` 行 5946-6004）：
+- 某 UMDK/udma 组合下 RM 失败根因是 udma 未上报 `rm_tp_cap/rc_tp_cap/um_tp_cap`（补上后 RM jetty 可建）；
+- 同事工具在 RM 下仍失败的原因是其代码**硬编码 `priority=6`（CTP）——"RM 需要 RTP"**，UMDK `urma_perftest` 的 `get_jetty_priority_by_tp_type()` 是**扫描 `priority_info[].tp_type.bs.rtp` 选 priority** 的。
+- 我们当前 Mooncake `urma_endpoint.cpp` 同样硬编码 `jfs_cfg.priority = 15` 且 `rjetty.tp_type = URMA_CTP`——与本批 rc=22 高度相关。
+本指令：①只读打印 node5/node3 的 `dev_cap`（尤其 `trans_mode`/`rm_tp_cap`/`priority_info[0..15]`）；②应用补丁 0005（默认按 trans_mode 从 `priority_info` 自动选 priority：RM→第一个 `tp_type.bs.rtp==1` 的 priority，其余→第一个 ctp；可用 `MC_URMA_JETTY_PRIORITY=0..15` 覆盖；`rjetty.tp_type` 可用 `MC_URMA_TP_TYPE=rtp|ctp` 覆盖，默认仍 CTP）；③增量重编 bench 重跑 a 场景，失败则按组合做 env 对照。只读 + 一次增量重编，不改系统。
+
+**A. dev_cap 探针（node5 与 node3 都跑，只读；关键 gate）**
+```bash
+cat > /tmp/p175_caps.c <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <urma_api.h>
+int main(void) {
+    if (urma_init(NULL)) { printf("urma_init failed\n"); return 1; }
+    int n = 0;
+    urma_device_t **devs = urma_get_device_list(&n);
+    printf("devices=%d\n", n);
+    for (int i = 0; devs && i < n; i++) {
+        urma_device_attr_t a; memset(&a, 0, sizeof(a));
+        if (urma_query_device(devs[i], &a)) { printf("dev=%s query_fail\n", devs[i]->name); continue; }
+        printf("dev=%s trans_mode=0x%x max_jfs_depth=%u max_jfs_sge=%u max_jfs_rsge=%u max_jfr_sge=%u\n",
+               devs[i]->name, (unsigned)a.dev_cap.trans_mode,
+               (unsigned)a.dev_cap.max_jfs_depth, (unsigned)a.dev_cap.max_jfs_sge,
+               (unsigned)a.dev_cap.max_jfs_rsge, (unsigned)a.dev_cap.max_jfr_sge);
+        printf("  rm_tp_cap=0x%x rc_tp_cap=0x%x um_tp_cap=0x%x\n",
+               a.dev_cap.rm_tp_cap.value, a.dev_cap.rc_tp_cap.value, a.dev_cap.um_tp_cap.value);
+        for (int p = 0; p < 16; p++) {
+            printf("  prio[%2d] SL=%u tp_type=0x%x (rtp=%u ctp=%u utp=%u)\n", p,
+                   a.dev_cap.priority_info[p].SL, a.dev_cap.priority_info[p].tp_type.value,
+                   a.dev_cap.priority_info[p].tp_type.bs.rtp,
+                   a.dev_cap.priority_info[p].tp_type.bs.ctp,
+                   a.dev_cap.priority_info[p].tp_type.bs.utp);
+        }
+    }
+    if (devs) urma_free_device_list(devs);
+    urma_uninit();
+    return 0;
+}
+EOF
+gcc -O2 /tmp/p175_caps.c -o /tmp/p175_caps -I/usr/include/ub/umdk/urma -L/usr/lib64 -lurma 2>&1 | head -20
+# node5 运行（带真实驱动 libascend_hal 预加载避免冲突；若报 device open 失败可试不加 LD_PRELOAD 再跑一次）：
+LD_LIBRARY_PATH=/usr/lib64 /tmp/p175_caps 2>&1 | head -120
+# 辅助（若有）：
+which urma_admin 2>/dev/null && urma_admin show 2>&1 | head -60
+modinfo udma 2>/dev/null | grep -E "^(filename|version|srcversion)" ; lsmod | grep -E "udma|uburma|ubcore|ubagg|bridge"
+```
+- 若节点头文件缺 `rm_tp_cap/rc_tp_cap/um_tp_cap` 或 `priority_info` 字段导致编译失败：把这 3 行/循环注释掉重编（只保留 trans_mode/max_* 打印），并带回编译报错原文与 `urma_types.h` 里 `urma_device_cap_t` 的字段名列表。
+- 带回两节点 A 的**完整输出**（重点：`udmac0d1e2` 的 `rm_tp_cap` 是否非 0、哪些 priority 的 rtp=1）。
+
+**B. 应用补丁 0005（node5，接在已应用 0001-0004 之后）**
+- 补丁：`doc/agents/patches/mooncake-npu/0005-fix-npu-select-URMA-jetty-priority-from-dev_cap.prio.patch`（4005 B，md5 `7026792a820ff8fb220ec0592aa8327f`，基于 `6a32439`，改 1 文件 +54/-1：`urma_endpoint.cpp`，新增 hunk 在 construct()（jfs priority）与 doSetupConnection()（rjetty.tp_type），与 0004 的失败日志 hunk 不重叠）。
+- 流程照旧：校验 md5 → 去后缀传 node5 → 恢复后缀 → 校验 → `cd /root/mooncake-npu && patch -p1 < 0005-*.patch`（预期 1 文件，无 .rej/.orig）。
+- 增量重编（同 #173 环境）：`cmake --build build --target stress_cluster_bench -j$(nproc) 2>&1 | tee /tmp/p175_build.log; echo BUILD_RC=$?`
+- 预期新日志行：`URMA jetty priority=<p> trans_mode=<m> (from MC_URMA_JETTY_PRIORITY or priority_info scan)`（构造 jetty 前打一次）。
+
+**C. 重跑 a 场景（node3 master+预填 200 keys（MC_STORE_MEMCPY=1），node5 reader 10s；命令/环境同 #173 D3）**
+按顺序最多跑 3 组（每组都用同一套 node3 master+segment，reader 短跑 10s），每组记录 `URMA jetty priority=` 行、第一条 `Failed to urma_post_jetty_send_wr rc=...` 行或成功结果：
+1. 默认（0005 自动选 priority；node5 reader 环境同 #173 D3）；
+2. 若仍失败且 A 探针有 rtp=1 的 priority：`MC_URMA_JETTY_PRIORITY=<该 p> MC_URMA_TP_TYPE=rtp ./stress_cluster_bench ...`；
+3. 若仍失败：`MC_URMA_TRANS_MODE=RM MC_URMA_TP_TYPE=rtp MC_URMA_JETTY_PRIORITY=<该 p> ...`（显式写全，排除继承环境）。
+- 若 1 成功（verify 通过、failed=0），直接带回时延汇总（avg/P50/P90/P99/P99.9/P99.99，µs）与判定行（is_gpu_seg=1、effective_path=ub/gdr-peermem）；无需跑 2/3。
+- 每组若失败：带回首 3 条 rc 行 + reader 汇总尾部 + 是否出现新增库/内核日志；每组日志留 `/tmp/p175_a_run{1,2,3}.log`。
+
+**D. 收尾**：清理 node3/node5 进程与临时目录（保留 `/tmp/p175_*` 证据）；带回 A（两节点 caps）+ B（BUILD_RC/补丁应用）+ C（各组结果/日志摘录），注明「批次 P3-56 续-4 完毕」。

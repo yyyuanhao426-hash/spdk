@@ -1,0 +1,88 @@
+From 4eb4d5380f08da8fda08c87733b4593d73496bea Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Wed, 30 Dec 2026 12:07:32 +0800
+Subject: [PATCH] fix(npu): select URMA jetty priority from
+ dev_cap.priority_info by trans_mode (RM->RTP), env override
+ MC_URMA_JETTY_PRIORITY/MC_URMA_TP_TYPE
+
+---
+ .../kunpeng_transport/urma/urma_endpoint.cpp  | 55 ++++++++++++++++++-
+ 1 file changed, 54 insertions(+), 1 deletion(-)
+
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
+index f870cc4..89d1ff7 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
+@@ -843,11 +843,49 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
+         pt_construct.End(-1);
+         return ERR_MEMORY;
+     }
++    uint8_t jfs_priority = 15;
++    {
++        // GDR project finding (E3-CW): RM needs an RTP-capable priority from
++        // dev_cap.priority_info[], and hardcoding a CTP-only priority can be
++        // rejected by the UMDK/udma stack. Auto-select by trans_mode unless
++        // MC_URMA_JETTY_PRIORITY overrides it.
++        int chosen = -1;
++        const char* prio_env = std::getenv("MC_URMA_JETTY_PRIORITY");
++        if (prio_env && *prio_env) {
++            int v = atoi(prio_env);
++            if (v >= 0 && v <= 15) {
++                chosen = v;
++            } else {
++                LOG(WARNING) << "Invalid MC_URMA_JETTY_PRIORITY=" << prio_env;
++            }
++        }
++        if (chosen < 0) {
++            const bool want_rtp = (context_->transMode() == URMA_TM_RM);
++            for (int i = 0; i <= 15; ++i) {
++                const auto& ti = context_->dev_attr_.dev_cap.priority_info[i].tp_type;
++                const bool ok = want_rtp ? (ti.bs.rtp != 0) : (ti.bs.ctp != 0);
++                if (ok) {
++                    chosen = i;
++                    break;
++                }
++            }
++        }
++        if (chosen < 0) {
++            LOG(WARNING) << "No priority_info entry matches trans_mode="
++                         << (int)context_->transMode()
++                         << "; fallback priority=15";
++            chosen = 15;
++        }
++        jfs_priority = static_cast<uint8_t>(chosen);
++        LOG(INFO) << "URMA jetty priority=" << (int)jfs_priority
++                  << " trans_mode=" << (int)context_->transMode()
++                  << " (from MC_URMA_JETTY_PRIORITY or priority_info scan)";
++    }
+     urma_jfs_cfg_t jfs_cfg = {
+         .depth = 2048,  // DEFAULT_DEPTH (512)
+         .trans_mode =
+             context_->transMode(), /* override via MC_URMA_TRANS_MODE */
+-        .priority = 15,            // URMA_MAX_PRIORITY 15
++        .priority = jfs_priority,  // URMA_MAX_PRIORITY 15
+         .max_sge = 5,              // SGE_NUM_MAX 5
+         .rnr_retry = 7,            // URMA_TYPICAL_RNR_RETRY    7
+         .err_timeout = 17,         // URMA_TYPICAL_ERR_TIMEOUT   17
+@@ -1486,6 +1524,21 @@ int UrmaEndpoint::doSetupConnection(int jetty_index,
+     rjetty.trans_mode = context_->transMode();
+     rjetty.type = URMA_JETTY;
+     rjetty.tp_type = URMA_CTP;
++    {
++        // MC_URMA_TP_TYPE=rtp overrides the import tp_type (default CTP).
++        const char* tp_env = std::getenv("MC_URMA_TP_TYPE");
++        if (tp_env && *tp_env) {
++            std::string tp(tp_env);
++            if (tp == "rtp" || tp == "RTP") {
++                rjetty.tp_type = URMA_RTP;
++            } else if (tp == "ctp" || tp == "CTP") {
++                rjetty.tp_type = URMA_CTP;
++            } else {
++                LOG(WARNING) << "Unknown MC_URMA_TP_TYPE=" << tp_env
++                             << ", keep CTP";
++            }
++        }
++    }
+     rjetty.flag.value = 0;
+     LOG(INFO) << "Peer jetty id = " << peer_jetty_num;
+     auto t_import_start = std::chrono::steady_clock::now();
