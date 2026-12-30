@@ -13667,3 +13667,57 @@ MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304 \
 - 带回 B 的每轮 SUMMARY 行；若明显更快，注明差值。
 
 **C. 收尾**：停 master/writer/reader、清理 `/tmp/mc_run` 与临时文件（保留 `/tmp/p179_*`）；注明「批次 P3-58 完毕」，带回 A（3 段统计+原文样例）与 B 结果。
+
+### 回执导入 2026-12-30 #P358 / 批次 P3-58 完成（#179 回执）
+
+**判定：644µs 拆解完成。** 4MB 请求 total 647µs ≈ query_us 350（54%，Store Query RPC；GDR a 同项 35µs）+ read_us 294（45%）。
+- read_us 294 = submit 13.5 + wait 272；wait 272 = queue_wait 116.6 + post→CQ 149.1 + post_call 2.6 + dequeue 1.0。
+- worker idle 96~99%、queue_blocked/jetty_full/jfc_full=0、post_failed=0、poll_errors=0；`active_loop_gap_max` 11~29µs。
+- 判读：read 侧相对裸 4MB 86µs 多出约 180µs ≈ 两次跨线程唤醒（client→post worker ~117 + post→poll worker ~63）；query 350µs 为最大单点（疑 host CPU 唤醒/C-state 或 master RPC 路径，待查）。
+- slice 对照（10s）：1MB 620.45µs / 4MB 688.28µs(+11%) / 256KB 606.79µs(-2.2%) → 切片不是主要矛盾。
+- 数据写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.7。
+
+### 指令 2026-12-30 #180：批次 P3-59（拆解验证：节点 CPU/网络 RTT 基线 + workers=1 / 热缓存 对照，定位 query 350µs 与唤醒 ~180µs）
+
+**背景**：#179 拆解出两大块——query_us 350µs（GDR 35µs）与 read 内约 180µs 的疑似跨线程唤醒开销。怀疑与我们 node5 host CPU 的 idle/C-state 唤醒延迟或 coro_rpc/master 路径有关。本批做环境基线（只读 + 轻量 RTT）+ 三个 10s 对照组，直接验证。不改代码。
+
+**A. 节点基线（node5 与 node3 都做，只读）**
+```bash
+lscpu | head -25; nproc; cat /proc/loadavg; numactl -H 2>/dev/null | head -20
+for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do cat $f 2>/dev/null; done | sort | uniq -c
+for s in /sys/devices/system/cpu/cpu0/cpuidle/state*; do echo "$s $(cat $s/name 2>/dev/null) lat=$(cat $s/latency 2>/dev/null) usage=$(cat $s/usage 2>/dev/null)"; done
+cat /sys/fs/cgroup/cpu.max 2>/dev/null; cat /sys/fs/cgroup/cpu.stat 2>/dev/null | head -8
+```
+- ping RTT：node5→node3 `ping -c 20 -q 141.61.84.149`；node3→node5 `ping -c 20 -q 141.61.85.186`（记录 avg/mdev）。
+- TCP echo RTT（更贴近 RPC）：
+```bash
+# node3 起 echo（后台，结束 kill）：
+python3 - <<'EOF' &
+import socket
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("0.0.0.0",18601)); s.listen(1); c,_=s.accept()
+while True:
+    d=c.recv(64)
+    if not d: break
+    c.sendall(d)
+EOF
+# node5 测 1000 次 32B 往返：
+python3 - <<'EOF'
+import socket,time
+s=socket.create_connection(("141.61.84.149",18601)); lat=[]
+for i in range(1000):
+    t0=time.perf_counter(); s.sendall(b"x"*32); s.recv(32); lat.append((time.perf_counter()-t0)*1e6)
+lat.sort(); print("echo n=%d avg=%.1f p50=%.1f p99=%.1f min=%.1f us"%(len(lat),sum(lat)/len(lat),lat[len(lat)//2],lat[int(len(lat)*0.99)],lat[0]))
+EOF
+```
+带回 A 全部输出（节点基线 + ping + echo）。
+
+**B. 三~四组对照（node3 master+800 keys 预填照 #178 A；node5 reader 10s：同 #178 B 基础 env + `--shuffle_seed=0 --verify=false --duration=10 --statis_interval=1`，开 `MC_HIFREQ_LOG_SAMPLE_RATE=0.01` 取 breakdown；**不设** `MC_UB_WORKER_DIAG`）**
+1) R1 基线：`MC_WORKERS_PER_CTX` 默认；`MC_STORE_LOCAL_HOT_CACHE_SIZE=0`（同 #178）。
+2) R2 `MC_WORKERS_PER_CTX=1`（post+poll 同 worker，少一次跨线程唤醒）。
+3) R3 去掉 `MC_STORE_LOCAL_HOT_CACHE_SIZE=0`（用默认热缓存），其余同 R1。
+4) R4（可选）`MC_WORKERS_PER_CTX=1` + 去掉 hot cache=0，同时验证。
+每题给出：FINAL SUMMARY 的 Avg/P50/P99/throughput + 解析 `get_into_breakdown` 的 query_us/read_us 均值（n）与 `transfer_data_breakdown` 的 submit_us/wait_us 均值；日志 `/tmp/p180_r{1,2,3,4}.log`。
+- 若 R2 明显降低 read_us、R3 明显降低 query_us → 分别证实“唤醒开销”和“Query RPC 开销”假设。
+
+**C. 收尾**：停 echo/master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p180_*`）；注明「批次 P3-59 完毕」，带回 A + B 全部材料。

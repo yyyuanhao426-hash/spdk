@@ -259,3 +259,20 @@
 另：CTP 修复后 node3 writer 同机 loopback URMA 直写也恢复成功（10 key×2 段 20/20、verify errors=0；此前全部 rc=22）。
 
 下一步（#179）：带 `MC_HIFREQ_LOG_SAMPLE_RATE=0.01` + `MC_UB_WORKER_DIAG=1` 短跑取 `get_into_breakdown`（query/select/read/total）、`transfer_data_breakdown`（submit/wait）、`ub_worker_breakdown`（queue_wait/post_to_cq/post_call/poll）拆解 644µs 的构成，对照 GDR a（query 35 + 数据面 355 量级，优化后 276）。
+
+### 7.7 a 场景 644µs 拆解（2026-12-30，批次 P3-58 / #179）
+
+采样 10s（`MC_HIFREQ_LOG_SAMPLE_RATE=0.01` + `MC_UB_WORKER_DIAG=1`，n=152 条 breakdown；同次 summary Avg 620µs 与 644 同量级）：
+
+| 段 | 均值（µs） | 占比 | 说明 |
+|---|---:|---:|---|
+| query_us（Store Query / GetReplicaList RPC） | **349.8** | 54% | min 118 / max 618；GDR a 同项 35µs（约 10× 差） |
+| select_us | 0.6 | — | |
+| read_us（Transfer） | **294.4** | 45% | = submit 13.5 + wait 272 |
+| ├ submit_us | 13.5 | | |
+| └ wait_us 272 = queue_wait 116.6 + post→CQ 149.1 + post_call 2.6 + dequeue 1.0 | | | GDR：queue_wait 20 / post→CQ 56(64 片口径) / 1 片 post→CQ≈86.2 |
+| total_us | 647.4 | 100% | |
+
+- worker：idle 96~99%，无 queue_blocked/jetty_full/jfc_full，post_failed=0、poll_errors=0 → 非队列背压；`active_loop_gap_max` 11~29µs（无 sleep 盲区）。
+- 拆解判读：read_us 294 ≈ 裸 4MB 86µs + **约 180µs 的两次跨线程唤醒（client→post worker ≈117µs、post worker→poll worker ≈63µs）** + 提交/开销 ~17µs；query_us 350µs 是最大单点（疑似同一节点 host CPU 唤醒/C-state 或 master RPC 路径问题，待 #180 验证）。
+- slice 对照（10s，verify=false）：1MB 620.45µs / 4MB 688.28µs（+11%）/ 256KB 606.79µs（-2.2%）→ 切片粒度不是主要矛盾。
