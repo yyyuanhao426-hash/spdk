@@ -1,0 +1,75 @@
+From f363224ee6cf95f3b4483f4461a34506575f911b Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Wed, 30 Dec 2026 14:15:51 +0800
+Subject: [PATCH] fix(npu): align URMA jetty priority tp_type with import
+ tp_type (default CTP -> CTP priority), log import tp_type
+
+---
+ .../kunpeng_transport/urma/urma_endpoint.cpp  | 27 ++++++++++++-------
+ 1 file changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
+index 89d1ff7..e3c05de 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/urma/urma_endpoint.cpp
+@@ -845,10 +845,16 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
+     }
+     uint8_t jfs_priority = 15;
+     {
+-        // GDR project finding (E3-CW): RM needs an RTP-capable priority from
+-        // dev_cap.priority_info[], and hardcoding a CTP-only priority can be
+-        // rejected by the UMDK/udma stack. Auto-select by trans_mode unless
+-        // MC_URMA_JETTY_PRIORITY overrides it.
++        // The jetty's bound TP type must match both rjetty.tp_type used on
++        // import and wr.tp_type on post (udma_set_sqe rejects mismatches with
++        // "tp_type unmatched", rc=22). dev_cap.priority_info[] maps each
++        // priority to a tp type (e.g. prio 1/4 = CTP, prio 0/2/3/5.. = RTP).
++        // Keep them consistent: MC_URMA_TP_TYPE selects ctp (default) or rtp;
++        // MC_URMA_JETTY_PRIORITY overrides the priority value.
++        const char* tp_env = std::getenv("MC_URMA_TP_TYPE");
++        const bool want_rtp = (tp_env && *tp_env &&
++                               (std::string(tp_env) == "rtp" ||
++                                std::string(tp_env) == "RTP"));
+         int chosen = -1;
+         const char* prio_env = std::getenv("MC_URMA_JETTY_PRIORITY");
+         if (prio_env && *prio_env) {
+@@ -860,7 +866,6 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
+             }
+         }
+         if (chosen < 0) {
+-            const bool want_rtp = (context_->transMode() == URMA_TM_RM);
+             for (int i = 0; i <= 15; ++i) {
+                 const auto& ti = context_->dev_attr_.dev_cap.priority_info[i].tp_type;
+                 const bool ok = want_rtp ? (ti.bs.rtp != 0) : (ti.bs.ctp != 0);
+@@ -871,15 +876,17 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
+             }
+         }
+         if (chosen < 0) {
+-            LOG(WARNING) << "No priority_info entry matches trans_mode="
+-                         << (int)context_->transMode()
++            LOG(WARNING) << "No priority_info entry matches tp_type="
++                         << (want_rtp ? "rtp" : "ctp")
+                          << "; fallback priority=15";
+             chosen = 15;
+         }
+         jfs_priority = static_cast<uint8_t>(chosen);
+         LOG(INFO) << "URMA jetty priority=" << (int)jfs_priority
+                   << " trans_mode=" << (int)context_->transMode()
+-                  << " (from MC_URMA_JETTY_PRIORITY or priority_info scan)";
++                  << " tp_type=" << (want_rtp ? "rtp" : "ctp")
++                  << " (from MC_URMA_JETTY_PRIORITY/MC_URMA_TP_TYPE or "
++                     "priority_info scan)";
+     }
+     urma_jfs_cfg_t jfs_cfg = {
+         .depth = 2048,  // DEFAULT_DEPTH (512)
+@@ -1540,7 +1547,9 @@ int UrmaEndpoint::doSetupConnection(int jetty_index,
+         }
+     }
+     rjetty.flag.value = 0;
+-    LOG(INFO) << "Peer jetty id = " << peer_jetty_num;
++    LOG(INFO) << "Peer jetty id = " << peer_jetty_num
++              << " tp_type=" << (rjetty.tp_type == URMA_RTP ? "rtp" : "ctp")
++              << " trans_mode=" << (int)rjetty.trans_mode;
+     auto t_import_start = std::chrono::steady_clock::now();
+     SpDiag::PerfPoint pt_import(PerfKey::UB_ENDPOINT_IMPORT_JETTY,
+                                 SpDiag::PerfLevel::DEBUG);

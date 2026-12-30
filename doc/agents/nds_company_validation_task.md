@@ -13519,3 +13519,36 @@ modinfo udma 2>/dev/null | grep -E "^(filename|version|srcversion)" ; lsmod | gr
 - 每组若失败：带回首 3 条 rc 行 + reader 汇总尾部 + 是否出现新增库/内核日志；每组日志留 `/tmp/p175_a_run{1,2,3}.log`。
 
 **D. 收尾**：清理 node3/node5 进程与临时目录（保留 `/tmp/p175_*` 证据）；带回 A（两节点 caps）+ B（BUILD_RC/补丁应用）+ C（各组结果/日志摘录），注明「批次 P3-56 续-4 完毕」。
+
+### 指令 2026-12-30 #176：批次 P3-56 续-5（按 #174/#175 根因修复：jetty priority 与 import tp_type 统一为 CTP → priority 1/4；先 env 验证再落补丁 0006）
+
+**根因（#174 journal 原文 + #175 caps）**：
+- `[UDMA][udma_set_sqe:1022] tp_type unmatched. tp_type:1( ctp ); bind_tp_type:0x1( rtp).` → `JETTY post sq wr failed, ret = 22`：WR/tjetty 侧 `tp_type=CTP`，但本端 jetty 因 priority=15（或 0005 自动选的 0）绑定到 **RTP** TP，两者不一致。
+- caps：`prio 1、4 → ctp=1；prio 0、2、3、5..15 → rtp=1`；`rm_tp_cap=0x2`。
+- #175 组2（两端都 RTP）post 已不被拒，但 node5 侧 `urma_import_jetty` 走 RTP 的 `ubcore_exchange_tp_info` 发 create req 失败→30s 超时；而此前所有 **CTP import 都成功**（NDR 探针在 node5 上也是 RM+CTP+priority=1 通）。
+- **修法**：两端统一 **CTP**——创建 jetty 用 CTP 能力的 priority（1 或 4），import 用 `rjetty.tp_type=URMA_CTP`（原默认）。补丁 0006 把 0005 的“按 trans_mode 选 priority（RM→RTP）”改为“按实际 `MC_URMA_TP_TYPE`（默认 ctp）选同型 priority（默认自动=1）”。
+
+**A. 先不改代码的快速验证（node5 现有 bench 已含 0005，直接 env 覆盖）**
+- 按 #175 C 流程起 node3 master（8080/50051）→ 预填 200 keys（`MC_STORE_MEMCPY=1`，命令见 #175 C）→ node5 reader 10s（环境同 #173 D3，含 `LD_PRELOAD=libascend_hal.so`、`MC_EID_INDEX=6`），**仅加 `MC_URMA_JETTY_PRIORITY=1`**（不要设 `MC_URMA_TP_TYPE`，保持默认 CTP）：
+```bash
+MC_URMA_JETTY_PRIORITY=1 ./build/mooncake-store/benchmarks/stress_cluster_bench \
+  --scenario=segment_read --role=reader --local_hostname=141.61.85.186 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --gpu_mode=npu-peermem --gpu_device=0 \
+  --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=200 --warmup_keys=45 \
+  --verify=true --duration=10 --statis_interval=1 2>&1 | tee /tmp/p176_a_run1.log
+```
+- 判据：日志出现 `URMA jetty priority=1 trans_mode=1 tp_type=ctp`；**不再出现** `Failed to urma_post_jetty_send_wr rc=`；`verify` 通过（`failed: 0`、`Segment verification: errors=0`）；node5 journal 无 `tp_type unmatched`；`dmesg` 无 WARN/Oops。
+- 若组1失败：同法再跑 `MC_URMA_JETTY_PRIORITY=4`（另一 CTP priority），日志 `/tmp/p176_a_run2.log`；两轮都把首 3 条 rc 行 + journal `grep -E "UDMA|ubcore|uburma|tp_type"` 窗口行带回。
+- 若组1成功：带回 `Latency (us)` 汇总行（Avg/P50/P90/P99/P99.9/P99.99）+ 命中判据行（`is_gpu_seg=1`、`effective_path=ub/gdr-peermem`、`UbTransport GPU mode: gdr-peermem`）。
+
+**B. 落补丁 0006 使默认行为一致（在 A 成功后做；A 若失败也可先应用再按 env 排）**
+- 补丁：`doc/agents/patches/mooncake-npu/0006-fix-npu-align-URMA-jetty-priority-tp_type-with-impor.patch`（4007 B，md5 `fefc524fad84248f2ccb9928a07a4e48`，基于 `4eb4d53`（即 0005 之后），改 1 文件 +18/-9：`urma_endpoint.cpp`：
+  1) priority 自动选择改为按实际 `tp_type`（`MC_URMA_TP_TYPE`，默认 ctp）扫 `priority_info` → 默认得 priority=1；`MC_URMA_JETTY_PRIORITY` 仍可覆盖；
+  2) 日志 `URMA jetty priority=.. trans_mode=.. tp_type=ctp|rtp ...`；
+  3) `doSetupConnection` 日志追加 `tp_type=`（`Peer jetty id = N tp_type=ctp trans_mode=1`）。
+- 应用/重编照旧：md5 校验 → 传 node5 → `cd /root/mooncake-npu && patch -p1 < 0006-*.patch`（1 文件，无 .rej/.orig）→ `cmake --build build --target stress_cluster_bench -j$(nproc)`（BUILD_RC=0）。
+- **默认环境**（不设 `MC_URMA_JETTY_PRIORITY`/`MC_URMA_TP_TYPE`/`MC_URMA_TRANS_MODE`）重跑一次 reader（同上命令，新 bench）：预期日志 `URMA jetty priority=1 trans_mode=1 tp_type=ctp`、verify 通过；带回日志行与汇总指标。
+- 若默认仍失败而 A 成功：说明 env/日志路径不一致，带 `URMA jetty priority=` 行与 rc 行回报。
+
+**C. 收尾**：清理 node3/node5 进程与临时目录（保留 `/tmp/p176_*` 证据）；带回 A/B 全部材料，注明「批次 P3-56 续-5 完毕」；若 A/B 全通过，同时注明「a 场景冒烟通过」，本批可进入性能基线测量（4MB 1/1 顺序/随机，≤1500 keys，先冒烟数据）。
