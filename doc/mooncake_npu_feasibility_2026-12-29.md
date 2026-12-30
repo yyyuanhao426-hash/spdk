@@ -344,3 +344,17 @@ GDR 4090D、1/1、avg（µs），S/R：
 - a：绑核后 468.74µs（GDR 278.07 → 仍慢 1.69×；GDR 4MB a 是跨机 master 口径的当前阶段数，比旧 421.8µs 更低，说明 GDR 当前阶段还有新优化/配置）；
 - b：2491µs（GDR 383.90 → 慢 6.5×，主因 staging H2D `aclrtMemcpy` 占 wait ~1.8ms）；
 - c/d 我们尚未实现（NoF NPU 直读/中转）。
+
+### 7.12 GDR/GDS 文档（`D:\mooncake nof vsegment\`）要点摘录 → NPU 对照动作
+
+资料位置：`GDR_GDS_项目交接_给NDR_NDS.md`（§3 方法/§4 结果/§5 踩坑）、`第七阶段-代码&文档\gdr项目优化点\README.md`、`GDR优化点清单_2026-12-07.md`、`taskbooks\NOF-268.md`（a/c 9档）、`taskbooks\NOF-269.md`（b/d staging）。当前阶段 master 在 node2（跨机）、node3=memory provider/NoF target，reader=node1 4090D。
+
+- **官方口径（我们对照用）**：`--scenario=segment_read --role=reader --gpu_mode=gdr-peermem|staging --protocol=ub --gpu_device=0 --replica_num=1 --nof_replica_num=0 --global_segment_size=0 --segments=<mem_seg> --master_admin_port=<metrics> --value_size=4MB --batch_size=1 --num_threads=1 --duration=60 --warmup_keys=45 --statis_interval=5 --shuffle_seed=0/<rand> --key_include_value_size=true --verify=false --local_buffer_size=2G`；前缀 `numactl --cpunodebind=0`；env：`MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 SPDK_URMA_MAX_IO_SIZE=4194304 MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0`（b 追加 `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648`）。
+- **关键优化点（与 NPU 映射）**：
+  1. **UB 调优**：slice 64K→1M/4M + 1/1 `MC_STORE_UB_POLL_SLEEP_US=0` → UB 180→94.7µs，b 1/1 656→484µs；我们已对齐（slice 1M/sleep0/log0/hot cache=0）。
+  2. **CPU 亲和**：GDR 一直用 `numactl --cpunodebind=0`；我们 #183 用 `taskset -c 0-3` 等效验证：a Avg 592→468.74µs（read 265→140）。
+  3. **staging 池 pin（E3-N / NOF-269）**：GDR 的 staging H2D 从 pageable 池拷 → 每次 pin/unpin，copy 414→**336µs**（b 1/1 660→568，d 773→681）；做法：`MC_UB_STAGING_POOL_PIN=1` 时对 client buffer 池(2GiB) + UB staging 池(2GiB) 做 `cudaHostRegister(Portable)` 并配对 unregister。**→ 我们 NPU b 的 ~1.8ms wait 极可能同为 pageable H2D 拷贝**：`ub_transport` staging 池目前由 `ub_allocate_memory`→`numa_alloc_local`（pageable），需加 NPU 版 pin（`aclrtHostRegister`/`aclrtMallocHost`，env `MC_UB_STAGING_POOL_PIN=1`、pool 2GiB、配对释放、日志门禁`[staging-pin]`），预期可大幅压 b。
+  4. 异步 staging（E3-AK）已否决；NoF chunk 512K 无收益；RAID stripe 256K 变差；16/16 busy poll 无收益（CPU×2.6）。
+  5. **HBM 锁频**（GPU 专属）：不锁 17s 后 HBM 10251→405MHz，a 610.81→257.21µs；NPU 需在持续 DMA 下观察 npu-smi 频率/功耗（我们 3×60s avg 638/652/643 稳定，暂未见阶跃）。
+  6. **BAR1 32G** 与 **E3-CK（NoF VMM pin ctx 回退）** 是 c/d 阶段参考，a/b 用不到。
+- **官方方法学**：9 档 IO size；NOF-268 每格 5 有效轮×60s、NOF-269 1 轮×60s；pilot 10s 定 N；c/d SSD 慢窗口需 filler（140×3MiB）或补丁；`--verify=false` 只验长度不验内容；门禁看日志 `direct_read_submitted_bytes`/`staged_bytes=0`/`cuda_io_submitted>0`/`[staging-pin]`。
