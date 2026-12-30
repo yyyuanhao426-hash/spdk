@@ -276,3 +276,19 @@
 - worker：idle 96~99%，无 queue_blocked/jetty_full/jfc_full，post_failed=0、poll_errors=0 → 非队列背压；`active_loop_gap_max` 11~29µs（无 sleep 盲区）。
 - 拆解判读：read_us 294 ≈ 裸 4MB 86µs + **约 180µs 的两次跨线程唤醒（client→post worker ≈117µs、post worker→poll worker ≈63µs）** + 提交/开销 ~17µs；query_us 350µs 是最大单点（疑似同一节点 host CPU 唤醒/C-state 或 master RPC 路径问题，待 #180 验证）。
 - slice 对照（10s，verify=false）：1MB 620.45µs / 4MB 688.28µs（+11%）/ 256KB 606.79µs（-2.2%）→ 切片粒度不是主要矛盾。
+
+### 7.8 NPU b 场景（DRAM 源 + staging 中转）打通（2026-12-30，批次 P3-60 / #181）
+
+补丁 0008 应用/重编 BUILD_RC=0（bench md5 31bbe182d39afb955c7a1b73663fffc7）；b 冒烟通过（4MB 1/1，200 keys，10s，顺序 `shuffle_seed=0`）：
+- 判据命中：`Set MC_UB_GPU_MODE=staging`、`UbTransport GPU mode: staging`、`registered logical device region ... length=4194304 location=*`、`registered CPU staging pool size=1073741824`、`priority=1 tp_type=ctp`、`discovered 1 segments`、`Segment verification: errors=0`、`failed: 0`；无 post 失败、无 `aclError`、无 `H2D staging copy failed`；`staged_bytes=6320816128`（走 staging）。
+- 读数（µs / 吞吐）：
+
+| b 轮次（200 keys, 10s） | Avg | P50 | P90 | P99 | P99.9 | P99.99 | 吞吐 avg |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| verify=true（`npu-staging`） | 2603.05 | 2424.83 | 3112.96 | 4784.13 | 5308.41 | 5484.56 | 601.22 MiB/s（含校验开销） |
+| verify=false（`npu-staging`） | **2345.00** | 2129.92 | 2949.12 | 4521.98 | 5111.81 | 5407.15 | 1705.18 MiB/s |
+| verify=false（`staging` 别名对照） | **2176.33** | 2048.00 | 2588.67 | 4325.38 | 4653.06 | 5026.92 | 1837.58 MiB/s |
+
+- 对比：a（gdr-peermem，正式口径 800 keys 60s）avg 644.40µs / 6203.55 MiB/s → **a 比 b 快约 3.6×**（方向符合目标 1）；但 b 比 GDR b（383µs）慢约 6×，a 比 GDR a（276µs）慢 2.3×。
+- 已知坑（本轮用 `--segments=<远端段>` 规避）：staging 模式 reader 自身也发布了 UB 段（2×1GiB per-NUMA）与 1GiB CPU staging pool，bench 自动发现把自身段算进去 → 读自身段 key 报 `ret=-704`/`Expected one replica`；疑似 reader 未设 `--global_segment_size=0` 所致（a 的 gdr-peermem 模式会强制清零）。下一批验证 `--global_segment_size=0` 是否能免 `--segments`（若可以则无需改码）。
+- 判读：b 的 read 路径含 H2D `aclrtMemcpy`（worker 线程内同步拷贝）+ 与 a 相同的 query/唤醒开销；下一步（#182）统一 10k keys 后拆 b 的 query/read（并做 a 的 workers=1/热缓存 对照）。

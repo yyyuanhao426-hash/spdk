@@ -13770,3 +13770,46 @@ export MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_SLICE_SIZE
 同命令改 `--verify=false --statis_interval=1`，日志 `/tmp/p181_b_seq.log`；带回 FINAL SUMMARY 原文（Avg/P50/P90/P99/P99.9/P99.99、throughput、failed）。可再跑一次 `--gpu_mode=staging`（不写 npu 别名）确认归一化一致（可选）。
 
 **D. 收尾**：停 master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p181_*` 证据）；注明「批次 P3-60 完毕」；若 B/C 通过写「NPU b 场景冒烟通过（staging 中转）」。带回 A/B/C 全部材料。
+
+### 回执导入 2026-12-30 #P360 / 批次 P3-60 完成（#181 回执）
+
+**判定：NPU b 场景（DRAM 源 + staging 中转）冒烟通过。**
+- 0008 应用/重编 BUILD_RC=0（bench md5 31bbe182d39afb955c7a1b73663fffc7）；判据：`UbTransport GPU mode: staging`、`registered logical device region`、`registered CPU staging pool size=1073741824`、`priority=1 tp_type=ctp`、`Segment verification: errors=0`、`failed: 0`、`staged_bytes=6320816128`；无 post 失败/aclError/H2D copy failed。
+- 读数（4MB 1/1 200 keys 10s）：verify=true Avg 2603.05µs / 601 MiB/s；verify=false 顺序 Avg 2345.00µs / 1705 MiB/s（别名 `staging` 对照 2176.33µs / 1838 MiB/s）。对比 a 正式口径 644.40µs / 6204 MiB/s → a 比 b 快 ~3.6×。
+- 坑：staging reader 自发布 UB 段+staging pool，自动发现会把自己的段算进去（ret=-704）；本轮用 `--segments=<远端段>` 规避。下一批验证 `--global_segment_size=0` 是否可免 `--segments`。
+- 数据写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.8。
+
+### 指令 2026-12-30 #182：批次 P3-61（统一 10,000 keys 数据集：a 场景 #180 对照（workers=1/热缓存）+ 节点 CPU/网络基线 + b 场景同数据集拆解）
+
+**目标**：按用户要求，调优/对照组数据量升级为 **10,000 keys（40GiB）**；在 10k keys 上验证 #179 拆解的两个大头（query_us 350µs、read 内 ~180µs 唤醒），并给 b 场景做同数据集拆解（b 目前 2176~2345µs，需看 query/read/H2D 构成）。不改源码。
+
+**A. 节点基线（只读；node5 与 node3）**
+- `lscpu | head -25; nproc; cat /proc/loadavg; numactl -H | head -12`；governor：`for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do cat $f 2>/dev/null; done | sort | uniq -c`；cpuidle：`for s in /sys/devices/system/cpu/cpu0/cpuidle/state*; do echo "$(cat $s/name 2>/dev/null) lat=$(cat $s/latency 2>/dev/null)"; done`；`cat /sys/fs/cgroup/cpu.max 2>/dev/null`。
+- ping（node5→node3、node3→node5 各 `-c 20 -q`，记 avg/mdev）。
+- Python TCP echo RTT（node3 起 18601 echo 服务后台，node5 测 1000 次 32B 往返，输出 avg/p50/p99 µs）——脚本沿用 #180 的（无需重敲，若已保存则直接用；随后 kill echo）。
+- 若 node3 `free -g` 可用内存 < 60GiB，停并回报（20k/10k keys 需要约 40GiB 段 + 余量）。
+
+**B. 10,000 keys 数据集（node3；一次预填，a/b 共用）**
+- node3 部署 `/tmp/mc_run`、起 master（同 #178 A）；预填：
+```bash
+MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
+  --scenario=segment_write --role=writer --local_hostname=141.61.84.149 \
+  --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+  --protocol=ub --device_name=udmac0d1e2 --value_size=4194304 --batch_size=1 --num_threads=1 \
+  --num_keys=10000 --global_segment_size=51539607552 --replica_num=1 --verify=true --wait_seconds=3600
+```
+  记录预填耗时、判据（`10000 succeeded, 0 failed`、`Segment verification: errors=0`）与远端段名 `SEG=141.61.84.149:<port>`（来自日志 `Segment [0]: ...`）。
+
+**C. a 场景对照（10k keys，各 10s，`--verify=false --shuffle_seed=0 --duration=10 --statis_interval=1`；均带 `MC_HIFREQ_LOG_SAMPLE_RATE=0.01` 采样取 breakdown、不开 `MC_UB_WORKER_DIAG`）**
+基础 env 同 #178 B（`MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304` + 基础 env），命令同 #178 B 但 `--num_keys=10000 --local_buffer_size=2147483648`：
+1) R0 基线：`MC_STORE_LOCAL_HOT_CACHE_SIZE=0` + `MC_WORKERS_PER_CTX` 默认；
+2) R1 `MC_WORKERS_PER_CTX=1`（其余同 R0）；
+3) R2 去掉 `MC_STORE_LOCAL_HOT_CACHE_SIZE=0`（默认热缓存，其余同 R0）。
+- 每轮给：FINAL SUMMARY（Avg/P50/P99/throughput/failed）+ 解析 `get_into_breakdown` 的 query_us/read_us 均值（n）+ `transfer_data_breakdown` 的 submit_us/wait_us 均值；日志 `/tmp/p182_a_r{0,1,2}.log`。
+
+**D. b 场景（10k keys，10s，`--gpu_mode=npu-staging --global_segment_size=0 --verify=false --shuffle_seed=0 --duration=10 --statis_interval=1`，env 同 C 的 `MC_SLICE_SIZE=1048576 MC_STORE_UB_POLL_SLEEP_US=0 MC_HIFREQ_LOG_SAMPLE_RATE=0.01 MC_STORE_LOCAL_HOT_CACHE_SIZE=0`，`--local_buffer_size=2147483648`）**
+1) D0：加 `--segments=$SEG`（显式远端段）；
+2) D0b（验证能否免 `--segments`）：同命令去掉 `--segments`，保留 `--global_segment_size=0` → 看是否 `Discovered 1 segments`（仅远端段）且不再 ret=-704；若是则记录“--global_segment_size=0 可免 --segments”。
+- D0 给：FINAL SUMMARY + `get_into_breakdown`（query_us/read_us）与 `transfer_data_breakdown`（submit_us/wait_us）均值 + `staged_bytes` 行；日志 `/tmp/p182_b_d0.log`、`/tmp/p182_b_d0b.log`。
+
+**E. 收尾**：停 echo/master/writer/reader、清 `/tmp/mc_run`（保留 `/tmp/p182_*`）；注明「批次 P3-61 完毕」，带回 A（基线）+ B（预填）+ C（3 组）+ D（b 拆解）全部材料。
