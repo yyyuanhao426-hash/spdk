@@ -13639,3 +13639,31 @@ MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304 \
 **C.（可选，快速）验证修复后 writer 直写 URMA 是否恢复**：node3 用 0007 版 bench（如从 node5 拷）或现版，不设 `MC_STORE_MEMCPY=1`，跑 `--scenario=segment_write --role=writer ... --num_keys=10 --global_segment_size=1073741824 --verify=true --wait_seconds=10` 10 key 短尝试；成功则注明（说明 CTP 修复也解决了同机 loopback put），失败带回首条错误即可，不深究。
 
 **D. 收尾**：停 master/writer/reader 及残留，`rm -rf /tmp/mc_run`；保留 `/tmp/p178_*` 证据；核对无残留进程/端口；注明「批次 P3-57 完毕」。
+
+### 回执导入 2026-12-30 #P357 / 批次 P3-57 完成（#178 回执）
+
+**判定：a 场景正式口径（4MB 1/1，60s×3）采集完成，全部 failed=0、判据命中、journal/dmesg 干净；p3-56/57 冒烟+正式口径首测完成。**
+- 汇总（avg=3 轮均值、分位=3 轮中位数，µs）：顺序 avg 644.40 / P50 647.17 / P90 909.31 / P99 1327.10 / P99.9 1556.48 / P99.99 2129.92，吞吐 6203.55 MiB/s；随机 avg 645.95 / P50 614.40 / P90 901.12 / P99 1294.34 / P99.9 1556.48 / P99.99 2162.69，吞吐 6217.67 MiB/s。
+- 与 GDR a（275.78~277.68µs / 14.06~14.16 GiB/s）比：2.3× 慢、吞吐 0.43×（数据写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.6）。
+- 参数修正：`--local_buffer_size=2G` 被 gflags 拒绝，改用字节 `--local_buffer_size=2147483648`。
+- C 项：CTP 修复后 node3 writer 同机 loopback URMA 直写恢复（20/20 succeeded，verify errors=0）。
+
+### 指令 2026-12-30 #179：批次 P3-58（a 场景 644µs 拆解：get_into / transfer / ub_worker 三段打点 + slice=4MB 对照）
+
+**背景**：a 正式口径 avg 644~646µs（GDR a 275.78~277.68µs；裸 URMA 4MB 地板 85.6µs）→ 栈内开销约 560µs（GDR 约 190µs）。GDR 拆解（E3-V/W，b 场景）已知：UB 180 = submit 27 + queue_wait 20 + post_call 11 + post→CQ 56 + 残差约 66（固定 wait 来自完成发现，sleep0 解决）；a 优化前 query 35 + 数据面 355。本批用 Mooncake 自带 breakdown 定位我们 644µs 的大头在哪（Store query / 选副本 / submit / wait / worker），为下一步优化定向。不改代码，只加环境变量短跑。
+
+**A. 打点短跑（node3 master+800keys 预填照 #178 A；node5 reader 10s）**
+在 #178 B 的环境上追加：`MC_HIFREQ_LOG_SAMPLE_RATE=0.01`（约 1% 采样）+ `MC_UB_WORKER_DIAG=1`，其余 env 与 #178 B 相同（`MC_SLICE_SIZE=1048576 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 MC_HIFREQ_LOG_SAMPLE_RATE` 改为 0.01；`--duration=10 --statis_interval=1 --verify=false --shuffle_seed=0`，其余参数同 #178 B），日志 `/tmp/p179_bd.log`。
+- 带回并统计（写个小脚本解析，给出条数 n 与均值；若字段单位为 µs 直接取）：
+  1) `get_into_breakdown` 行：`query_us`、`select_us`、`read_us`、`total_us` 的均值（及 type 分布，如 memory_remote）；贴 2 条原文样例。
+  2) `transfer_data_breakdown` 行：`slices`、`submit_us`、`wait_us`、`total_us` 的均值；贴 2 条原文。
+  3) `ub_worker_breakdown` 行（每个 worker 一行/秒，`scope=interval`）：汇总各 worker 的 `queue_wait_avg_us`、`post_to_cq_avg_us`、`post_call_us`、`poll_call_us`、`dequeue_us`、`endpoint_prepare_us`、`idle_wait_calls/idle_wait_us`、`queue_blocked_calls/jetty_full_calls/jfc_full_calls`、`posted_slices/completed_slices/iterations`、`active_loop_gap_max_us`；把两 worker 的 interval 行按相同口径取总/均值（注明是单 worker 还是合计）；贴 2 条原文。
+  4) 同次运行 FINAL SUMMARY 的 Avg（确认打点开销下仍在 ~645µs 量级或略高）。
+- 若某类日志没有输出（如 get_into_breakdown 未命中），明确写 “无输出”并检查 `MC_LOG_LEVEL`（注意别把日志级别调成 error 把 INFO 关掉；若默认 INFO 被覆写，设为 info 再跑）。
+
+**B. 对照实验（各 10s，verify=false，同 A 其它参数；不必开 diag/采样）**
+- B1 `MC_SLICE_SIZE=4194304`（4MB 单 WR，省 3 次切片/请求）跑一次 10s，记录 FINAL SUMMARY（Avg/P50/P99/throughput）与日志 r/w 判据；
+- B2（可选，若有时间）`MC_SLICE_SIZE=262144` 一次，观察趋势；
+- 带回 B 的每轮 SUMMARY 行；若明显更快，注明差值。
+
+**C. 收尾**：停 master/writer/reader、清理 `/tmp/mc_run` 与临时文件（保留 `/tmp/p179_*`）；注明「批次 P3-58 完毕」，带回 A（3 段统计+原文样例）与 B 结果。

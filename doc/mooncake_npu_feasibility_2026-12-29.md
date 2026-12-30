@@ -242,3 +242,20 @@
 2. **NDR 与 GDR 同层性能应大致相当**：
    - 裸 URMA 层：4MB 1/1 两端都应接近 400G 线速（4MiB/50GB/s≈83.9µs）；我们 NDR 裸探针 4MB avg 85.6µs 已达标；GDR 目前只有 100KiB 裸 peermem 数据（9.91µs），4MB 同法数据需向 GDR dev agent 索取或确认。
    - Mooncake 栈层：NPU a（4MB 1/1）应与 GDR Mooncake a（275.78~277.68µs）相当；当前 #176/#177 冒烟 806~926µs 是未对齐口径（日志采样 1.0 / poll sleep 50µs / 64KB 切片 64 WR），先看 #178 正式口径结果再按拆解逼近。
+
+### 7.6 a 场景正式口径实测（2026-12-30，批次 P3-57 / #178；GDR 同口径）
+
+条件：4MB、1/1、800 keys（8GiB 段）、`--warmup_keys=45 --statis_interval=5 --duration=60 --local_buffer_size=2147483648 --verify=false`；env `MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_SLICE_SIZE=1048576 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304`；默认 `priority=1 tp_type=ctp`；每模式 3 轮×60s，全部 failed=0、journal/dmesg 干净。
+
+| 模式 | Avg（µs） | P50 | P90 | P99 | P99.9 | P99.99 | 吞吐 avg |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 顺序 `shuffle_seed=0` | **644.40** | 647.17 | 909.31 | 1327.10 | 1556.48 | 2129.92 | 6203.55 MiB/s（6.06 GiB/s） |
+| 随机 `shuffle_seed=20261230` | **645.95** | 614.40 | 901.12 | 1294.34 | 1556.48 | 2162.69 | 6217.67 MiB/s（6.07 GiB/s） |
+
+（avg=3 轮均值，分位=3 轮中位数；3 轮 raw：顺序 638.29/652.31/642.60，随机 602.97/709.55/625.33；吞吐轮间波动 ±8~9%）
+
+对照：GDR Mooncake a（4090D，同为 4MB 1/1，60s 口径）avg 275.78~277.68µs / 14.06~14.16 GiB/s → 我们当前 **2.3× 慢、吞吐 0.43×**。裸 URMA 地板 85.6µs，Mooncake 栈内开销约 560µs（GDR 栈开销约 190µs）。
+
+另：CTP 修复后 node3 writer 同机 loopback URMA 直写也恢复成功（10 key×2 段 20/20、verify errors=0；此前全部 rc=22）。
+
+下一步（#179）：带 `MC_HIFREQ_LOG_SAMPLE_RATE=0.01` + `MC_UB_WORKER_DIAG=1` 短跑取 `get_into_breakdown`（query/select/read/total）、`transfer_data_breakdown`（submit/wait）、`ub_worker_breakdown`（queue_wait/post_to_cq/post_call/poll）拆解 644µs 的构成，对照 GDR a（query 35 + 数据面 355 量级，优化后 276）。
