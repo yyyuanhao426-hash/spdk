@@ -14164,3 +14164,30 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 **C. 回执**：A 表（逐轮+小结）；B 12 轮逐轮+汇总（avg=3 轮均、分位=3 轮中位；a/b×顺序/随机；含 Avg/P50/P90/P99/P99.9/P99.99/吞吐/wrap）；与 GDR 278.07/383.90 对照、a 比 b 降幅；**明确记录 cpuidle 状态恢复情况**。
 
 **D. 收尾**：恢复 cpuidle state2 disable=0（192-195,239）并回读确认；停进程、清 `/tmp/mc_run`、保留 `/tmp/p191_*`；注明「批次 P3-70 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-70 完成（#191 回执）
+
+**判定：稳定态最终正式数据出炉——a 顺序 175.43 / 随机 176.94µs（GDR 278.07 的 0.631×，快 36.9%）；b 顺序 487.23 / 随机 487.29µs（GDR 383.90 的 1.269×）；a 比 b 低 64.0%/63.7%；12 轮 failed=0、门禁命中；LPI-1 已恢复。**
+- A 重筛：a 1MiB=175.92 最优（4M 174.70 噪声内、256K +3.8% 差）；b 4M+4GiB=480.46 最优（2M 481.29 等价、1M 489.91、4M+2GiB 494.57）。
+- 分位：a seq P50 178.18/P90 186.37/P99 198.66/P99.9 221.18/P99.99 688.13，吞吐 22784.71；a rand 176.94（P99.9 215.04，22586.87）；b seq 487.23（P50 491.52/P99 524.29/P99.9 606.21/P99.99 1114.11，8206.71）；b rand 487.29（8205.41）。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.20；summary 文档同步最终值 `doc/mooncake_npu_ab_optimization_summary_2026-12-31.md`。
+
+### 指令 2026-12-31 #192：批次 P3-71（8MB 1/1 a/b 稳定态正式对照，补齐 4MB/8MB 双尺寸）
+
+**节点权限（2026-12-31 用户明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器。收尾用路径前缀清理本批进程；**必须恢复 cpuidle disable 原值**。
+
+**公共**：node3 部署 `/tmp/mc_run`（md5 9c0b950f…）、master（8080/50051/9003）；以 `value_size=8388608` 预填 10,000 keys（`--key_include_value_size=true --verify=false`，段 103079215104=96GiB，`--global_segment_size=103079215104 --num_keys=10000 --replica_num=1`），记 `SEG`（key 形如 `..._key_0_vs8388608`）；node5 基础 env 同 #186；`taskset -c 192-195,239`；默认 `MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304 MC_WORKERS_PER_CTX=1`；GRO on。**全程将 CPU192-195、239 的 `cpuidle/state2`(LPI-1) disable=1（记录原值，收尾恢复 0 并回读确认）**。reader 参数模板同 #186 B，但 `--value_size=8388608 --num_keys=10000`（GDR 参数：`--replica_num=1 --nof_replica_num=0 --global_segment_size=0 --segments=$SEG --local_buffer_size=2147483648 --warmup_keys=45 --verify=false --key_include_value_size=true`）。
+
+**A. 10s 切片预筛（LPI-1 禁用，0.01 采样，`--statis_interval=1`，seed=0，每组 1 轮；检查 8MB 在 slice 1M/4M/8M 的表现）**
+- a（`--gpu_mode=npu-peermem`）：`w1 + slice 1MiB`、`w1 + slice 4MiB`、`w1 + slice 8MiB`；
+- b（`--gpu_mode=npu-staging` + `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=4294967296`）：`w1 + slice 4MiB`、`w1 + slice 8MiB`、`w1 + slice 1MiB`。
+- 选各自最优 slice（差异 >2% 才算真实，否则取与 4MB 一致：a 1MiB、b 4MiB）。
+
+**B. 正式 60s×3（LPI-1 保持禁用；`MC_HIFREQ_LOG_SAMPLE_RATE=0`、`--statis_interval=5`；每配置 顺序 seed=0 ×3 + 随机 seed=20261230 ×3，共 12 轮）**
+- a：`--gpu_mode=npu-peermem + w1 + 最优 slice`；
+- b：`--gpu_mode=npu-staging + PIN + 池 4GiB + w1 + 最优 slice`；
+- 记逐轮 FINAL SUMMARY、`Measurement phase` 门禁、failed(必须 0)、wrap；跑前后 npu-smi、journal/dmesg 检查。
+
+**C. 汇总与对照**：A 预筛表 + B 12 轮逐轮/汇总（avg=3 轮均、分位=3 轮中位；a/b×顺序/随机：Avg/P50/P90/P99/P99.9/P99.99/吞吐/wrap）；与 GDR 8MB 基准（a 436.80、b 633.05µs）对照、a 比 b 降幅；与 4MB（#191）对照。
+
+**D. 收尾**：恢复 cpuidle state2 disable=0 并回读确认；停进程、清 `/tmp/mc_run`、保留 `/tmp/p192_*`；注明「批次 P3-71 完毕」。
