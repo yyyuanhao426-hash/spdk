@@ -14403,3 +14403,32 @@ cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof \
 - #199 在跑（单盘 `/dev/nvme0n1` 的 c/d 4MB 1/1 正式）；**之后 c/d 需分别测 5 盘 RAID0 与 11 盘 RAID0（strip128）**，对齐 GDR 旧阶段（5 盘）与当前阶段（11 盘）口径。
 - node3 可用盘：nvme0n1~9n1、nvme11n1 共 11 块 7.68T 裸盘（健康）；系统盘 nvme10n1 不动。盘组方式倾向 SPDK `bdev_raid_create -z 128`（可选 mdadm；先记录不改系统原则/独占口径下可建，但建前需记录原状态、后续可清理/回退；具体待 #199 后出指令确认）。
 - 顺序建议：先 11 盘（对齐 GDR 当前基准 c 352.86 / d 442.73µs）→ 再 5 盘（对齐旧 5 盘口径）；或按用户指定顺序。
+
+### 回执导入 2026-12-31 批次 P3-78 完成（#199 回执：单盘 c/d 4MB 正式）
+
+**判定：c 顺序 976.93 / 随机 992.91µs（4093.86/4028.16 MiB/s）；d 顺序 1784.32 / 随机 1731.48µs（2262.62/2309.97 MiB/s）；c 比 d 低 45.3%/42.7%；12 轮 failed=0、门禁全命中；对照 GDR（11 盘 RAID0）：c 2.77~2.81×、d 3.91~4.03×（单盘口径不可直比）。**
+- 记录 flake：首次 c_seq_r1 `capsule completion failed: status=10`（alloc probe qpair failed → whole-pool registration failed），原参数重跑成功；后续批次遇此可重试最多 2 次并记录日志。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.22。
+
+### 指令 2026-12-31 #200：批次 P3-79（11 盘 RAID0 NoF target → c/d 4MB 1/1 正式：对齐 GDR 当前阶段）
+
+**节点权限**：node3/node5 独占；**建 11 盘 SPDK RAID0（aio bdevs + bdev_raid_create，不格式化、不建 md/mdadm、不动系统盘 nvme10n1）**；记录建前状态；收尾恢复 cpuidle；保留 `/tmp/p194_nof_tgt.json` 与 `/tmp/mc_run`；`LD_LIBRARY_PATH` 等运行前提同 #199。
+
+**A. node3：11 盘 RAID0 NoF target（4457）**
+1) 建前记录：`lsblk -d -o NAME,SIZE,MODEL`、确认 11 盘（nvme0n1~9n1、nvme11n1）未被其他进程/挂载占用；`ls /tmp/mc_run/bin/nvmf_tgt`（或用 `/home/l00955908/nds_work/spdk/build/bin/nvmf_tgt`，与 #199 同一个）。
+2) 新建配置 `/tmp/p200_nof_tgt_raid11.json`（基于 `/tmp/p194_nof_tgt.json`）：
+   - 11 个 `bdev_aio_create`：aio0=/dev/nvme0n1、aio1=/dev/nvme1n1、…、aio9=/dev/nvme9n1、aio10=/dev/nvme11n1（block_size=512）；
+   - 在创建 ns 之前插入 `bdev_raid_create`：`{"name":"raid0","raid_level":"raid0","strip_size_kb":128,"base_bdevs":["aio0",...,"aio10"],"superblock":false}`（若字段名/语法与 `scripts/rpc.py bdev_raid_create --help` 不符，按 help 调整并记录）；
+   - `nvmf_subsystem_add_ns` 的 bdev 改为 `raid0`；URMA listener 仍 4457、`max_io_size` 4194304；NQN/nsid 可沿用或新建并记录。
+3) 启动 target（同 #199：`-m [17,49] -r /tmp/p308_rpc.sock --wait-for-rpc` → iobuf_set_options → framework_start_init → load_config）；判据：4457 LISTEN；`rpc.py -s /tmp/p308_rpc.sock bdev_get_bdevs` 显示 raid0 存在且 online、`strip_size_kb=128`、11 个 base bdev、num_blocks≈11×盘容量；`nvmf_get_transports` URMA/4457/max_io 4194304。若 load_config 中 raid 创建不生效，改用 `framework_start_init` 后 `rpc.py -s /tmp/p308_rpc.sock` 依次创建 aio/raid/ns/listener（记录实际命令）。
+4) 起 master（root + URMA env，同 #199）→ `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 68719476736`（64GiB）→ metrics 核对 `nof_segment_total_capacity_bytes=68719476736`。
+5) 预填 10k keys（root writer，同 #199；40GiB 写入会分散到 11 盘）；判据 `10000 succeeded, 0 failed`，记耗时与日志。
+
+**B. node5：c/d 正式 12 轮（各 60s；完全按 #199 B 的命令/env/门禁/轮次）**
+- 禁用 CPU192-195、239 的 cpuidle state2（LPI-1），测后恢复回读确认。
+- c：`--gpu_mode=npu-peermem --noF...` 即 `--replica_num=0 --nof_replica_num=1 --global_segment_size=0 --nof_segments=<SEG> --nof_whole_pool_register=true` + `MC_NOF_GPU_REG_MODE=peer` + capsule env；顺序 3 + 随机 3；
+- d：`--gpu_mode=npu-staging --nof_whole_pool_register=false`，去掉 MC_NOF_GPU_REG_MODE；顺序 3 + 随机 3；
+- 每轮记 FINAL SUMMARY、NoF diagnostics 门禁、failed、wrap、`Set MC_UB_GPU_MODE`；若遇 `capsule completion failed: status=10` 启动失败：原参数重试最多 2 次并记录失败日志/重试结果（同 #199 处理）。
+- 汇总：avg=3 轮均、分位=3 轮中位；c/d×顺序/随机（Avg/P50/P90/P99/P99.9/P99.99/吞吐/wrap）；c 比 d 降幅；与 GDR c 352.86 / d 442.73 对照（现在同为 11 盘 RAID0，可直接对比；注明 GDR 是 4090D/V100 平台）。
+
+**C. 收尾**：恢复 cpuidle；停 node3 target/master/writer（路径前缀）；保留 `/tmp/p200_*` 与 target 配置（5 盘下一批复用结构）；注明「批次 P3-79 完毕」。

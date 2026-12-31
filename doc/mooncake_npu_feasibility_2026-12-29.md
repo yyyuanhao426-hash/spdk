@@ -500,3 +500,19 @@ A 组 10s×2 重筛（禁 LPI-1，0.01 采样）：a S_a0(1M) 175.92 vs 4M 174.7
 - 关键改动链：0010（NPU NoF domain/provider + staging 绕过）→0011（CUDAToolkit 门控）→0012（SPDK include PUBLIC）→0013（去 -lbsd）→0014（EnsureAscendAcceleratorDeviceLinked 强制链入）。
 - 运行前提（#197 记录）：node3 master/writer 需 root + `SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`；node3 需 `/tmp/mc_run/lib` 48 个 .so；node5 bench 运行 `LD_LIBRARY_PATH` 加 `/root/nds_work/deps/usr/lib64`（libisal.so.2）。
 - 下一步 #199：10k keys（NoF 段注册 64GiB）+ LPI-1 禁用 + `taskset 192-195,239` 下 c/d 4MB 1/1 60s×3 顺序/随机正式数据（单盘口径）。
+
+### 7.22 c/d 4MB 1/1 正式数据（单盘，2026-12-31，批次 P3-78 / #199，10k keys，60s×3，LPI-1 禁用）
+
+- 环境：node3 单盘 `/dev/nvme0n1` NoF target（4457，64GiB 段，预填 10k keys=40GiB）；node5 `taskset -c 192-195,239`，LPI-1 禁用，GDR 参数/环境；12 轮 failed=0，门禁全命中（c：host_io=0、cuda_io_submitted=cuda_io_success≈1.93~1.97M、peer_memory=1、staged_bytes=0；d：host_io≈0.94~1.16M、cuda_io=0、staged_bytes=0）。
+
+| 组 | Avg µs | P50 | P90 | P99 | P99.9 | P99.99 | 吞吐 MiB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c 顺序 | **976.93** | 958.46 | 1196.03 | 1310.72 | 1425.41 | 1785.86 | 4093.86 |
+| c 随机 | **992.91** | 991.23 | 1196.03 | 1277.95 | 1343.49 | 1753.09 | 4028.16 |
+| d 顺序 | **1784.32** | 1638.40 | 1851.39 | 2048.00 | 2195.45 | 2588.67 | 2262.62 |
+| d 随机 | **1731.48** | 1720.32 | 1949.69 | 2048.00 | 2129.92 | 2686.97 | 2309.97 |
+
+- **c 比 d 低 45.3%（顺序）/ 42.7%（随机）**；吞吐 c 为 d 的 1.81×/1.74×。
+- 与 GDR 对照（11 盘 RAID0）：c 976.93/992.91 = 2.77×/2.81×；d 1784.32/1731.48 = 4.03×/3.91×（我们是单盘，硬件口径不同不可直比）。
+- 已知启动 flake：首次 c_seq_r1 在分配 probe qpair 时 `nvme_urma_process_capsule_cr: capsule completion failed: status=10`（`alloc probe spdk_nvme_qpair failed` → `NoF whole-pool registration ... failed`），原参数重跑 rc=0；后续批次遇到可重试并记录。
+- 下一步 #200：node3 建立 11 盘 RAID0（SPDK `bdev_raid_create -z 128 -r raid0`，superblock=false），重测 c/d 4MB 1/1 正式（对齐 GDR 当前阶段）；再 #201 5 盘 RAID0（对齐旧阶段）。
