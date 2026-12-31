@@ -14096,3 +14096,34 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 **C. 诊断补充（只读）**：跑 a 基线期间每 2s 采 `cat /sys/devices/system/cpu/cpu192/cpufreq/scaling_cur_freq`（及 193-195）与 `npu-smi info -t usages -i 0` 一次，看是否有频率变化。
 
 **D. 回执与收尾**：A/B 两组筛查表 + 对比结论（哪些胜出，供下一批 60s×3 正式复测）；清理同前（`/tmp/p189_*` 保留）；注明「批次 P3-68 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-68 完成（#189 回执）
+
+**判定：10s 筛无一稳定胜出；关键发现是 query_us 双峰（快档 ~90µs vs 慢档 290~500µs），每轮快档占比（a 39~68%、b 8~33%，B2 首跑 99%）决定 Avg；频率正常（2.3GHz）；b read 稳定 431~470，波动也由 query 驱动。**
+- a：A0 365.85/360.89 稳定；A1（4M）359.34；A2（gro off）325.26/425.48/298.08 不可稳定复现；A3 热缓存 348.22；A4 256K 424.64 明确变差（复现）。
+- b：B0 681.88/695.90 稳定；B1 16核 735.70 差；B2 4GiB 504.54 未复现（717/712）；B3 2M 672.74 噪声内；B4 热缓存 728.16 差。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.18。
+
+### 指令 2026-12-31 #190：批次 P3-69（追 query 双峰：阻止 CPU 深睡 / LPI-1 300µs 唤醒假设，3×10s 重复 + 快档占比统计）
+
+**节点权限（2026-12-31 用户明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器。收尾用路径前缀清理本批进程及临时进程（busy loop 必须全部 kill）。
+
+**假设**：node5 cpuidle `LPI-1 latency=300µs`；query 快档 ~90µs、慢档 ~300~500µs 对应“核心在 C0/浅睡”与“进入深睡(LPI-1)被唤醒”。用两种方式阻止核心进深睡，看快档占比是否接近 100%、query mean 与 Avg 是否稳定下降。
+**公共**：node3 部署 `/tmp/mc_run`（md5 9c0b950f…）、master（8080/50051/9003）、预填 10k keys（`--key_include_value_size=true --verify=false`，48GiB 段，记 `SEG`）；node5 基础 env 同 #186；a 配置 `w1+1MiB`（`--gpu_mode=npu-peermem`）、b 配置 `w1+4MiB+PIN`（`--gpu_mode=npu-staging` + `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648`）；`taskset -c 192-195,239`；每组 **10s ×3 次**（`--statis_interval=1`、`MC_HIFREQ_LOG_SAMPLE_RATE=0.01`、`--shuffle_seed=0`）；每轮统计：Avg/P50/P99/吞吐、query mean/p50、**快档占比**（query_us<150 / 总采样数）、read mean。
+
+**A. 系统现状与机制准备（node5，记录原值）**
+1) `ls /sys/devices/system/cpu/cpu192/cpuidle/` 与每个 `state*/name`、`latency`、`disable` 值；`cat /sys/devices/system/cpu/cpu192/cpuidle/state*/disable`（192/193/194/195/239 均看）。
+2) 记录 `ethtool -K enp38s0 gro` 现值为 on（上批已恢复，核对）。
+3) 明确 busy loop 清理方法（`pkill -x yes` 或记 pid 文件；结束后核对 `ps` 无 yes 残留）。
+
+**B. a 场景 3 组 ×3 次（每组 3×10s，逐轮记快档占比）**
+- **G0 基线**：a w1+1MiB（无任何额外改动）；
+- **G1 busy-loop 保活**：在 CPU192、193、194、195、239 各起一个 `nice -n 19 taskset -c <cpu> yes > /dev/null 2>&1 &`（记录 5 个 PID；确认 `ps` 存在；跑完 kill 5 个 PID；如 `nice` 不可用则直接 taskset yes 并在回执注明）；再跑 a w1+1MiB ×3；
+- **G2 cpuidle 禁用深睡**：把 CPU192-195、239 的 `cpuidle/state*/disable` 中对应 `LPI-1`（若名称不同按 latency 最大/名称判断）写 1（记录原值）；确认写入；跑 a w1+1MiB ×3；跑完恢复原值（写 0，或按原值）；
+- 可选 G3：G2 基础上再 `ethtool -K enp38s0 gro off`（跑完恢复 on）。
+- 判读：若 G1 或 G2 的快档占比接近 100%、query mean 降到 ~90~120µs、Avg 稳定下降（相对 G0 同批），则机制成立。
+
+**C. b 场景（若 G1/G2 有效，取有效机制；若都无效则取 G0 同配置）3×10s**
+- b 配置 w1+4MiB+PIN，按对应机制（busy-loop 或 cpuidle 禁用，或都不加）跑 3×10s，同样记快档占比、query/read、Avg/P50/P99/吞吐。
+
+**D. 回执与收尾**：A 现状原文、B/C 每组逐轮表 + 组汇总（median/均值）、机制结论（快档占比变化）；恢复所有系统改动（cpuidle/GRO）并核对；kill 所有 yes；清理 node3/5 进程且保留 `/tmp/p190_*`；注明「批次 P3-69 完毕」。
