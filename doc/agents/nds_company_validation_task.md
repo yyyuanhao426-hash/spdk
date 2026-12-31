@@ -14397,3 +14397,9 @@ cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof \
 **C. 回执**：12 轮逐轮 + 汇总（avg=3 轮均、分位=3 轮中位；c/d × 顺序/随机：Avg/P50/P90/P99/P99.9/P99.99/吞吐/wrap）；c 比 d 降幅；与 GDR c 352.86 / d 442.73 对照（注明单盘 vs 11 盘 RAID0 不可直比）；cpuidle 恢复情况。
 
 **D. 收尾**：恢复 cpuidle；停 node3 target/master/writer（路径前缀）；清 `/tmp/p199_*` 以外保留证据；注明「批次 P3-78 完毕」。
+
+### 用户口径（2026-12-31）：c/d 后续分别测 5 SSD 与 11 SSD RAID0 两种盘组
+
+- #199 在跑（单盘 `/dev/nvme0n1` 的 c/d 4MB 1/1 正式）；**之后 c/d 需分别测 5 盘 RAID0 与 11 盘 RAID0（strip128）**，对齐 GDR 旧阶段（5 盘）与当前阶段（11 盘）口径。
+- node3 可用盘：nvme0n1~9n1、nvme11n1 共 11 块 7.68T 裸盘（健康）；系统盘 nvme10n1 不动。盘组方式倾向 SPDK `bdev_raid_create -z 128`（可选 mdadm；先记录不改系统原则/独占口径下可建，但建前需记录原状态、后续可清理/回退；具体待 #199 后出指令确认）。
+- 顺序建议：先 11 盘（对齐 GDR 当前基准 c 352.86 / d 442.73µs）→ 再 5 盘（对齐旧 5 盘口径）；或按用户指定顺序。
