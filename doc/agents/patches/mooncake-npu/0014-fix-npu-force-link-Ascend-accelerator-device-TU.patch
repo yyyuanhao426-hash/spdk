@@ -1,0 +1,49 @@
+From 2479ec9840371b3e510759426b385673a263872a Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Thu, 31 Dec 2026 14:02:53 +0800
+Subject: [PATCH] fix(npu): force-link Ascend accelerator device TU so registry
+ sees NPU (mirror CUDA-like hook)
+
+---
+ mooncake-store/src/device/accelerator_registry.cpp      | 6 ++++++
+ mooncake-store/src/device/ascend_accelerator_device.cpp | 3 +++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/mooncake-store/src/device/accelerator_registry.cpp b/mooncake-store/src/device/accelerator_registry.cpp
+index ef5f31f..bea07e7 100644
+--- a/mooncake-store/src/device/accelerator_registry.cpp
++++ b/mooncake-store/src/device/accelerator_registry.cpp
+@@ -12,6 +12,9 @@ namespace device {
+     defined(USE_HYGON) || defined(USE_COREX)
+ void EnsureCudaLikeAcceleratorDeviceLinked();
+ #endif
++#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
++void EnsureAscendAcceleratorDeviceLinked();
++#endif
+ 
+ namespace {
+ 
+@@ -104,6 +107,9 @@ const AcceleratorRegistry& GetAcceleratorRegistry() {
+ #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA) || \
+     defined(USE_HYGON) || defined(USE_COREX)
+     EnsureCudaLikeAcceleratorDeviceLinked();
++#endif
++#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
++    EnsureAscendAcceleratorDeviceLinked();
+ #endif
+     return MutableRegistry();
+ }
+diff --git a/mooncake-store/src/device/ascend_accelerator_device.cpp b/mooncake-store/src/device/ascend_accelerator_device.cpp
+index 6a55271..80bdde8 100644
+--- a/mooncake-store/src/device/ascend_accelerator_device.cpp
++++ b/mooncake-store/src/device/ascend_accelerator_device.cpp
+@@ -9,6 +9,9 @@
+ 
+ namespace mooncake {
+ namespace device {
++
++void EnsureAscendAcceleratorDeviceLinked() {}
++
+ namespace {
+ 
+ void FreeAscendPinnedHostBuffer(void* addr) { aclrtFreeHost(addr); }

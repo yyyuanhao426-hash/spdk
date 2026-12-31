@@ -14341,3 +14341,30 @@ cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof \
 4) `cmake --build build_nof --target stress_cluster_bench mooncake_master nof_register -j$(nproc)` → 判据 BUILD_RC=0；记录三二进制 size/md5、`ldd` 无缺失（期望只剩系统库/ ascendscl/urma 等）。若仍失败：带回 FAILED 目标 + 报错前后 120 行并停下。
 
 **B/C/D/E**：编过则按 #194 的 B/C/D/E 执行（node3 单盘 nvme0n1 + NoF target 4457 + master + `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592` + 预填 200 keys；node5 c `--gpu_mode=npu-peermem --replica_num=0 --nof_replica_num=1 --nof_segments=<SEG> --nof_whole_pool_register=true` + env `MC_NOF_GPU_REG_MODE=peer SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`；d `--gpu_mode=npu-staging --nof_whole_pool_register=false` 去 `MC_NOF_GPU_REG_MODE`；判据/收尾同 #194），注明「批次 P3-76 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-76（#197 回执：A/B 通过，c/d 门禁失败）
+
+- 0013+影子 syslib 后 build_nof 编译链接成功（bench md5 dc31c7ed87222a4a8c2b2889ab9fdf1c、master 6ced1462…、nof_register 70acb180…）；node3 重启 target 4457/master/nof_register/预填 200 keys 全部通过；**发现并记录**：master/writer 需 root、master 需 URMA env（`SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`）、node3 运行需 48 个 .so 已部署 `/tmp/mc_run`。
+- c/d 均卡在 bench 启动门禁：`NoF GPU Direct available: no` → `E NoF GPU buffers require USE_NOF_URMA=ON, USE_NOF_GPU_DIRECT=ON and an available accelerator device`。根因：`AscendAcceleratorDevice` 自注册 TU 被静态链接丢弃（无 CUDA-like 强制链接钩子）→ registry 为空 → `IsGpuDirectAvailable()` false。
+- 修复：补丁 **0014-fix-npu-force-link-Ascend-accelerator-device-TU.patch**（1866 B，md5 `ff6e66b1b0bb2e8642cb6c3bf6c4f385`，2 文件 +9）：`ascend_accelerator_device.cpp` 加 `EnsureAscendAcceleratorDeviceLinked(){}`；`accelerator_registry.cpp` 在 USE_ASCEND 下声明并在 `GetAcceleratorRegistry()` 调用。
+
+### 指令 2026-12-31 #198：批次 P3-77（应用 0014 → 重编 → 节点3 复用资产重启 → c/d 冒烟）
+
+**节点权限**：node3/node5 独占；不动 11 盘/不格式化；沿用 `/root/p194_spdk_lib`、`/root/p196_syslib`；node3 运行注意 #197 记录的三点（root、URMA env、/tmp/mc_run/lib 的 48 个 .so）。
+
+**A. node5：应用 0014 + 重编**
+1) 传 `0014-fix-npu-force-link-Ascend-accelerator-device-TU.patch`（1866 B，md5 `ff6e66b1b0bb2e8642cb6c3bf6c4f385`）→ md5 校验 → `/root/mooncake-npu` `patch -p1`（2 文件：`mooncake-store/src/device/ascend_accelerator_device.cpp`、`mooncake-store/src/device/accelerator_registry.cpp`；无 .rej/.orig）。
+2) `cmake --build build_nof --target stress_cluster_bench mooncake_master nof_register -j$(nproc)` → BUILD_RC=0；判据：`nm -C build_nof/mooncake-store/benchmarks/stress_cluster_bench | grep -E 'EnsureAscendAcceleratorDeviceLinked|AscendAcceleratorDevice|registered_ascend'` 有符号（至少 EnsureAscend/ AscendDeviceInstance）；记录新 bench md5/size。`ldd` 检查（跑时 LD_LIBRARY_PATH 加 `/root/nds_work/deps/usr/lib64`）。
+
+**B. node3：复用 `/tmp/mc_run` 与 `/tmp/p194_nof_tgt.json` 重启（不需重新部署）**
+- 起 master（root + `SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`，8080/50051/9003）；
+- 起 target（4457，同 #197：`-m [17,49] -r /tmp/p308_rpc.sock --wait-for-rpc` → iobuf_set_options → framework_start_init → load_config `/tmp/p194_nof_tgt.json`，同样 URMA env）；
+- `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592`（root）→ `NoF registration succeeded`；
+- 预填 200 keys（root，同 #197 writer 命令）；`200 succeeded, 0 failed`；记 `SEG`。
+
+**C. node5 c/d 冒烟（用新 build_nof bench，环境同 #194 + `LD_LIBRARY_PATH` 加 `/root/nds_work/deps/usr/lib64`；`taskset -c 192-195,239`）**
+- **c**：`--gpu_mode=npu-peermem --nof_whole_pool_register=true`，env `MC_NOF_GPU_REG_MODE=peer SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2 MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 MC_SLICE_SIZE=1048576 SPDK_URMA_MAX_IO_SIZE=4194304`；命令同 #194 C。判据：先确认 `NoF GPU Direct available: yes`；再命中 `NPU provider registered`/`created NPU memory domain npu:mooncake:0`、`NoF cumulative diagnostics` 中 `gpu_direct_available=yes`、`cuda_io_submitted>0`、`peer_memory>0`、`staged_bytes=0`、`failed: 0`；记录 10s 汇总。
+- **d**：`--gpu_mode=npu-staging --nof_whole_pool_register=false`，env 去掉 `MC_NOF_GPU_REG_MODE`，其余同 c（含 `LD_LIBRARY_PATH` 追加）；判据：`Set MC_UB_GPU_MODE=staging`、`UbTransport GPU mode: staging`、`NoF GPU Direct available: yes`（门禁会检查构建/设备但 staging 走 host）、`failed: 0`、`NoF cumulative diagnostics` 中 `host_io>0`、`cuda_io_submitted=0`；记录 10s 汇总。
+- 若任一失败：带回关键 E 行/判据原文与 NoF diagnostics，停下不改源码。
+
+**D. 收尾**：停 node3 的 target/master/writer（路径前缀）、node5 无残留；保留 `/tmp/p198_*` 与节点 `/tmp/mc_run`；写明「批次 P3-77 完毕」或阻塞点。
