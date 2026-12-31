@@ -1,0 +1,117 @@
+From 3ea9a1deadc5ba860bece823660f3dbc2f9f87a1 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Thu, 31 Dec 2026 11:28:38 +0800
+Subject: [PATCH] fix(npu): do not require CUDAToolkit/cuda.h when
+ USE_NOF_GPU_DIRECT without USE_CUDA
+
+---
+ mooncake-store/benchmarks/CMakeLists.txt      |  2 +-
+ mooncake-store/src/CMakeLists.txt             | 15 ++++++-----
+ mooncake-store/src/spdk/nof_memory_domain.cpp | 26 ++++++++++---------
+ 3 files changed, 24 insertions(+), 19 deletions(-)
+
+diff --git a/mooncake-store/benchmarks/CMakeLists.txt b/mooncake-store/benchmarks/CMakeLists.txt
+index 54a0ad6..fe64c2c 100644
+--- a/mooncake-store/benchmarks/CMakeLists.txt
++++ b/mooncake-store/benchmarks/CMakeLists.txt
+@@ -63,7 +63,7 @@ if(USE_NOF)
+                                                        gflags::gflags)
+   # Modified By Yida (v3): --memory=cuda GPU Direct 验证需要 CUDA 驱动 API
+   # （dmabuf provider 经 mooncake_store 链接；这里补 cuda.h 与运行时 API）
+-  if(USE_NOF_GPU_DIRECT)
++  if(USE_NOF_GPU_DIRECT AND USE_CUDA)
+     find_package(CUDAToolkit REQUIRED)
+     target_include_directories(nof_worker_pool_bench
+                                PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+diff --git a/mooncake-store/src/CMakeLists.txt b/mooncake-store/src/CMakeLists.txt
+index 0421636..483026c 100644
+--- a/mooncake-store/src/CMakeLists.txt
++++ b/mooncake-store/src/CMakeLists.txt
+@@ -345,13 +345,16 @@ int main() { return 0; }
+     list(APPEND SPDK_STATIC_LIBS ${URMA_LIBRARY})
+   endif()
+ 
+-  # Modified By Yida (v3): NoF GPU Direct —— provider 使用 CUDA driver API
+-  # (cuMemGetAddressRange / DMA-BUF export)。提前探测 CUDAToolkit，供后段
+-  # USE_CUDA 块复用（后续会统一加 USE_CUDA 宏、cudart 与 include 目录）。
++  # NoF GPU Direct：CUDA provider 需要 CUDA driver API；仅 USE_CUDA=ON 时
++  # 探测 CUDAToolkit。NPU/ASCEND 构建不需要 CUDA Toolkit。
+   if(USE_NOF_GPU_DIRECT)
+-    find_package(CUDAToolkit REQUIRED)
+-    message(STATUS "NoF GPU Direct: CUDA driver library required for provider")
+-    list(APPEND SPDK_STATIC_LIBS CUDA::cuda_driver)
++    if(USE_CUDA)
++      find_package(CUDAToolkit REQUIRED)
++      message(STATUS "NoF GPU Direct: CUDA driver library required for provider")
++      list(APPEND SPDK_STATIC_LIBS CUDA::cuda_driver)
++    else()
++      message(STATUS "NoF GPU Direct: USE_CUDA=OFF, skip CUDAToolkit (non-CUDA backend)")
++    endif()
+   endif()
+ endif()
+ 
+diff --git a/mooncake-store/src/spdk/nof_memory_domain.cpp b/mooncake-store/src/spdk/nof_memory_domain.cpp
+index 77e4a3e..288f46f 100644
+--- a/mooncake-store/src/spdk/nof_memory_domain.cpp
++++ b/mooncake-store/src/spdk/nof_memory_domain.cpp
+@@ -17,7 +17,7 @@
+ #include "device/accelerator_device.h"
+ #include "device/accelerator_registry.h"
+ 
+-#if defined(USE_NOF_GPU_DIRECT)
++#if defined(USE_NOF_GPU_DIRECT) && defined(USE_CUDA)
+ #include <cuda.h>
+ #endif
+ #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
+@@ -29,6 +29,16 @@ namespace mooncake {
+ namespace {
+ 
+ #if defined(USE_NOF_GPU_DIRECT)
++const char *GetRegModeFromEnv() {
++    // MC_NOF_GPU_REG_MODE: dmabuf（默认，尝试 DMA-BUF export，失败由 SPDK
++    // 回退 peer-memory 注册）| peer（直接走 peer-memory 注册）
++    const char *mode = std::getenv("MC_NOF_GPU_REG_MODE");
++    return (mode != nullptr && strcasecmp(mode, "peer") == 0) ? "peer"
++                                                              : "dmabuf";
++}
++#endif
++
++#if defined(USE_NOF_GPU_DIRECT) && defined(USE_CUDA)
+ 
+ /// pin() 句柄：记录指针所属完整 CUDA allocation 及其 context。
+ /// pin 不改变内存生命周期——I/O 完成前调用者必须持有 tensor（8.9.7 约定），
+@@ -149,15 +159,7 @@ int NofCudaExportDmabuf(void *provider_ctx, void *pin_handle, int *fd,
+     return 0;
+ }
+ 
+-const char *GetRegModeFromEnv() {
+-    // MC_NOF_GPU_REG_MODE: dmabuf（默认，尝试 DMA-BUF export，失败由 SPDK
+-    // 回退 peer-memory 注册）| peer（直接走 peer-memory 注册）
+-    const char *mode = std::getenv("MC_NOF_GPU_REG_MODE");
+-    return (mode != nullptr && strcasecmp(mode, "peer") == 0) ? "peer"
+-                                                              : "dmabuf";
+-}
+-
+-#endif  // USE_NOF_GPU_DIRECT
++#endif  // USE_NOF_GPU_DIRECT && USE_CUDA
+ 
+ #if defined(USE_NOF_GPU_DIRECT) && \
+     (defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM))
+@@ -256,7 +258,7 @@ struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateCudaDomain(
+         return it->second;
+     }
+ 
+-#if defined(USE_NOF_GPU_DIRECT)
++#if defined(USE_NOF_GPU_DIRECT) && defined(USE_CUDA)
+     // 进程级注册一次 CUDA provider（SPDK URMA 注册层据此 pin/export GPU 内存）
+     if (!provider_registered_) {
+         static const bool export_dmabuf_enabled =
+@@ -302,7 +304,7 @@ struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateCudaDomain(
+     return domain;
+ #else
+     (void)device_id;
+-    error = "USE_NOF_GPU_DIRECT is not enabled at build time";
++    error = "USE_NOF_GPU_DIRECT requires USE_CUDA=ON for the CUDA provider";
+     return nullptr;
+ #endif
+ }

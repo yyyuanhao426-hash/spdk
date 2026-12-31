@@ -14277,3 +14277,21 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 若 c/d 任一失败：带回关键错误日志原文（E 行/NoF diagnostics），不要改源码，停在该处。
 
 **E. 收尾**：停本批 node3 的 target/master/writer（路径前缀/精确 PID）；node5 无残留；保留 `/tmp/p194_*`；记录改动（仅部署临时目录与端口）；注明「批次 P3-73 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-73 阻塞（#194 回执：A2 configure 缺 CUDA Toolkit）
+
+- 0010 已应用（6 文件）；node5 无 CUDA Toolkit/nvcc/cuda.h/libcuda → `USE_NOF_GPU_DIRECT=ON` 触发 `find_package(CUDAToolkit REQUIRED)` 失败；另无 libfuse3，QA 用 `/root/p194_spdk_lib` 影子目录跳过 `libspdk_fuse_dispatcher.a`（**可接受，保留该做法**）。
+- 修复：补丁 **0011-fix-npu-skip-CUDAToolkit-cuda.h-when-USE_CUDA-OFF.patch**（5184 B，md5 `185fc0962342c1e8d64ba83a320d9195`，3 文件 +24/-19）：CUDA provider/头文件/find_package 改为 `USE_CUDA` 门控；`GetRegModeFromEnv` 移出 CUDA 块；NPU provider 照常编译。
+
+### 指令 2026-12-31 #195：批次 P3-74（应用 0011 继续 #194 的 A2→E：NoF 构建 + c/d 冒烟）
+
+**节点权限（2026-12-31 用户明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器；本批不动 11 盘 RAID（单盘 `/dev/nvme0n1` 目标，不格式化/不建 md）；收尾用路径前缀清理本批进程。
+
+**A. 应用 0011 + 继续 NoF 构建（node5）**
+1) 传 `0011-fix-npu-skip-CUDAToolkit-cuda.h-when-USE_CUDA-OFF.patch`（5184 B，md5 `185fc0962342c1e8d64ba83a320d9195`）→ md5 校验 → `/root/mooncake-npu` `patch -p1`（预期 3 文件：`mooncake-store/src/CMakeLists.txt`、`mooncake-store/src/spdk/nof_memory_domain.cpp`、`mooncake-store/benchmarks/CMakeLists.txt`；无 .rej/.orig）。
+2) 重新 configure `build_nof`（保留你上次的 `/root/p194_spdk_lib` 影子目录做法；`SPDK_LIB_DIR=/root/p194_spdk_lib`、`SPDK_INCLUDE_DIR=/root/nds_work/spdk/build/include`、`DPDK_LIB_DIR=/root/nds_work/spdk/dpdk/build/lib`、`DPDK_INCLUDE_DIR=/root/nds_work/spdk/dpdk/build/include`、`UMDK_ROOT=/root/nds_work/ccdkcompat`、其余沿用旧 `build/CMakeCache.txt` 的 flags/prefix/spdiag；`USE_NOF=ON USE_NOF_URMA=ON USE_NOF_GPU_DIRECT=ON USE_UB=ON USE_ASCEND=ON USE_ASCEND_HCCL=OFF USE_CUDA=OFF`）。判据：configure 成功，输出含 `NoF GPU Direct: USE_CUDA=OFF, skip CUDAToolkit (non-CUDA backend)` 或等价；记 CFG_RC=0。
+3) `cmake --build build_nof --target stress_cluster_bench mooncake_master nof_register -j$(nproc)`（只编这三个 target，不编 `nof_worker_pool_bench`）；判据 BUILD_RC=0；记录三个二进制 md5/size；`ldd` 无缺失。若编译报错，带回首个 FAILED 文件 + 前后 120 行原文，停下。
+
+**B/C/D 完全按 #194 的 B/C/D 执行**（B：node3 master + NoF target 4457（`p308_tgt.json` 改端口/max_io 4194304，单盘 nvme0n1）+ `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592` + 预填 200 keys；C：node5 c 场景 `--gpu_mode=npu-peermem --replica_num=0 --nof_replica_num=1 --nof_segments=<SEG> --nof_whole_pool_register=true` + env `MC_NOF_GPU_REG_MODE=peer SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2` + 其余同 #186；D：d 场景 `--gpu_mode=npu-staging --nof_whole_pool_register=false`，去掉 `MC_NOF_GPU_REG_MODE`；判据同 #194 C/D）。若 node3 上 `nof_register`/master 连接地址或 target 配置字段需调整，按日志微调并记录实际值。
+
+**E. 收尾**：同 #194 E（保留 `/tmp/p194_*` / `/tmp/p195_*`，注明「批次 P3-74 完毕」）。
