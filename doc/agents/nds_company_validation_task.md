@@ -14191,3 +14191,32 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 **C. 汇总与对照**：A 预筛表 + B 12 轮逐轮/汇总（avg=3 轮均、分位=3 轮中位；a/b×顺序/随机：Avg/P50/P90/P99/P99.9/P99.99/吞吐/wrap）；与 GDR 8MB 基准（a 436.80、b 633.05µs）对照、a 比 b 降幅；与 4MB（#191）对照。
 
 **D. 收尾**：恢复 cpuidle state2 disable=0 并回读确认；停进程、清 `/tmp/mc_run`、保留 `/tmp/p192_*`；注明「批次 P3-71 完毕」。
+
+### 用户口径更新（2026-12-31）：#192 暂缓；主线转到“打通 Mooncake NDS 场景 c/d”
+
+- 当前只做 **4MB 单并发**（#191 已完成 a/b 4MB 1/1 最终正式：a 175.43/176.94µs，b 487.23/487.29µs）；**#192（8MB）暂缓**，若已启动请停掉并清理（不必回执 8MB 数据）。
+- 下一步主线：**Mooncake NDS 场景 c（GDS/NoF 直读 NPU HBM）与 d（staging + NoF）**。
+- 已知差距（开发侧事实）：
+  - 当前 node5 构建 `USE_NOF=OFF`（#171 为 a 场景特意关掉 NoF/CUDA）；
+  - Mooncake 现有 NPU 适配（本仓 `npu-adapt`，基于 `523256d`）里 NoF 代码位于 `mooncake-store/src/spdk/nof_memory_domain.cpp`（CUDA `cuMemGetHandleForAddressRange`/`cuPointerGetAttribute` 等），无 NPU/ACL 分支，也没有 GDR 新主线（`supercache-snapshot-nof @ ed89beb7` / `_tmp_yy_1214`）的 NoF staging PR16；
+  - GDR/GDS 的 c/d 依赖：NoF-enabled SPDK target（node3，4457）+ Mooncake `--protocol=ub --replica_num=0 --nof_replica_num=1 --nof_segments=...` + `SPDK_URMA_CAPSULE_TRANSPORT=urma`、`MC_NOF_PORT=4457`；c 另需 GPU/加速器 memory domain provider（`MC_NOF_GPU_REG_MODE=peer`），d 需 host staging + pin、`--nof_whole_pool_register=false`。
+  - 开发侧需要评估：是在现有 NPU 分支上补 NPU NoF provider/staging，还是把 NPU 补丁移植到 GDR 新主线（`ed89beb7`/`_tmp_yy_1214`）。本批先做只读盘点。
+
+### 指令 2026-12-31 #193：批次 P3-72（c/d 启动盘点：node3 存储/target/二进制 + node5 SPDK/Mooncake 构建现状；只读）
+
+**节点权限（2026-12-31 用户明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；但本批**只读盘点，不改系统、不删数据、不建 RAID、不启动服务**。若 #192 正在跑：立即停止并清理（按路径前缀），不要跑 8MB。
+
+**A. node3 盘点（只读，全部带回原文）**
+1) 存储：`lsblk -d -o NAME,SIZE,ROTA,MODEL,TRAN`；`ls -l /dev/nvme*`；`nvme list 2>&1 | head -40`；`cat /proc/mdstat`；`lspci | grep -i -E 'nvme|non-volatile'`；磁盘数量/型号/SMART 健康（`nvme smart-log /dev/nvmeXn1 2>&1 | head -20` 每盘或至少汇总）；是否已有 RAID0/md 设备在用（`df -h`、`mount`）。
+2) 内存/大页：`free -g`、`grep -i huge /proc/meminfo`。
+3) 现有二进制与目录：`ls -la /root /root/nds_work 2>/dev/null`；`find /root /opt /home -maxdepth 4 \( -name 'nvmf_tgt' -o -name 'nof_register' -o -name 'libnof*' -o -name 'stress_cluster_bench' -o -name 'mooncake_master' \) 2>/dev/null | head -40`；若找到 nvmf_tgt：记录路径、md5、`<path> --version`（若支持）。
+4) 进程/端口：`ps -ef | grep -E 'nvmf_tgt|mooncake|etcd|urma_perf' | grep -v grep`；`sudo -n ss -ltnp | grep -E '4420|4457|50051|8080|9003|12379'`。
+5) 记录 node3 目前是否有 GDR 相关文件/目录（`/home/p50065573/nof` 等，若存在列出）。
+
+**B. node5 盘点（只读）**
+1) 目录：`ls -la /root /root/nds_work 2>/dev/null`；`du -sh /root/nds_work/* 2>/dev/null | head -30`。
+2) SPDK 资产：`find /root/nds_work /usr/local /usr -maxdepth 5 \( -name 'nvme_urma.h' -o -name 'libspdk_nvme.a' -o -name 'libspdk_nvmf.a' \) 2>/dev/null | head -40`；`find / -maxdepth 4 -name 'libspdk_*.a' 2>/dev/null | head -20`。
+3) 现有 Mooncake 构建配置：`grep -E 'USE_NOF|USE_NOF_URMA|USE_NOF_GPU_DIRECT|USE_UB|USE_ASCEND|SPDK_INCLUDE_DIR|SPDK_LIB_DIR|DPDK_LIB_DIR|CMAKE_BUILD_TYPE' /root/mooncake-npu/build/CMakeCache.txt`；`ls /root/mooncake-npu/build/mooncake-store/src 2>/dev/null | head`；确认当前 bench 是否含 NoF 字符串（`strings build/mooncake-store/benchmarks/stress_cluster_bench | grep -m5 -E 'nof_segments|MC_NOF_PORT|nof-staging'`）。
+4) 磁盘空间与依赖：`df -h /root`；`ls /root/nds_work/mooncake_deps/usr/lib64 | head -30`（看是否有 libspdk/urma 等）。
+
+**C. 回执**：按 A/B 列出事实（磁盘清单、RAID 现状、大页、已有二进制/路径/md5、Mooncake 构建 flags、SPDK 头/库是否有），**不做改动**；注明「批次 P3-72 完毕」。
