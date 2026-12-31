@@ -14127,3 +14127,40 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 - b 配置 w1+4MiB+PIN，按对应机制（busy-loop 或 cpuidle 禁用，或都不加）跑 3×10s，同样记快档占比、query/read、Avg/P50/P99/吞吐。
 
 **D. 回执与收尾**：A 现状原文、B/C 每组逐轮表 + 组汇总（median/均值）、机制结论（快档占比变化）；恢复所有系统改动（cpuidle/GRO）并核对；kill 所有 yes；清理 node3/5 进程且保留 `/tmp/p190_*`；注明「批次 P3-69 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-69 完成（#190 回执）
+
+**判定：假设成立——禁用 CPU192-195、239 的 cpuidle LPI-1（latency 300µs）后 query 快档占比 100%、a 从 375.89 降到 177.59µs（-52.8%，比 GDR 278.07 快 36%）、b 从 681.88 降到 487.25µs（-28.6%）；busy-loop 方案严重恶化（5475µs）已否决。**
+- G2（a+LPI-1禁）3 轮：176.59/177.05/179.13（均 177.59，query 84.9，read 99.4，吞吐 22499 MiB/s，P99 中位 196.61，±0.7%）；G3（+gro off）176.43 无收益。
+- C（b+LPI-1禁）3 轮：489.46/487.45/484.85（均 487.25，query 87.5，read 408.8，P99 中位 524.29，吞吐 8206 MiB/s，快档 100%）。
+- G0 基线 417.49/373.37/336.80（快档 44~58%）；G1 busy-loop 4971/5704/5751（query 4006，快档 0%，否决）。
+- 对照：a=0.639×GDR（快 36%）；b=1.269×GDR；a 比 b 低 63.6%。
+- 系统改动已恢复（cpuidle 回 0、GRO on、yes 清理）。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.19。
+
+### 指令 2026-12-31 #191：批次 P3-70（LPI-1 禁用稳定态：切片/池 10s×2 重筛 + 最优配置 60s×3 正式复测）
+
+**节点权限（2026-12-31 用户明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器。收尾用路径前缀清理本批进程；**必须恢复 cpuidle disable 原值**。
+
+**公共**：node3 部署 `/tmp/mc_run`（md5 9c0b950f…）、master（8080/50051/9003）、预填 10k keys（`--key_include_value_size=true --verify=false`，48GiB 段，记 `SEG`）；node5 基础 env 同 #186；`taskset -c 192-195,239`；默认 `MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 SPDK_URMA_MAX_IO_SIZE=4194304 MC_WORKERS_PER_CTX=1`；GRO 保持 on。**本批全程将 CPU192/193/194/195/239 的 `cpuidle/state2`（LPI-1，latency=300）disable 写 1（记录原值；A 开始前写、D 收尾恢复 0 并回读确认）**。
+
+**A. 10s 稳定态重筛（0.01 采样，`--statis_interval=1`、`--shuffle_seed=0`，每组 2×10s，逐轮记 Avg/P50/P99/吞吐/query均/read均/快档%）**
+- a（`--gpu_mode=npu-peermem`）：
+  - S_a0 基线 `w1+1MiB`；
+  - S_a1 `w1+4MiB`；
+  - S_a2 `w1+256KiB`。
+- b（`--gpu_mode=npu-staging` + `MC_UB_STAGING_POOL_PIN=1 MC_UB_STAGING_POOL_SIZE=2147483648` 除注明）：
+  - S_b0 基线 `w1+4MiB+PIN`；
+  - S_b1 `w1+1MiB+PIN`；
+  - S_b2 `w1+2MiB+PIN`；
+  - S_b3 `w1+4MiB+PIN` + `MC_UB_STAGING_POOL_SIZE=4294967296`（4GiB 池）。
+- 每组 2 轮逐轮列出并给小结（差异 >2% 才算真实差异，否则视为噪声）。
+
+**B. 正式 60s×3（LPI-1 保持禁用；`MC_HIFREQ_LOG_SAMPLE_RATE=0`、`--statis_interval=5`；GDR 参数模板同 #186 B；每配置 顺序 seed=0 ×3 + 随机 seed=20261230 ×3）**
+- a：`--gpu_mode=npu-peermem` + `w1` + A 组最优 slice（默认 1MiB）；
+- b：`--gpu_mode=npu-staging` + PIN（池大小按 A 组最优，默认 2GiB）+ `w1` + A 组最优 slice（默认 4MiB）；
+- 12 轮记 `FINAL SUMMARY`、`Measurement phase` 门禁行、failed（必须 0）、wrap 次数；跑前/后 `npu-smi info`、journalctl/dmesg 检查。
+
+**C. 回执**：A 表（逐轮+小结）；B 12 轮逐轮+汇总（avg=3 轮均、分位=3 轮中位；a/b×顺序/随机；含 Avg/P50/P90/P99/P99.9/P99.99/吞吐/wrap）；与 GDR 278.07/383.90 对照、a 比 b 降幅；**明确记录 cpuidle 状态恢复情况**。
+
+**D. 收尾**：恢复 cpuidle state2 disable=0（192-195,239）并回读确认；停进程、清 `/tmp/mc_run`、保留 `/tmp/p191_*`；注明「批次 P3-70 完毕」。
