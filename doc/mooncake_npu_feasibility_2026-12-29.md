@@ -485,3 +485,18 @@ A 组 10s×2 重筛（禁 LPI-1，0.01 采样）：a S_a0(1M) 175.92 vs 4M 174.7
 - a 比 b 低 **64.0%（顺序）/ 63.7%（随机）**；12 轮 failed=0、门禁命中、journal/dmesg 干净；cpuidle 已恢复。
 - 与 #188（未禁 LPI-1）比：a 304.11/312.50→175.43/176.94（-42%/-43%）；b 683.97/678.21→487.23/487.29（-29%/-28%）；吞吐 a 13163→22785 MiB/s、b 5847→8207 MiB/s。
 - 写入 summary 文档：`doc/mooncake_npu_ab_optimization_summary_2026-12-31.md`（已同步最终值）。
+
+### 7.21 c/d 场景打通（2026-12-31，批次 P3-77 / #198，4MB 1/1，200 keys，10s 冒烟）
+
+环境：node3 单盘 `/dev/nvme0n1` + 我方 nvmf_tgt（4457，max_io 4MB，SPDK v26.09）→ `nof_register` 注册 8GiB NoF 段 → host writer 预填 200 keys；node5 新 build_nof（USE_NOF/URMA/GPU_DIRECT=ON，补充补丁 0010~0014）；`taskset -c 192-195,239`；LPI-1 未禁（仅冒烟）。
+
+| 场景 | 判据（命中） | Avg µs | P50 | P99 | 吞吐 MiB/s | 说明 |
+|---|---|---:|---:|---:|---:|---|
+| **c**（npu-peermem + NoF 直写） | `NoF GPU Direct available: yes`；`Requested NoF path: urma/npu-domain`；`NPU provider registered reg_mode=peer`；`created NPU memory domain npu:mooncake:0`；`buffer_domain: host_io=0 cuda_io_submitted=204704 cuda_io_success=204704`；`staged_bytes=0`；`spdk_urma_regs: accelerator_attempts=1 peer_memory=1 failures=0`；dmesg GPU P2P pin+SG OK | **1576.68** | 1589.25 | 2097.15 | 2535.62 | failed=0；peer-memory 直写生效 |
+| **d**（npu-staging + NoF） | `Set MC_UB_GPU_MODE=staging`；`Requested NoF path: urma/npu-domain`；`buffer_domain: host_io=140288 cuda_io_submitted=0`；`staged_bytes=0`；failed=0 | **2308.40** | 2326.53 | 2883.58 | 1732.21 | host temp + ACL H2D；无 pin 优化 |
+
+- c 比 d 低 31.7%（1577 vs 2308µs），方向符合预期。
+- 性能对照注意：本批 c/d 是 **node3 单盘** /dev/nvme0n1（NDS 单盘裸读 4MB 912.6µs），GDR 当前阶段 c 352.86 / d 442.73µs 是 **11 盘 RAID0 strip128**；同层对比需先起 11 盘 RAID0 NoF target（后续）。
+- 关键改动链：0010（NPU NoF domain/provider + staging 绕过）→0011（CUDAToolkit 门控）→0012（SPDK include PUBLIC）→0013（去 -lbsd）→0014（EnsureAscendAcceleratorDeviceLinked 强制链入）。
+- 运行前提（#197 记录）：node3 master/writer 需 root + `SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`；node3 需 `/tmp/mc_run/lib` 48 个 .so；node5 bench 运行 `LD_LIBRARY_PATH` 加 `/root/nds_work/deps/usr/lib64`（libisal.so.2）。
+- 下一步 #199：10k keys（NoF 段注册 64GiB）+ LPI-1 禁用 + `taskset 192-195,239` 下 c/d 4MB 1/1 60s×3 顺序/随机正式数据（单盘口径）。

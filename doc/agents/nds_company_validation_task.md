@@ -14368,3 +14368,32 @@ cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof \
 - 若任一失败：带回关键 E 行/判据原文与 NoF diagnostics，停下不改源码。
 
 **D. 收尾**：停 node3 的 target/master/writer（路径前缀）、node5 无残留；保留 `/tmp/p198_*` 与节点 `/tmp/mc_run`；写明「批次 P3-77 完毕」或阻塞点。
+
+### 回执导入 2026-12-31 批次 P3-77 完成（#198 回执：c/d 冒烟通过）
+
+**判定：c/d 打通——c（NoF 直写 NPU HBM）判据全命中：`NoF GPU Direct available: yes`、`Requested NoF path: urma/npu-domain`、`NPU provider registered reg_mode=peer`、`created NPU memory domain npu:mooncake:0`、`host_io=0 cuda_io_submitted=204704 cuda_io_success=204704`、`staged_bytes=0`、`accelerator_attempts=1 peer_memory=1 failures=0`、dmesg GPU P2P pin+SG OK；d（staging）`host_io=140288 cuda_io_submitted=0`、failed=0。**
+- 10s 冒烟（200 keys，单盘 nvme0n1，LPI-1 未禁）：c Avg 1576.68/P50 1589.25/P99 2097.15/2535.62 MiB/s；d Avg 2308.40/P50 2326.53/P99 2883.58/1732.21 MiB/s；c 比 d 低 31.7%。
+- 写入 `doc/mooncake_npu_feasibility_2026-12-29.md` §7.21。
+- 对照注意：本批为单盘，GDR c 352.86/d 442.73 是 11 盘 RAID0 strip128；同层对比需起 11 盘 RAID0 NoF target（后续）。
+
+### 指令 2026-12-31 #199：批次 P3-78（c/d 4MB 1/1 正式数据：10k keys/64GiB 段 + LPI-1 禁用 + 60s×3 顺序/随机）
+
+**节点权限**：node3/node5 独占；不动 11 盘/不格式化；沿用 `/root/p194_spdk_lib`、`/root/p196_syslib`、`/tmp/mc_run`；node3 master/writer 用 root + URMA env；node5 运行 `LD_LIBRARY_PATH` 加 `/root/nds_work/deps/usr/lib64`；收尾恢复 cpuidle。
+
+**A. node3：起 target 4457 + master + 注册 64GiB NoF 段 + 预填 10k keys**
+1) 起 master（root + `SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`，8080/50051/9003）；起 target（同 #198 B：`/tmp/p194_nof_tgt.json`，4457 LISTEN）。
+2) `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 68719476736`（**64GiB**，覆盖 10k×4MB=40GiB；若 target ns 容量不足，先按 p308 配置确认/扩大 ns 并记录；若注册后 metrics `nof_segment_total_capacity_bytes` ≠ 68719476736，带回原文处理）；记 `SEG`。
+3) 预填 10k keys（root，同 #198 writer，`--num_keys=10000 --value_size=4194304 --key_include_value_size=true --verify=false`）；判据 `10000 succeeded, 0 failed`，记耗时；若 writer 因 NoF 段容量/其它失败带回原文。
+4) 注意：重起 master 后旧 200-key 数据失效，本次预填是唯一数据。
+
+**B. node5：LPI-1 禁用 + c/d 正式 12 轮（各 60s；`MC_HIFREQ_LOG_SAMPLE_RATE=0`、`--statis_interval=5`、seed 顺序 0 / 随机 20261230；`taskset -c 192-195,239`）**
+- 记录并禁用 CPU192-195、239 的 `cpuidle/state2`(LPI-1)（原值 0；测完恢复回读确认）。
+- 公共 env：基础同 #186 + `MC_NOF_GPU_REG_MODE`（仅 c）/ `SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`、`MC_HIFREQ_LOG_SAMPLE_RATE=0 MC_STORE_LOCAL_HOT_CACHE_SIZE=0 MC_STORE_UB_POLL_SLEEP_US=0 MC_SLICE_SIZE=1048576 SPDK_URMA_MAX_IO_SIZE=4194304`；`LD_LIBRARY_PATH` 含 `/root/nds_work/deps/usr/lib64`。
+- 公共参数：`--scenario=segment_read --role=reader --local_hostname=141.61.85.186 --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 --protocol=ub --device_name=udmac0d1e2 --gpu_device=0 --replica_num=0 --nof_replica_num=1 --global_segment_size=0 --nof_segments=<SEG> --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=10000 --warmup_keys=45 --duration=60 --verify=false --local_buffer_size=2147483648 --key_include_value_size=true --shuffle_seed=<0|20261230>`。
+- **c**：`--gpu_mode=npu-peermem --nof_whole_pool_register=true` + `MC_NOF_GPU_REG_MODE=peer`；顺序 3 轮 + 随机 3 轮（`/tmp/p199_c_{seq,rand}_r{1,2,3}.log`）。
+- **d**：`--gpu_mode=npu-staging --nof_whole_pool_register=false`（去掉 `MC_NOF_GPU_REG_MODE`）；顺序 3 轮 + 随机 3 轮（`/tmp/p199_d_{seq,rand}_r{1,2,3}.log`）。
+- 每轮记 FINAL SUMMARY、`NoF cumulative diagnostics`（c 门禁 `cuda_io_submitted>0 cuda_io_success`覆盖、`peer_memory>=1`、`staged_bytes=0`、`failures=0`；d 门禁 `host_io>0 cuda_io_submitted=0 staged_bytes=0`）、failed（必须 0）、wrap、`Set MC_UB_GPU_MODE=`；journal/dmesg 检查；跑前后 npu-smi。
+
+**C. 回执**：12 轮逐轮 + 汇总（avg=3 轮均、分位=3 轮中位；c/d × 顺序/随机：Avg/P50/P90/P99/P99.9/P99.99/吞吐/wrap）；c 比 d 降幅；与 GDR c 352.86 / d 442.73 对照（注明单盘 vs 11 盘 RAID0 不可直比）；cpuidle 恢复情况。
+
+**D. 收尾**：恢复 cpuidle；停 node3 target/master/writer（路径前缀）；清 `/tmp/p199_*` 以外保留证据；注明「批次 P3-78 完毕」。
