@@ -1,0 +1,369 @@
+From e41fef3e315c474cea727150ba3e30390884180f Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Thu, 31 Dec 2026 11:14:30 +0800
+Subject: [PATCH] feat(npu): add NPU NoF memory domain/provider and staging
+ bypass (c/d scenarios)
+
+---
+ .../include/spdk/nof_memory_domain.h          |  13 +-
+ .../src/device/ascend_accelerator_device.cpp  |  23 +++
+ mooncake-store/src/real_client.cpp            |  17 ++-
+ mooncake-store/src/spdk/nof_memory_domain.cpp | 133 +++++++++++++++++-
+ mooncake-store/src/spdk/spdk_wrapper.cpp      |   8 +-
+ mooncake-store/src/transfer_task.cpp          |   9 +-
+ 6 files changed, 189 insertions(+), 14 deletions(-)
+
+diff --git a/mooncake-store/include/spdk/nof_memory_domain.h b/mooncake-store/include/spdk/nof_memory_domain.h
+index 03a2237..c9acf4a 100644
+--- a/mooncake-store/include/spdk/nof_memory_domain.h
++++ b/mooncake-store/include/spdk/nof_memory_domain.h
+@@ -103,8 +103,12 @@ class NofMemoryDomainManager {
+         return payload_staged_bytes_.load(std::memory_order_relaxed);
+     }
+ 
++    static bool IsAcceleratorType(NofMemoryType type) {
++        return type == NofMemoryType::kCuda || type == NofMemoryType::kNpu;
++    }
++
+     void OnIoSubmitted(const NofBufferInfo &info, bool write, uint64_t bytes) {
+-        if (info.type == NofMemoryType::kCuda) {
++        if (IsAcceleratorType(info.type)) {
+             cuda_io_submitted_[write ? 1 : 0].fetch_add(
+                 1, std::memory_order_relaxed);
+             cuda_submitted_bytes_[write ? 1 : 0].fetch_add(
+@@ -119,7 +123,7 @@ class NofMemoryDomainManager {
+     /// 需结合 bench 的操作成功/失败统计解读。
+     void OnIoCompleted(const NofBufferInfo &info, bool success, bool write,
+                        uint64_t bytes) {
+-        if (info.type == NofMemoryType::kCuda) {
++        if (IsAcceleratorType(info.type)) {
+             auto& counter = success ? cuda_io_success_[write ? 1 : 0]
+                                     : cuda_io_failed_[write ? 1 : 0];
+             counter.fetch_add(1, std::memory_order_relaxed);
+@@ -130,7 +134,7 @@ class NofMemoryDomainManager {
+         }
+     }
+     void OnIoAborted(const NofBufferInfo &info, bool write, uint64_t count) {
+-        if (info.type == NofMemoryType::kCuda) {
++        if (IsAcceleratorType(info.type)) {
+             cuda_io_failed_[write ? 1 : 0].fetch_add(
+                 count, std::memory_order_relaxed);
+         }
+@@ -154,9 +158,12 @@ class NofMemoryDomainManager {
+ 
+     struct spdk_memory_domain *GetOrCreateCudaDomain(int32_t device_id,
+                                                      std::string &error);
++    struct spdk_memory_domain *GetOrCreateNpuDomain(int32_t device_id,
++                                                    std::string &error);
+ 
+     std::mutex mutex_;
+     std::unordered_map<int32_t, struct spdk_memory_domain *> cuda_domains_;
++    std::unordered_map<int32_t, struct spdk_memory_domain *> npu_domains_;
+     bool provider_registered_ = false;
+ 
+     std::atomic<uint64_t> host_io_total_{0};
+diff --git a/mooncake-store/src/device/ascend_accelerator_device.cpp b/mooncake-store/src/device/ascend_accelerator_device.cpp
+index f084732..6a55271 100644
+--- a/mooncake-store/src/device/ascend_accelerator_device.cpp
++++ b/mooncake-store/src/device/ascend_accelerator_device.cpp
+@@ -37,6 +37,29 @@ class AscendAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
+         return PointerInfo{.kind = MemoryKind::kHost, .device_id = -1};
+     }
+ 
++    PointerProbeResult ProbePointerStrict(const void* ptr,
++                                          PointerInfo* out_info) const override {
++        if (out_info) {
++            *out_info = PointerInfo{};
++        }
++        if (ptr == nullptr) {
++            return PointerProbeResult::kNotDevice;
++        }
++        aclrtPtrAttributes attr{};
++        if (aclrtPointerGetAttributes(const_cast<void*>(ptr), &attr) ==
++                ACL_SUCCESS &&
++            attr.location.type == ACL_MEM_LOCATION_TYPE_DEVICE) {
++            if (out_info) {
++                out_info->kind = MemoryKind::kDevice;
++                out_info->device_id = static_cast<int32_t>(attr.location.id);
++            }
++            return PointerProbeResult::kDevice;
++        }
++        // ACL 对非设备/非法指针不区分，统一视作"非本后端设备"（与
++        // QueryPointer 行为一致），避免 host buffer 被误报为 probe error。
++        return PointerProbeResult::kNotDevice;
++    }
++
+     int32_t CurrentDeviceId() const override {
+         int32_t logic_dev = 0;
+         if (aclrtGetDevice(&logic_dev) != ACL_SUCCESS) {
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index 857208b..45a03a4 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -9,6 +9,7 @@
+ #include <stop_token>
+ 
+ #include <dlfcn.h>  // for dlsym (Python detection)
++#include <strings.h>  // for strcasecmp
+ #include <cstdlib>  // for atexit
+ #include <cstdio>   // for snprintf (t0 wall-clock formatting)
+ #include <ctime>    // for localtime_r / strftime (t0 wall-clock formatting)
+@@ -409,6 +410,16 @@ inline bool NofGpuStagingFallbackEnabled() {
+     const char *v = std::getenv("MC_NOF_GPU_STAGING_FALLBACK");
+     return v != nullptr && std::string(v) == "1";
+ }
++
++// UB staging 模式（--gpu_mode=npu-staging / MC_UB_GPU_MODE=staging）：NoF 读
++// 跳过设备直写，走 host 临时缓冲 + H2D（scatter_host_to_maybe_device），
++// 即 d 场景；避免 bench 把 staging 当作直写验收。
++inline bool NofUbStagingModeRequested() {
++    const char *mode = std::getenv("MC_UB_GPU_MODE");
++    if (mode == nullptr) return false;
++    return strcasecmp(mode, "staging") == 0 ||
++           strcasecmp(mode, "npu-staging") == 0;
++}
+ #endif
+ 
+ // SelectBestReplica and the replica-scoring helpers live in
+@@ -4122,10 +4133,12 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
+             if (replica.is_nof_replica() &&
+                 NofEndpointIsUrma(
+                     replica.get_nof_descriptor()
+-                        .buffer_descriptor.transport_endpoint_)) {
++                        .buffer_descriptor.transport_endpoint_) &&
++                !NofUbStagingModeRequested()) {
+                 auto &manager = NofMemoryDomainManager::GetInstance();
+                 auto info = manager.ResolveBuffer(dst, total_size);
+-                if (info.type == NofMemoryType::kCuda) {
++                if (info.type == NofMemoryType::kCuda ||
++                    info.type == NofMemoryType::kNpu) {
+                     std::vector<mooncake::Slice> slices;
+                     allocateSlices(slices, replica, dst);
+                     auto filtered_qr = FilterQueryResult(query_result,
+diff --git a/mooncake-store/src/spdk/nof_memory_domain.cpp b/mooncake-store/src/spdk/nof_memory_domain.cpp
+index 9a837f1..77e4a3e 100644
+--- a/mooncake-store/src/spdk/nof_memory_domain.cpp
++++ b/mooncake-store/src/spdk/nof_memory_domain.cpp
+@@ -20,6 +20,9 @@
+ #if defined(USE_NOF_GPU_DIRECT)
+ #include <cuda.h>
+ #endif
++#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
++#include <acl/acl_rt.h>
++#endif
+ 
+ namespace mooncake {
+ 
+@@ -156,6 +159,58 @@ const char *GetRegModeFromEnv() {
+ 
+ #endif  // USE_NOF_GPU_DIRECT
+ 
++#if defined(USE_NOF_GPU_DIRECT) && \
++    (defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM))
++
++/// pin() 句柄：记录 NPU HBM 指针；生命周期由调用方持有（I/O 期间）。
++struct NofNpuPinHandle {
++    void *addr{nullptr};
++    size_t length{0};
++};
++
++/// NPU HBM 识别 + pin。节点5 为 PCIe peer-memory 形态（无 RA/HCCP 直连），
++/// provider 不提供 export_dmabuf / get_segment_info，SPDK URMA 层据此走
++/// urma_register_seg(is_gpu_seg=1) → udma npu_bridge P2P pin + SG。
++int NofNpuPin(void *provider_ctx, void *addr, size_t length,
++              void **pin_handle) {
++    (void)provider_ctx;
++    if (addr == nullptr || length == 0 || pin_handle == nullptr) {
++        return -EINVAL;
++    }
++    // NoF worker 线程可能没有 ACL context；确保设备上下文存在再探测指针。
++#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM)
++    int32_t current = -1;
++    if (aclrtGetDevice(&current) != ACL_SUCCESS) {
++        const aclError set_rc = aclrtSetDevice(0);
++        (void)set_rc;
++    }
++    aclrtPtrAttributes attr{};
++    const aclError rc =
++        aclrtPointerGetAttributes(addr, &attr);
++    if (rc != ACL_SUCCESS ||
++        attr.location.type != ACL_MEM_LOCATION_TYPE_DEVICE) {
++        LOG(ERROR) << "NoF NPU provider pin: aclrtPointerGetAttributes failed "
++                      "rc="
++                   << static_cast<int>(rc)
++                   << " ptr=" << addr;
++        return -EINVAL;
++    }
++#endif
++    auto *handle = new (std::nothrow) NofNpuPinHandle{addr, length};
++    if (handle == nullptr) {
++        return -ENOMEM;
++    }
++    *pin_handle = handle;
++    return 0;
++}
++
++void NofNpuUnpin(void *provider_ctx, void *pin_handle) {
++    (void)provider_ctx;
++    delete static_cast<NofNpuPinHandle *>(pin_handle);
++}
++
++#endif  // USE_NOF_GPU_DIRECT && NPU
++
+ }  // namespace
+ 
+ NofMemoryDomainManager &NofMemoryDomainManager::GetInstance() {
+@@ -171,14 +226,21 @@ NofMemoryDomainManager::~NofMemoryDomainManager() {
+         }
+     }
+     cuda_domains_.clear();
++    for (auto &[device_id, domain] : npu_domains_) {
++        if (domain != nullptr) {
++            spdk_memory_domain_destroy(domain);
++        }
++    }
++    npu_domains_.clear();
+ }
+ 
+ bool NofMemoryDomainManager::IsGpuDirectAvailable() const {
+ #if defined(USE_NOF_GPU_DIRECT)
+     const auto &registry = device::GetAcceleratorRegistry();
+     for (const auto *dev : registry.RegisteredDevices()) {
+-        if (dev != nullptr && dev->Vendor() == device::AcceleratorVendor::kNvidia &&
+-            dev->Available(false)) {
++        if (dev == nullptr || !dev->Available(false)) continue;
++        if (dev->Vendor() == device::AcceleratorVendor::kNvidia ||
++            dev->Vendor() == device::AcceleratorVendor::kAscend) {
+             return true;
+         }
+     }
+@@ -245,6 +307,60 @@ struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateCudaDomain(
+ #endif
+ }
+ 
++struct spdk_memory_domain *NofMemoryDomainManager::GetOrCreateNpuDomain(
++    int32_t device_id, std::string &error) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto it = npu_domains_.find(device_id);
++    if (it != npu_domains_.end()) {
++        return it->second;
++    }
++
++#if defined(USE_NOF_GPU_DIRECT) && \
++    (defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM))
++    if (!provider_registered_) {
++        static const struct spdk_nvme_urma_memory_provider provider = {
++            .name = "mooncake-npu",
++            .type = SPDK_NVME_URMA_MEM_NPU,
++            .pin = NofNpuPin,
++            .unpin = NofNpuUnpin,
++            .export_dmabuf = nullptr,
++            .provider_ctx = nullptr,
++        };
++        int rc = spdk_nvme_urma_register_memory_provider(&provider);
++        if (rc != 0 && rc != -EEXIST) {
++            error = "spdk_nvme_urma_register_memory_provider(NPU) failed rc=" +
++                    std::to_string(rc);
++            LOG(ERROR) << "NoF GPU Direct: " << error;
++            return nullptr;
++        }
++        provider_registered_ = true;
++        LOG(INFO) << "NoF GPU Direct: NPU provider registered, reg_mode=peer "
++                     "(peer-memory via udma npu_bridge)";
++    }
++
++    // domain 命名含 npu；SPDK nvme_urma_req_memory_type() 据此选 MEM_NPU。
++    char id[64];
++    std::snprintf(id, sizeof(id), "npu:mooncake:%d", device_id);
++    struct spdk_memory_domain *domain = nullptr;
++    struct spdk_memory_domain_ctx dctx = {};
++    dctx.size = sizeof(dctx);
++    int rc = spdk_memory_domain_create(
++        &domain, SPDK_DMA_DEVICE_VENDOR_SPECIFIC_TYPE_START, &dctx, id);
++    if (rc != 0 || domain == nullptr) {
++        error = "spdk_memory_domain_create(NPU) failed rc=" + std::to_string(rc);
++        LOG(ERROR) << "NoF GPU Direct: " << error;
++        return nullptr;
++    }
++    npu_domains_[device_id] = domain;
++    LOG(INFO) << "NoF GPU Direct: created NPU memory domain " << id;
++    return domain;
++#else
++    (void)device_id;
++    error = "USE_NOF_GPU_DIRECT with NPU/ASCEND is not enabled at build time";
++    return nullptr;
++#endif
++}
++
+ NofBufferInfo NofMemoryDomainManager::ResolveBuffer(void *ptr, size_t length) {
+     if (ptr == nullptr || length == 0) {
+         OnClassifyFail();
+@@ -274,7 +390,18 @@ NofBufferInfo NofMemoryDomainManager::ResolveBuffer(void *ptr, size_t length) {
+                 return NofBufferInfo{NofMemoryType::kCuda, info.device_id,
+                                      domain};
+             }
+-            // ROCm/NPU 使用同一框架后续接入；未实现的类型不能冒充 CUDA/CPU
++            if (dev->Vendor() == device::AcceleratorVendor::kAscend) {
++                std::string error;
++                auto *domain = GetOrCreateNpuDomain(info.device_id, error);
++                if (domain == nullptr) {
++                    OnClassifyFail();
++                    return NofBufferInfo{NofMemoryType::kError,
++                                         info.device_id, nullptr};
++                }
++                return NofBufferInfo{NofMemoryType::kNpu, info.device_id,
++                                     domain};
++            }
++            // ROCm 等使用同一框架后续接入；未实现的类型不能冒充 CUDA/CPU
+             LOG(WARNING) << "NoF: device memory of vendor="
+                          << static_cast<int>(dev->Vendor())
+                          << " is not supported yet (need provider)";
+diff --git a/mooncake-store/src/spdk/spdk_wrapper.cpp b/mooncake-store/src/spdk/spdk_wrapper.cpp
+index 7cf268b..e00291c 100644
+--- a/mooncake-store/src/spdk/spdk_wrapper.cpp
++++ b/mooncake-store/src/spdk/spdk_wrapper.cpp
+@@ -496,11 +496,15 @@ std::shared_ptr<void> RegisterNofMemoryPool(const std::string& endpoint,
+     if (!segment || segment->io_lanes.empty()) return {};
+     const auto info =
+         NofMemoryDomainManager::GetInstance().ResolveBuffer(buffer, size);
+-    if (info.type != NofMemoryType::kHost && info.type != NofMemoryType::kCuda) {
++    if (info.type != NofMemoryType::kHost && info.type != NofMemoryType::kCuda &&
++        info.type != NofMemoryType::kNpu) {
+         return {};
+     }
+     const auto type = info.type == NofMemoryType::kCuda
+-                          ? SPDK_NVME_URMA_MEM_CUDA : SPDK_NVME_URMA_MEM_HOST;
++                          ? SPDK_NVME_URMA_MEM_CUDA
++                          : (info.type == NofMemoryType::kNpu
++                                 ? SPDK_NVME_URMA_MEM_NPU
++                                 : SPDK_NVME_URMA_MEM_HOST);
+     const auto& registration_lane = segment->io_lanes.front();
+     if (!registration_lane || !registration_lane->qpair) {
+         LOG(ERROR) << "NoF whole-pool registration found no available lane "
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index 6680fad..c1fd146 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -1155,9 +1155,10 @@ void SpdkNofWorkerPool::workerThread(int work_idx) {
+                         // mooncake:<id>，SPDK URMA 侧据此做设备内存注册）；
+                         // host buffer 保持 io_opts=nullptr（经典 read/write，
+                         // 按 HOST 注册，行为与改造前一致）。
+-                        const bool is_cuda_io =
+-                            task->buffer_info.type == NofMemoryType::kCuda;
+-                        if (is_cuda_io) {
++                        const bool is_accel_io =
++                            NofMemoryDomainManager::IsAcceleratorType(
++                                task->buffer_info.type);
++                        if (is_accel_io) {
+                             sub_task->io_opts = {};
+                             sub_task->io_opts.size =
+                                 sizeof(sub_task->io_opts);
+@@ -1167,7 +1168,7 @@ void SpdkNofWorkerPool::workerThread(int work_idx) {
+                         int ret = SpdkWrapper::GetInstance().SubmitRequestOnLane(
+                             task->io_lane, submit_ptr, submit_lba,
+                             submit_lba_count, task->op, nvmf_io_complete,
+-                            sub_task, is_cuda_io ? &sub_task->io_opts : nullptr);
++                            sub_task, is_accel_io ? &sub_task->io_opts : nullptr);
+ #else
+                         int ret = SpdkWrapper::GetInstance().SubmitRequestOnLane(
+                             task->io_lane, submit_ptr, submit_lba,

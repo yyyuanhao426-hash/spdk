@@ -14220,3 +14220,60 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 4) 磁盘空间与依赖：`df -h /root`；`ls /root/nds_work/mooncake_deps/usr/lib64 | head -30`（看是否有 libspdk/urma 等）。
 
 **C. 回执**：按 A/B 列出事实（磁盘清单、RAID 现状、大页、已有二进制/路径/md5、Mooncake 构建 flags、SPDK 头/库是否有），**不做改动**；注明「批次 P3-72 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-72 完成（#193 回执）
+
+- **node3 存储**：12 块 NVMe：`nvme0n1~9n1、nvme11n1` 共 11 块 7.68T 裸盘（无分区/无文件系统/无 md/RAID，SMART 全健康），`nvme10n1` 2.9T 系统盘；当前无 4457/4420 监听、无 nvmf_tgt/mooncake 进程（etcd 保留）。
+- **node3 现有资产**：`/usr/local/bin/nvmf_tgt`（SPDK 44fca8a72）、`/home/l00955908/nof268_runtime/bin/{nvmf_tgt(SPDK 4b6a37539),stress_cluster_bench,mooncake_client}`、`/home/l00955908/nds_work/spdk/build/bin/nvmf_tgt`（我方 Dec29，SPDK v26.09-pre）、`/home/p50065573/nof/spdk-urma-v6/...`、现成 NDS 配置样例 `/home/l00955908/nds_work/run/p308_tgt.json`（aio0=/dev/nvme0n1 + URMA 4420）。
+- **node5**：`/root/nds_work/spdk` 有 SPDK URMA 传输（`build/include/spdk/nvme_urma.h`、`build/lib/libspdk_*.a`、`build/bin/nvmf_tgt`），源码 `lib/nvme/nvme_urma.c` 等；**无 NoF 补丁**（NoF 为 Mooncake 侧 SPDK initiator 使用标准 nvmf/URMA）。Mooncake `/root/mooncake-npu/build` 目前 `USE_NOF=OFF/USE_NOF_URMA=OFF/USE_NOF_GPU_DIRECT=OFF`、`USE_ASCEND=ON/USE_UB=ON`；`/root` 余 30G。
+- 结论：c/d 可在 node3 直接复用我们现有 `nvmf_tgt` + 单盘 aio（先用 `/dev/nvme0n1`，不必先建 RAID0）+ Mooncake NoF 构建。
+
+### 指令 2026-12-31 #194：批次 P3-73（c/d 打通第一版：应用 0010 → node5 NoF 构建 → node3 master+NoF target+register+预填 → c/d 冒烟）
+
+**节点权限（2026-12-31 用户明确）**：**node3（141.61.84.149）与 node5（141.61.85.186）均为本项目独占（“佛挡杀佛”）**；干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器；本批不动 11 盘 RAID（先用 `/dev/nvme0n1` 单盘目标，不格式化、不建 md）；收尾用路径前缀清理本批进程。
+
+**A. node5：应用补丁 0010 + 构建 NoF 版 Mooncake**
+1) 传补丁 `0010-feat-npu-add-NPU-NoF-memory-domain-provider-and-staging-bypass.patch`（16809 B，md5 `be4a9eb81f9adee4e18a553070ab8cb6`）→ md5 校验 → 在 `/root/mooncake-npu` `patch -p1`（预期 6 文件：`include/spdk/nof_memory_domain.h`、`src/device/ascend_accelerator_device.cpp`、`src/real_client.cpp`、`src/spdk/nof_memory_domain.cpp`、`src/spdk/spdk_wrapper.cpp`、`src/transfer_task.cpp`；无 .rej/.orig）。
+2) 找 SPDK/DPDK 路径并新建构建目录 `build_nof`（不动原 `build`；若磁盘不足可删旧 object 或复用 `build`，记录）：
+   - `SPDK_INCLUDE_DIR=/root/nds_work/spdk/build/include`（确认 `spdk/nvme_urma.h` 在）；`SPDK_LIB_DIR=/root/nds_work/spdk/build/lib`；
+   - `find /root/nds_work/spdk -name librte_eal.a` → `DPDK_LIB_DIR`（其目录）；`find /root/nds_work/spdk -name rte_eal.h` → `DPDK_INCLUDE_DIR`（其上一级或含 rte 的目录，参照 CMake 报错调整）；
+   - 其余沿用现有 `build/CMakeCache.txt` 的配置（先 `grep -E 'CMAKE_PREFIX_PATH|CMAKE_CXX_FLAGS|CMAKE_C_FLAGS|CMAKE_EXE_LINKER_FLAGS|UMDK_ROOT|MOONCAKE_SPDIAG_SOURCE_DIR|SPDK|DPDK|USE_|BUILD_|WITH_' /root/mooncake-npu/build/CMakeCache.txt` 记录并复用），必须改为 `-DUSE_NOF=ON -DUSE_NOF_URMA=ON -DUSE_NOF_GPU_DIRECT=ON -DUSE_UB=ON -DUSE_ASCEND=ON -DUSE_ASCEND_HCCL=OFF -DUSE_CUDA=OFF`、`-DUMDK_ROOT=/root/nds_work/ccdkcompat`。
+3) `cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof -G Ninja ...`；判据：configure 输出含 `USE_NOF_URMA=ON`、`USE_NOF_GPU_DIRECT=ON`，找到 SPDK/DPDK/URMA；若找不到依赖/编译报错，带回原文（cmake 末 80 行或编译报错末 120 行），不要改源码。
+4) `cmake --build build_nof --target stress_cluster_bench mooncake_master nof_register -j$(nproc)`；判据 BUILD_RC=0；记录三个二进制 md5/size；`ldd` 无缺失。若缺符号（如 `spdk_nvme_urma_*`/URMA）带回原文停在这里。
+
+**B. node3：起 master + NoF target（4457，单盘 nvme0n1）+ 注册 NoF 段**
+1) 部署：把新构建的 `mooncake_master`/`stress_cluster_bench`/`nof_register`（建议 strip 后）与依赖（同 #178 方式，libasio 等；如新二进制需 SPDK 静态已链则无需 SPDK .so，若 ldd 有 liburma 等则按 NDS 方式带上）复制到 node3 `/tmp/mc_run_nof`（先确认 `/dev/nvme0n1` 未被占用/未挂载；`lsblk`/`ps`）。
+2) 配置 NoF target：以 `/home/l00955908/nds_work/run/p308_tgt.json` 为蓝本复制为 `/tmp/p194_nof_tgt.json`，修改：`nvmf_create_transport` 的 URMA listener `trsvcid 4420 → 4457`、`max_io_size` 设 4194304；bdev 保持 `aio0=/dev/nvme0n1`（或按 p308 配置的 bdev 花名，不改盘内容），subnqn 与 nsid 保持；确认 namespace 容量（NoF 段注册 size 先按 8GiB=8589934592 够 200 keys×4MB；若 ns 小于则调小注册 size）。
+3) 启动 target（沿用 NDS 的 startup RPC 流程或直接 `-c`？按你现有 p308 起动脚本；环境加 `SPDK_URMA_CAPSULE_TRANSPORT=urma`、`SPDK_URMA_EID_INDEX=6`、`SPDK_URMA_DEV_NAME=udmac0d1e2`、hugepages 现有）；`ss -ltn` 确认 4457 LISTEN。
+4) 起 master（新构建）：同 #178 A（8080/50051/9003），确认 `health` 正常。
+5) 注册 NoF 段（node3，用新 `nof_register`；不带后缀传/或直接拷）：
+   `./nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592`
+   （NQN 取自 target 配置的 subnqn；`master_addr` 形式若 Connect 失败，按日志/源码试 `141.61.84.149:50051`；记 `SEG_NOF=<nqn/名称>` 及 master 返回）。
+   判据：`NoF registration succeeded`；master 日志/查询显示 NoF 段在线。
+6) 预填 200 keys（node3，host writer，无 --gpu_mode）：
+   `MC_EID_INDEX=6 ./stress_cluster_bench --scenario=segment_write --role=writer --local_hostname=141.61.84.149 --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 --protocol=ub --device_name=udmac0d1e2 --replica_num=0 --nof_replica_num=1 --global_segment_size=0 --nof_segments=<SEG_NOF> --value_size=4194304 --num_keys=200 --batch_size=1 --key_include_value_size=true --verify=false --wait_seconds=900`
+   判据：`200 succeeded, 0 failed`；记录 NoF 段名与耗时；若 writer 需要 `--nof_whole_pool_register=false` 或其它，记录。
+
+**C. c 场景冒烟（node5，新 `build_nof` bench；`mock 4MB 1/1 10s`）**
+环境（基础同 #173 D3 + 追加）：
+`source /etc/profile.d/ascend_cann.sh; ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.1.0; LD_LIBRARY_PATH=/root/nds_work/mooncake_deps/usr/lib64:...:$LD_LIBRARY_PATH; MC_EID_INDEX=6; LD_PRELOAD=/usr/local/Ascend/driver/lib64/driver/libascend_hal.so; SPDK_URMA_CAPSULE_TRANSPORT=urma; SPDK_URMA_EID_INDEX=6; SPDK_URMA_DEV_NAME=udmac0d1e2; MC_NOF_GPU_REG_MODE=peer; MC_HIFREQ_LOG_SAMPLE_RATE=0; MC_STORE_LOCAL_HOT_CACHE_SIZE=0; MC_STORE_UB_POLL_SLEEP_US=0; MC_SLICE_SIZE=1048576; SPDK_URMA_MAX_IO_SIZE=4194304`
+命令（`taskset -c 192-195,239`；c = NoF 直写）：
+```
+./build_nof/mooncake-store/benchmarks/stress_cluster_bench \
+ --scenario=segment_read --role=reader --local_hostname=141.61.85.186 \
+ --metadata_server=http://141.61.84.149:8080/metadata --master_server=141.61.84.149:50051 \
+ --protocol=ub --device_name=udmac0d1e2 --gpu_mode=npu-peermem --gpu_device=0 \
+ --replica_num=0 --nof_replica_num=1 --global_segment_size=0 --nof_segments=<SEG_NOF> \
+ --value_size=4194304 --batch_size=1 --num_threads=1 --num_keys=200 \
+ --warmup_keys=45 --duration=10 --statis_interval=1 --verify=false \
+ --shuffle_seed=0 --key_include_value_size=true --local_buffer_size=2147483648 \
+ --nof_whole_pool_register=true
+```
+判据（命中/带回原文）：日志 `Requested NoF path: urma/npu-domain`；`NoF GPU Direct: NPU provider registered`；`created NPU memory domain npu:mooncake:0`；`NoF cumulative diagnostics` 中 `gpu_direct_available=yes`、`cuda_io_submitted>0`（本补丁把 NPU 计入该加速器计数）、`peer_memory>0`、`staged_bytes=0`、`registration_failures=0`；`failed: 0`；无 SPDK/URMA post 失败/aclError；journal/dmesg 检查。记录 Avg/P50/P99/吞吐（仅冒烟）。
+
+**D. d 场景冒烟（node5，同 C 但 staging）**
+命令改为：`--gpu_mode=npu-staging --nof_whole_pool_register=false`，env 去掉 `MC_NOF_GPU_REG_MODE`，其余同 C（`--nof_segments=<SEG_NOF>` 等）。
+判据：`Set MC_UB_GPU_MODE=staging`、`UbTransport GPU mode: staging`；`failed: 0`；`NoF cumulative diagnostics` 中 `host_io>0`、`cuda_io_submitted=0`、`staged_bytes=0`（正常路径不触发）；无 aclError/H2D 拷贝失败；记录 Avg（仅冒烟）。
+若 c/d 任一失败：带回关键错误日志原文（E 行/NoF diagnostics），不要改源码，停在该处。
+
+**E. 收尾**：停本批 node3 的 target/master/writer（路径前缀/精确 PID）；node5 无残留；保留 `/tmp/p194_*`；记录改动（仅部署临时目录与端口）；注明「批次 P3-73 完毕」。
