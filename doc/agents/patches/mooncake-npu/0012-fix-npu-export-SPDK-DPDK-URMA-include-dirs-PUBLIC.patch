@@ -1,0 +1,31 @@
+From ad8497b7e7de517ccc0308ba2df6c24e28b638b9 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Thu, 31 Dec 2026 11:44:05 +0800
+Subject: [PATCH] fix(npu): export SPDK/DPDK/URMA include dirs PUBLIC from
+ mooncake_store for NoF consumers
+
+---
+ mooncake-store/src/CMakeLists.txt | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/mooncake-store/src/CMakeLists.txt b/mooncake-store/src/CMakeLists.txt
+index 483026c..4971338 100644
+--- a/mooncake-store/src/CMakeLists.txt
++++ b/mooncake-store/src/CMakeLists.txt
+@@ -370,10 +370,13 @@ if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
+ endif()
+ target_include_directories(mooncake_store PUBLIC ${XXHASH_INCLUDE_DIR})
+ if(USE_NOF)
+-  target_include_directories(mooncake_store PRIVATE ${SPDK_INCLUDE_DIR}
+-                                                    ${DPDK_INCLUDE_DIR})
++  # Public：transfer_task.h/client_service.h 等公共头会 include
++  # spdk/spdk_wrapper.h → <spdk/env.h>；下游 target（stress_cluster_bench、
++  # nof_register 等）仅 link mooncake_store，必须继承 SPDK/DPDK/URMA 头路径。
++  target_include_directories(mooncake_store PUBLIC ${SPDK_INCLUDE_DIR}
++                                                   ${DPDK_INCLUDE_DIR})
+   if(USE_NOF_URMA)
+-    target_include_directories(mooncake_store PRIVATE ${URMA_INCLUDE_DIR})
++    target_include_directories(mooncake_store PUBLIC ${URMA_INCLUDE_DIR})
+     if(HAVE_SPDK_URMA_WHOLE_POOL)
+       target_compile_definitions(mooncake_store PRIVATE HAVE_SPDK_URMA_WHOLE_POOL=1)
+     endif()

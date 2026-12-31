@@ -14295,3 +14295,15 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 **B/C/D 完全按 #194 的 B/C/D 执行**（B：node3 master + NoF target 4457（`p308_tgt.json` 改端口/max_io 4194304，单盘 nvme0n1）+ `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592` + 预填 200 keys；C：node5 c 场景 `--gpu_mode=npu-peermem --replica_num=0 --nof_replica_num=1 --nof_segments=<SEG> --nof_whole_pool_register=true` + env `MC_NOF_GPU_REG_MODE=peer SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2` + 其余同 #186；D：d 场景 `--gpu_mode=npu-staging --nof_whole_pool_register=false`，去掉 `MC_NOF_GPU_REG_MODE`；判据同 #194 C/D）。若 node3 上 `nof_register`/master 连接地址或 target 配置字段需调整，按日志微调并记录实际值。
 
 **E. 收尾**：同 #194 E（保留 `/tmp/p194_*` / `/tmp/p195_*`，注明「批次 P3-74 完毕」）。
+
+### 回执导入 2026-12-31 批次 P3-74 阻塞（#195：stress_cluster_bench.cpp 缺 spdk/env.h）
+
+- 0011 已应用、configure 成功（`NoF GPU Direct: USE_CUDA=OFF, skip CUDAToolkit` 命中）；A3 编译至 122/128 仅 `stress_cluster_bench.cpp` 失败：`spdk_wrapper.h:13 #include <spdk/env.h>` 找不到，原因是 `mooncake_store` 的 SPDK/DPDK/URMA include 为 PRIVATE，不向链接它的下游 target 传播；`nof_memory_domain.cpp` 等 121 个 object 已编过。
+- 修复：补丁 **0012-fix-npu-export-SPDK-DPDK-URMA-include-dirs-PUBLIC.patch**（1550 B，md5 `e3c7ee6b7aa2201a94c3597ee6fdfa2e`，1 文件 +6/-3）：`mooncake_store` 的 `${SPDK_INCLUDE_DIR}`、`${DPDK_INCLUDE_DIR}`、`${URMA_INCLUDE_DIR}` 改 PUBLIC。
+
+### 指令 2026-12-31 #196：批次 P3-75（应用 0012 继续 A3 编译并进入 #194 的 B/C/D）
+
+**节点权限（补充沿用）**：node3/node5 独占；不动 11 盘 RAID/不格式化；保留 `/root/p194_spdk_lib` 影子目录做法。
+
+**A**：传 `0012-fix-npu-export-SPDK-DPDK-URMA-include-dirs-PUBLIC.patch`（1550 B，md5 `e3c7ee6b7aa2201a94c3597ee6fdfa2e`）→ md5 校验 → `/root/mooncake-npu` `patch -p1`（预期 1 文件 `mooncake-store/src/CMakeLists.txt`，无 .rej/.orig）→ `cmake --build build_nof --target stress_cluster_bench mooncake_master nof_register -j$(nproc)`（ninja 会自动重跑 cmake；如未触发则先 `cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof` 用已有 cache 重配）→ 判据 BUILD_RC=0，记录三个二进制 size/md5、ldd 无缺失。若再次失败：带回 FAILED 目标 + 报错前后 120 行，停下。
+**B/C/D/E**：完全按 #194 的 B/C/D/E 执行（node3 单盘 nvme0n1 + NoF target 4457 + master + `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592` + 预填 200 keys；node5 c 冒烟 `--gpu_mode=npu-peermem --replica_num=0 --nof_replica_num=1 --nof_segments=<SEG> --nof_whole_pool_register=true` + env `MC_NOF_GPU_REG_MODE=peer SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`；d 冒烟 `--gpu_mode=npu-staging --nof_whole_pool_register=false`，去掉 `MC_NOF_GPU_REG_MODE`；判据与收尾同 #194）。若 c/d 任一失败，带回 E 行/NoF diagnostics 原文，停下不改源码。注明「批次 P3-75 完毕」。
