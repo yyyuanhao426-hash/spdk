@@ -14307,3 +14307,37 @@ MC_EID_INDEX=6 MC_STORE_MEMCPY=1 /tmp/mc_run/stress_cluster_bench \
 
 **A**：传 `0012-fix-npu-export-SPDK-DPDK-URMA-include-dirs-PUBLIC.patch`（1550 B，md5 `e3c7ee6b7aa2201a94c3597ee6fdfa2e`）→ md5 校验 → `/root/mooncake-npu` `patch -p1`（预期 1 文件 `mooncake-store/src/CMakeLists.txt`，无 .rej/.orig）→ `cmake --build build_nof --target stress_cluster_bench mooncake_master nof_register -j$(nproc)`（ninja 会自动重跑 cmake；如未触发则先 `cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof` 用已有 cache 重配）→ 判据 BUILD_RC=0，记录三个二进制 size/md5、ldd 无缺失。若再次失败：带回 FAILED 目标 + 报错前后 120 行，停下。
 **B/C/D/E**：完全按 #194 的 B/C/D/E 执行（node3 单盘 nvme0n1 + NoF target 4457 + master + `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592` + 预填 200 keys；node5 c 冒烟 `--gpu_mode=npu-peermem --replica_num=0 --nof_replica_num=1 --nof_segments=<SEG> --nof_whole_pool_register=true` + env `MC_NOF_GPU_REG_MODE=peer SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`；d 冒烟 `--gpu_mode=npu-staging --nof_whole_pool_register=false`，去掉 `MC_NOF_GPU_REG_MODE`；判据与收尾同 #194）。若 c/d 任一失败，带回 E 行/NoF diagnostics 原文，停下不改源码。注明「批次 P3-75 完毕」。
+
+### 回执导入 2026-12-31 批次 P3-75 阻塞（#196：NoF 链接缺 6 个系统库）
+
+- 0012 应用成功、编译通过（spdk/env.h 报错消失）；链接 `nof_register` 时缺 `-luuid -laio -lz -lisal -lelf -lbsd`（node5 只有 runtime .so.1、无 .so 开发链接；libbsd 无实体；libisal 在 `/root/nds_work/deps/usr/lib64`）。
+- 决策：**选项 2（路径级影子目录）+ 补丁 0013 去掉 `-lbsd`**；不装系统包、不改系统配置。
+- 修复：**0013-fix-npu-drop-lbsd-from-SPDK-static-link-libs.patch**（726 B，md5 `39ab5355baf7ee9ecc546996d9e77064`，1 文件 -1 行：从 `SPDK_STATIC_LIBS` 移除 `bsd`；URMA/NoF 路径不需要 libbsd）。
+
+### 指令 2026-12-31 #197：批次 P3-76（补链接：0013 + 影子 syslib → 重配重编 → 继续 #194 B/C/D）
+
+**授权**：允许在 node5 建临时影子目录 `/root/p196_syslib`（仅 symlink，不改系统/不装包/不改系统配置）；node3/node5 独占；不动 11 盘/不格式化；沿用 `/root/p194_spdk_lib` 影子做法。
+
+**A. 应用 0013 + 影子目录 + 重配重编（node5）**
+1) 传 `0013-fix-npu-drop-lbsd-from-SPDK-static-link-libs.patch`（726 B，md5 `39ab5355baf7ee9ecc546996d9e77064`）→ md5 校验 → `/root/mooncake-npu` `patch -p1`（1 文件 `mooncake-store/src/CMakeLists.txt`，无 .rej/.orig）。
+2) 建影子目录：
+```bash
+mkdir -p /root/p196_syslib
+ln -sf /usr/lib64/libuuid.so.1 /root/p196_syslib/libuuid.so
+ln -sf /usr/lib64/libaio.so.1  /root/p196_syslib/libaio.so
+ln -sf /usr/lib64/libz.so.1    /root/p196_syslib/libz.so
+ln -sf /usr/lib64/libelf.so.1  /root/p196_syslib/libelf.so
+ln -sf /root/nds_work/deps/usr/lib64/libisal.so /root/p196_syslib/libisal.so
+ls -l /root/p196_syslib
+```
+   `libz.so.1/libelf.so.1/libaio.so.1/libuuid.so.1` 路径若与实际不符先用 `ls /usr/lib64/lib{uuid,aio,z,elf}.so*` 核对；若 `libisal.so` 指向 `.so.2` 可接受（记录）。
+3) 取现有 `build_nof/CMakeCache.txt` 中 `CMAKE_EXE_LINKER_FLAGS` 原值 `OLD_LDFLAGS`，用已有 cache 重新配置追加搜索路径（不覆盖其它缓存项）：
+```bash
+OLD=$(grep '^CMAKE_EXE_LINKER_FLAGS:' /root/mooncake-npu/build_nof/CMakeCache.txt | cut -d= -f2-)
+cmake -S /root/mooncake-npu -B /root/mooncake-npu/build_nof \
+  -DCMAKE_EXE_LINKER_FLAGS="$OLD -L/root/p196_syslib -L/root/nds_work/deps/usr/lib64"
+```
+   判据 CFG_RC=0；记录新 `CMAKE_EXE_LINKER_FLAGS`。
+4) `cmake --build build_nof --target stress_cluster_bench mooncake_master nof_register -j$(nproc)` → 判据 BUILD_RC=0；记录三二进制 size/md5、`ldd` 无缺失（期望只剩系统库/ ascendscl/urma 等）。若仍失败：带回 FAILED 目标 + 报错前后 120 行并停下。
+
+**B/C/D/E**：编过则按 #194 的 B/C/D/E 执行（node3 单盘 nvme0n1 + NoF target 4457 + master + `nof_register <NQN> 1 141.61.84.149 4457 URMA 141.61.84.149:50051 8589934592` + 预填 200 keys；node5 c `--gpu_mode=npu-peermem --replica_num=0 --nof_replica_num=1 --nof_segments=<SEG> --nof_whole_pool_register=true` + env `MC_NOF_GPU_REG_MODE=peer SPDK_URMA_CAPSULE_TRANSPORT=urma SPDK_URMA_EID_INDEX=6 SPDK_URMA_DEV_NAME=udmac0d1e2`；d `--gpu_mode=npu-staging --nof_whole_pool_register=false` 去 `MC_NOF_GPU_REG_MODE`；判据/收尾同 #194），注明「批次 P3-76 完毕」。

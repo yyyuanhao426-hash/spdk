@@ -1,0 +1,22 @@
+From 1262b40ef6b63ab8702cab2e7b3ccabdffd4e0ec Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Thu, 31 Dec 2026 11:58:00 +0800
+Subject: [PATCH] fix(npu): drop -lbsd from SPDK static link libs (libbsd
+ absent on node5; not needed by URMA/NoF path)
+
+---
+ mooncake-store/src/CMakeLists.txt | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/mooncake-store/src/CMakeLists.txt b/mooncake-store/src/CMakeLists.txt
+index 4971338..550b99d 100644
+--- a/mooncake-store/src/CMakeLists.txt
++++ b/mooncake-store/src/CMakeLists.txt
+@@ -289,7 +289,6 @@ if(USE_NOF)
+       ibverbs
+       rdmacm
+       ssl
+-      bsd
+       ${SPDK_FUSE_LIB})
+ 
+   # Modified By Yida (v3): URMA transport (UMDK)。libspdk_nvme.a 中的 URMA
