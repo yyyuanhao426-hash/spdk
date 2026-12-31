@@ -36,7 +36,7 @@
 - **测试二进制**：`./build/examples/urma_perf`（node5，非 .../urma_perf/urma_perf）；NDR 探针 `p346_ndr_keys_probe`（自写，裸 liburma）；裸盘 `p339_disk_probe`（自写 O_DIRECT 只读）。
 - **口径**：1/1 = `-T 1 -b 1`；正式数据 `-t 10` 或 60s（`-t 1` 短跑明显偏高，禁用）；只报时延，不报带宽/IOPS；
   多轮汇总按 GDR 口径：**avg=各轮均值，P50/P90/P99/P99.9/P99.99=各轮中位数，不记 min/max**。
-- **汇报纪律**：只列时延字段（µs）；node3 只读（只采数不改配置、不杀他人进程）；node5 直通态保持。
+- **汇报纪律**：只列时延字段（µs）；**node3 与 node5 均为本项目独占（用户 2026-12-31 口径）**：干扰进程先记录 PID/cmdline 再停；可调系统项但记录原值可回退；不卸基础驱动模块、不重启机器；node5 直通态保持。
 
 ## 2. 三层软件栈与 GDR 场景对应
 
@@ -230,3 +230,29 @@ client avg 108.732 / p50 99.200 / p99.99 803.840 / max 1056.210。
 | P3-45/46/47/48 | NDR 4MB 1/1 GDR 口径定稿（私有 anon、shuffle_seed、3 轮） | f6ab4a3ce / 99ecb34a3 / 7ea6856f5 / db1541793 |
 | P3-49/50/51/52/53/54 | NDS 4MB/8MB 打通（max_io_size + iobuf 8MiB）+ 拆解 + 裸盘本底 + 小/中 IO 同配置对照 | af9b07745 / aa35375ce / 271233f9c / eebc63ee5 / ba904a75a / e7ece487a |
 | P3-55 | NDR 4MB 1/1 host 目的 + staged 两条路线 | b192fa696 后回执 |
+
+## 8. PCIe 代际与带宽：对 GDR/NDR/NDS 时延的影响（2026-12-31 补充）
+
+### 8.1 三平台 PCIe 与 4MiB 理论传输时间
+
+| 平台 | PCIe | 理论单向带宽（x16） | 4MiB 理论最短传输时间 | 实测参照（Mooncake 4MB 1/1，avg） |
+|---|---|---:|---:|---|
+| node4 V100（第一组 node2&4） | **Gen3 x16** | 15.75 GB/s（128/130 编码后；实际 ~12~13） | ~270~330µs | a 424.84 / b 531.60µs |
+| node1 4090D（当前阶段 node1&3） | **Gen4 x16** | 31.5 GB/s（实际 ~26~28） | ~150~160µs | a 278.07 / b 383.90µs |
+| node5 Ascend 950PR（本项目） | **Gen5 x16** | 63 GB/s（实际 ~55~60） | ~67~75µs | a 304.11 / b 678~684µs |
+
+- V100 a 慢（~425µs）很大一部分是 PCIe 3.0 串行化（~300µs+）；4090D a 278µs ≈ PCIe4 ~150µs + query ~100µs。
+- 我们 NPU 的 URMA 数据面 4MB 实测 ~86µs（≈49GB/s，400G UB 线速 98%），**PCIe 5.0 不是瓶颈**；当前 a 304µs 与 GDR 278µs 的差距在 query（~184µs 均值/双峰）与线程唤醒（~66µs），属软件开销而非 PCIe。
+- 高并发下 V100 组被 PCIe 3.0 x16 的 HBM 写带宽 12.69 GiB/s 卡住（E3-I）；4090D 当前阶段可更高；node5 理论上不受此限（未测 16/16）。
+- 我们之前引用的 GDR 基准统一取**当前阶段 4090D（node1&3，PCIe 4.0）**：4MB a 278.07 / b 383.90 / c 352.86 / d 442.73µs；V100 组（a 424.84 / b 531.60）因 PCIe 3.0 代际与旧代码/盘数差异，仅作趋势交叉验证。
+
+### 8.2 PCIe 影响哪一段
+
+- **a（GDR/NDR，远端内存→HBM 直读）**：数据面 NIC 收到远端数据后经 PCIe 以 P2P/peer-memory 直接写入 GPU/NPU HBM → 大包时延 ≈ 包大小 / PCIe 有效带宽 + 固定开销；PCIe 代际直接决定下限（Gen3 ~300µs、Gen4 ~150µs、Gen5 ~70µs）。query（Master RPC，走以太网/TCP）与 read 的唤醒开销不经过 PCIe，小包（4KB~64KB）也以固定开销为主。
+- **b（staging 中转）**：数据走两段 PCIe——NIC→host DRAM（写），再 host DRAM→HBM（`aclrtMemcpy` H2D，读+写）；PCIe 带宽压力约为 a 的 2 倍（大包时间 ≈ 读+写一份数据）。我们 b read 451µs ≈ URMA 150 + H2D copy 300（pinned 2GiB 后）；GDR b 比 a 慢 ~100µs（copy 336µs 是 PCIe4 上限）。
+- **c/d（NoF，SSD→HBM）**：多一条 SSD 侧 PCIe（NVMe→host DRAM，再经网络/NIC→node5 HBM 侧 PCIe）；4MB 时 SSD 本身 ~820µs 占大头（NDS 实测 SSD 占 ~90%），PCIe 影响相对次要。
+
+### 8.3 判读
+
+- 带宽/大包/高并发：PCIe5 + 400G UB > Gen4 + 400G > Gen3，NPU 理应更快；
+- 1/1 时延：软件栈开销（query RPC/网络 RTT、线程唤醒、copy）占比大；若消除 query 慢档与唤醒开销，a 理论下限 ~200µs 级（受 400G 线速 83.9µs + 开销约束），可明显快于 4090D 278µs。
